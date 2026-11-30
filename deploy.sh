@@ -28,6 +28,13 @@ if [ ! -f "$ENV_FILE" ]; then
   exit 1
 fi
 
+# 从 .env 读取配置值（去除 Windows 换行符），读不到时使用默认值
+read_env() {
+  local key="$1" default="$2" value
+  value="$(grep -E "^[[:space:]]*${key}=" "$ENV_FILE" | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
+  printf '%s' "${value:-$default}"
+}
+
 compose() {
   docker compose -f "$COMPOSE_FILE" -f "$LINUX_OVERLAY" --env-file "$ENV_FILE" "$@"
 }
@@ -38,8 +45,8 @@ case "${1:-up}" in
     compose ps
     echo
     echo "部署完成："
-    echo "  工作台   http://<本机IP>:${FRONTEND_PORT:-5173}/"
-    echo "  API 文档 http://<本机IP>:${API_PORT:-8000}/docs"
+    echo "  工作台   http://<本机IP>:$(read_env FRONTEND_PORT 5173)/"
+    echo "  API 文档 http://<本机IP>:$(read_env API_PORT 8000)/docs"
     ;;
   down)
     compose down
