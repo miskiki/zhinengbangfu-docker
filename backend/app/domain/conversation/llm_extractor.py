@@ -1,0 +1,896 @@
+"""Model-led household fact extraction, long-material segmentation, need/intent analysis, and clue separation."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from typing import Any, Optional
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import settings
+from app.domain.matching.regions import extract_region, extract_town
+from app.domain.survey.interpreter import SurveyInterpreter
+from app.infrastructure.models.scheduler import ExecutionBudget, ModelCallResult, ModelScheduler
+
+logger = logging.getLogger(__name__)
+
+_OTHER_AMBIGUITY_CUES_RE = re.compile(
+    r"疑似|大概|好像|不确定|不清楚|记不清|可能(?:是|属于|有|享受)|"
+    r"打算申请|拟申请|准备申请|想了解|能否|是否符合"
+)
+_AMBIGUITY_CUES_RE = re.compile(
+    r"(?<!未享受)(?<!不享受)低保\s*或\s*特困|特困\s*或\s*低保|"
+    + _OTHER_AMBIGUITY_CUES_RE.pattern
+)
+
+_NEGATED_DIBAO_TEK_RE = re.compile(
+    r"未享受低保|不享受低保|未纳入低保|不是低保|未享受特困|不享受特困|未纳入特困|不是特困"
+)
+
+_VALID_IDENTITIES = {
+    "低保对象",
+    "特困人员",
+    "脱贫户/脱贫人口",
+    "监测对象(防止返贫致贫对象)",
+    "残疾人",
+    "孤儿/困境儿童",
+    "高校毕业生",
+    "农村低收入群体",
+}
+
+_VALID_INTENT_SIGNALS = {
+    "SKILL_ASSESSMENT",
+    "SKILL_TRAINING",
+    "FINANCE_LOAN",
+    "ENTREPRENEURSHIP",
+    "PUBLIC_JOB",
+    "MIGRANT_TRANSPORT",
+    "IN_PROV_TRANSPORT",
+    "AGRI_EQUIPMENT",
+    "JOB_SEEKING",
+    "HEALTH_SCREENING",
+    "TILTED_MEDICAL_AID",
+    "MEDICAL_AID",
+    "EDUCATION_AID",
+    "HOUSING_REPAIR",
+    "PENSION_SUBSIDY",
+}
+
+LLM_EXTRACT_SYSTEM_PROMPT = """你是江西省智能帮扶系统的「家庭档案深度理解与需求分析助手」。
+请从用户提供的家庭原文（以及可选的结构化名单摘要）中，按家庭和成员提取客观事实、原文证据、实际正在解决的问题及帮扶需求，并严格遵守以下原则：
+1. 只能提取原文明确表述的事实，严禁猜测或编造。每条关键事实和每位成员必须保留对应的原文短句作为 evidence。
+2. 严禁把“或”（如“享受低保或特困待遇”）、“可能/疑似/打算申请/想了解/能否”写成已确认身份，这类必须放入 ambiguous_identities，绝不能放入 confirmed_identities；反之，若原文已写明“转移性收入0元”“低保金0元”“未享受低保/特困”或完整档案中未提及低保/特困，严禁将低保对象/特困人员放入 ambiguous_identities！
+3. 按成员严格隔离属性（如年龄、在读/学段、患病、残疾/等级、参保、务工地点、技能证书/考证、是否享受低保/特困），绝不把甲的残疾、疾病或证书归到乙身上。注意阅读长档案末尾的补充说明、近况或已享待遇更新。
+4. 识别家庭当前实际在解决什么问题、意愿是否明确，输出到 resolved_needs（每项含 need_category、problem、willingness[EXPLICIT/IMPLICIT/UNCERTAIN]、member、query、evidence），并把语义命中的帮扶意图代码填入 intent_signals：
+   - SKILL_ASSESSMENT：考取职业资格/技能等级证书、电工证/焊工证/保育员本本、申请技能鉴定补贴或考证报名费报销（无论原文是否出现“鉴定”二字）
+   - SKILL_TRAINING：想学技术、参加职业/技能培训、领取培训生活费补贴
+   - PUBLIC_JOB：想在村里或就近找护林员、保洁员、看林子、扫地、巡河等公益性岗位差事
+   - MIGRANT_TRANSPORT：去省外/外省务工打工、返岗路费/车费/交通补贴
+   - IN_PROV_TRANSPORT：仅限明确提到在“省内县外”或“本省邻县”务工并申请省内交通补贴（严禁把省外/外省务工标成此信号）
+   - FINANCE_LOAN：缺启动资金、想申请脱贫人口小额信贷、贴息贷款、借钱发展产业或创业
+   - ENTREPRENEURSHIP：首次创办小店/作坊/企业、返乡自主创业补贴
+   - AGRI_EQUIPMENT：购买农机具、申请农机购置补贴
+   - JOB_SEEKING：高校毕业生毕业学年求职创业补贴
+   - HEALTH_SCREENING：适龄妇女两癌筛查、结直肠癌筛查、孕产妇产前筛查、新生儿听力/遗传病筛查
+5. 若结构化字段与原文或档案前后存在矛盾（如地区、户人数、身份、成员是否在校不一致），记录到 conflicts 列表。
+6. 【极简稀疏输出】只输出一个合法的紧凑单行 JSON 对象（严禁换行缩进、严禁 Markdown 代码块）。**凡是值为 null、false、[]、"" 或未提及的顶层及成员字段一律省略不写**；仅输出原文确实出现的新事实；所有 evidence 控制在 15 字以内的原文短句。
+
+可选键说明（按需省略空键）：
+- 顶层：region, town, confirmed_identities(用标准名如"脱贫户/脱贫人口"、"低保对象"、"特困人员"、"监测对象(防止返贫致贫对象)"、"残疾人"、"孤儿/困境儿童"、"高校毕业生"), ambiguous_identities, poverty_causes, health_tags, has_medical_need(仅true写), has_housing_need(仅true写), has_industry_need(仅true写), uncertain_needs, intent_signals, resolved_needs([{need_category,problem,willingness,member,query,evidence}]), already_received_benefits, conflicts([{field,detail}]), missing_hints, evidence({}), members
+- 成员可用键：role_name(必填), age, health_tags, labor_capacity, is_student, education_stages, boarding, receives_dibao, receives_tek, disability_certified, disability_level, pension_insurance_enrolled, confirmed_out_of_province_work, out_of_province_work_months, work_location, first_skill_assessment, skill_assessment_certificate, vocational_student, evidence
+
+稀疏示例：
+{"region":"莲花县","confirmed_identities":["脱贫户/脱贫人口"],"health_tags":["慢性病"],"intent_signals":["SKILL_ASSESSMENT"],"resolved_needs":[{"need_category":"就业帮扶","problem":"想学电工拿证","willingness":"EXPLICIT","member":"儿子","query":"职业技能鉴定补贴","evidence":"想学电工拿证"}],"members":[{"role_name":"户主","age":62,"health_tags":["慢性病"],"evidence":"户主62岁患慢性病"},{"role_name":"儿子","first_skill_assessment":true,"evidence":"想学电工拿证"}]}"""
+
+
+def _infer_deterministic_intent_signals(raw_text: str) -> list[str]:
+    """Extract baseline semantic intent signals from household text so paraphrased expressions also work as clues."""
+    text = (raw_text or "").strip()
+    if not text:
+        return []
+    signals: list[str] = []
+    if re.search(
+        r"技能鉴定|职业资格|技能等级|考证|等级证|等级本本|资格证|(?:电工|焊工|家政|保育员|育婴员|厨师|汽修|叉车)(?:证|等级|本本)|"
+        r"(?:考下|拿到|取得)[^。；;\n]{0,14}(?:证|本本)",
+        text,
+    ):
+        signals.append("SKILL_ASSESSMENT")
+    if re.search(r"学技能|技能培训|职业培训|培训补贴|学一门技术|学手艺|参加培训|技术培训", text):
+        signals.append("SKILL_TRAINING")
+    if re.search(
+        r"公益性岗位|公益岗|护林员|保洁员|看林子|巡山|看山|扫地|打扫卫生|村里[^。；;\n]{0,10}(?:岗位|差事|活干|看护|保洁)",
+        text,
+    ):
+        signals.append("PUBLIC_JOB")
+    if re.search(r"(?:在|赴|去|到)?(?:省外|外省|广东|浙江|福建|江苏|上海)(?:务工|打工|上班)|外出务工|跨省务工|返岗路费|车费补贴|务工交通", text) and not re.search(
+        r"(?:未|没|无|尚未).{0,6}(?:省外|外省|外出)(?:务工|打工)", text
+    ):
+        signals.append("MIGRANT_TRANSPORT")
+    if re.search(r"省内县外|邻县(?:务工|打工)|本省外县", text):
+        signals.append("IN_PROV_TRANSPORT")
+    if re.search(r"贷款|信贷|启动资金|创业资金|借钱|贴息|周转资金|缺本钱", text):
+        signals.append("FINANCE_LOAN")
+    if re.search(r"创业|开店|办厂|自主经营|开个小店|做点小生意|个体工商户", text):
+        signals.append("ENTREPRENEURSHIP")
+    if re.search(r"农机|拖拉机|收割机|耕整机|旋耕机|插秧机|农机具", text):
+        signals.append("AGRI_EQUIPMENT")
+    if re.search(r"高校毕业生|毕业学年|求职补贴|大学刚毕业|应届毕业", text):
+        signals.append("JOB_SEEKING")
+    if re.search(r"两癌|宫颈癌|乳腺癌|结直肠癌|产前筛查|地中海贫血|新生儿.{0,6}筛查|听力筛查|免费体检|疾病筛查", text):
+        signals.append("HEALTH_SCREENING")
+    return list(dict.fromkeys(signals))
+
+
+def extract_deterministic_clues(
+    raw_text: str,
+    eligibility_facts: dict[str, Any],
+    extracted_facts: dict[str, Any],
+) -> dict[str, Any]:
+    """Extract wider retrieval clues (ambiguous identities, uncertain needs, intent signals, conflicts) without polluting eligibility_facts."""
+    text = (raw_text or "").strip()
+    confirmed_ids = set(eligibility_facts.get("identities") or [])
+    ambiguous_ids: list[str] = []
+
+    if text and not _NEGATED_DIBAO_TEK_RE.search(text):
+        if re.search(r"低保\s*或\s*特困|特困\s*或\s*低保", text):
+            for ident in ("低保对象", "特困人员"):
+                if ident not in confirmed_ids and ident not in ambiguous_ids:
+                    ambiguous_ids.append(ident)
+        for kw, ident in (
+            (r"低保", "低保对象"),
+            (r"特困|五保", "特困人员"),
+            (r"脱贫户|脱贫人口", "脱贫户/脱贫人口"),
+            (r"监测对象|监测户|防止返贫", "监测对象(防止返贫致贫对象)"),
+            (r"残疾", "残疾人"),
+            (r"孤儿|事实无人抚养", "孤儿/困境儿童"),
+        ):
+            if (
+                ident not in confirmed_ids
+                and ident not in ambiguous_ids
+                and re.search(rf"(?:拟申请|打算申请|准备申请|可能|疑似|是否符合|能否享受)[^。；;\n]{{0,12}}(?:{kw})", text)
+            ):
+                ambiguous_ids.append(ident)
+
+    if eligibility_facts.get("household_dibao_absent") is True and "低保对象" in ambiguous_ids:
+        ambiguous_ids.remove("低保对象")
+    if eligibility_facts.get("household_tek_absent") is True and "特困人员" in ambiguous_ids:
+        ambiguous_ids.remove("特困人员")
+
+    uncertain_needs = [
+        cat for cat in (extracted_facts.get("need_categories") or [])
+        if cat
+    ]
+    intent_signals = _infer_deterministic_intent_signals(text)
+    query_terms: list[str] = []
+    for ident in ambiguous_ids:
+        query_terms.append(ident.split("(")[0].split("/")[0])
+
+    intent_expansion_map = {
+        "SKILL_ASSESSMENT": ("就业帮扶", ["职业技能鉴定补贴", "初次职业技能鉴定", "职业资格证书"]),
+        "SKILL_TRAINING": ("就业帮扶", ["职业技能培训补贴", "培训生活费补贴"]),
+        "PUBLIC_JOB": ("公益岗位帮扶", ["乡村公益性岗位", "护林员", "保洁员"]),
+        "MIGRANT_TRANSPORT": ("就业帮扶", ["一次性交通补贴", "省外务工交通补贴"]),
+        "IN_PROV_TRANSPORT": ("就业帮扶", ["一次性交通补贴（省内）", "省内县外务工"]),
+        "FINANCE_LOAN": ("金融帮扶", ["脱贫人口小额信贷", "贴息贷款"]),
+        "ENTREPRENEURSHIP": ("就业帮扶", ["一次性创业补贴", "首次创业"]),
+        "AGRI_EQUIPMENT": ("产业帮扶", ["农机购置与应用补贴"]),
+        "JOB_SEEKING": ("就业帮扶", ["一次性求职补贴", "高校毕业生"]),
+        "HEALTH_SCREENING": ("健康帮扶", ["免费基因检测", "健康筛查"]),
+    }
+    for sig in intent_signals:
+        if sig in intent_expansion_map:
+            cat, terms = intent_expansion_map[sig]
+            if cat not in uncertain_needs:
+                uncertain_needs.append(cat)
+            query_terms.extend(terms)
+
+    return {
+        "ambiguous_identities": ambiguous_ids,
+        "uncertain_needs": list(dict.fromkeys(uncertain_needs)),
+        "intent_signals": intent_signals,
+        "resolved_needs": [],
+        "already_received_benefits": [],
+        "conflicts": [],
+        "query_terms": list(dict.fromkeys(query_terms)),
+        "missing_hints": [],
+    }
+
+
+def detect_structured_text_conflicts(
+    fam: Any,
+    rule_admitted: dict[str, Any],
+) -> list[dict[str, str]]:
+    """Check whether structured BatchFamilyInput fields conflict with raw_text facts."""
+    conflicts: list[dict[str, str]] = []
+    if fam is None:
+        return conflicts
+
+    struct_region = extract_region(getattr(fam, "region", None) or "")
+    text_region = rule_admitted.get("region")
+    if struct_region and text_region and struct_region != text_region and "江西省" not in (struct_region, text_region):
+        conflicts.append({
+            "field": "region",
+            "detail": f"结构化属地({struct_region})与原文属地({text_region})不一致",
+        })
+
+    struct_size = getattr(fam, "household_size", None)
+    text_size = rule_admitted.get("household_size")
+    if struct_size and text_size and int(struct_size) != int(text_size):
+        conflicts.append({
+            "field": "household_size",
+            "detail": f"结构化家庭人数({struct_size})与原文人数({text_size})不一致",
+        })
+
+    struct_ids = set(getattr(fam, "identities", None) or [])
+    if "低保对象" in struct_ids and rule_admitted.get("household_dibao_absent") is True:
+        conflicts.append({
+            "field": "identities",
+            "detail": "结构化字段标注低保对象，但原文记录未享受低保",
+        })
+    if "特困人员" in struct_ids and rule_admitted.get("household_tek_absent") is True:
+        conflicts.append({
+            "field": "identities",
+            "detail": "结构化字段标注特困人员，但原文记录未享受特困",
+        })
+    return conflicts
+
+
+_EXTRA_NARRATIVE_SECTION_RE = re.compile(
+    r"(?:^|\n)\s*(?:[五六七八九十]+、|[^。\n]{0,4}(?:补充说明|入户核查|纳入建议|末尾补充|近况|备注)[：:])"
+)
+_SECTION1_MEMBER_COUNT_RE = re.compile(r"一、家庭基本情况[^\n]*\n[^\n]*?[，,]\s*(\d+)\s*人")
+
+
+def _is_standard_structured_export(
+    raw_text: str,
+    structured_fam: Any,
+    rule_admitted: Optional[dict[str, Any]],
+) -> bool:
+    """
+    判定是否为“外部系统导出的标准四段式结构化档案”（无第5节自由评述、无补充尾注、无歧义无冲突）。
+    只要关键属地与全部成员已由确定性解析器完整落位，无需再次排队调用 Chat LLM 重抽已知结构化事实，直接走快速通道。
+    """
+    has_struct_reg = bool(
+        (structured_fam and (getattr(structured_fam, "region", None) or "").strip())
+        or (rule_admitted and rule_admitted.get("region"))
+    )
+    if not has_struct_reg or not (rule_admitted and rule_admitted.get("region")):
+        return False
+    text = (raw_text or "").strip()
+    if len(text) > 1600 or _EXTRA_NARRATIVE_SECTION_RE.search(text):
+        return False
+    has_4sec = (
+        "一、家庭基本情况" in text
+        and "三保障" in text
+        and ("家庭收入" in text or "家庭收支" in text)
+        and ("突出困难" in text or "因灾损失" in text)
+    )
+    if not has_4sec:
+        return False
+    parsed_members = (rule_admitted or {}).get("members") or []
+    if not parsed_members:
+        return False
+    struct_members = getattr(structured_fam, "members", None) or [] if structured_fam is not None else []
+    if struct_members and len(parsed_members) < len(struct_members):
+        return False
+    return True
+
+
+def needs_llm_fact_extraction(
+    raw_text: str,
+    *,
+    structured_fam: Any = None,
+    rule_extracted: Optional[dict[str, Any]] = None,
+    rule_admitted: Optional[dict[str, Any]] = None,
+    conflicts: Optional[list[dict[str, str]]] = None,
+) -> tuple[bool, list[str]]:
+    """
+    模型主导的家庭信息理解调度判断：
+    - 只要存在实质自由叙述文本（自然语言描述、第5节/补充尾注、歧义或矛盾），默认进入主模型理解；
+    - 只有关键字段齐全、无冲突无歧义、且严格属于纯结构化名单或标准四段式模板导出的记录才走快速通道（STRUCTURED_FAST_TRACK）。
+    """
+    if not getattr(settings, "ENABLE_LLM_FACT_EXTRACTION", True):
+        return False, ["LLM_EXTRACT_DISABLED"]
+
+    text = (raw_text or "").strip()
+    reasons: list[str] = []
+    if conflicts:
+        reasons.append("STRUCTURED_TEXT_CONFLICT")
+
+    if not text:
+        return (bool(reasons), reasons or ["STRUCTURED_FAST_TRACK"])
+
+    if _OTHER_AMBIGUITY_CUES_RE.search(text):
+        reasons.append("AMBIGUITY_IN_TEXT")
+
+    archive_part, _ = SurveyInterpreter.split_archive_and_survey(text)
+    narrative_text = (archive_part or text).strip()
+    if not reasons and not getattr(settings, "STRICT_LLM_EXTRACT_ALL", False):
+        if _is_standard_structured_export(narrative_text, structured_fam, rule_admitted):
+            return False, ["STRUCTURED_FAST_TRACK"]
+
+    if _AMBIGUITY_CUES_RE.search(text) and "AMBIGUITY_IN_TEXT" not in reasons:
+        reasons.append("AMBIGUITY_IN_TEXT")
+
+    if len(narrative_text) >= 12:
+        reasons.append("SUBSTANTIVE_NARRATIVE")
+    if len(narrative_text) > 1800:
+        reasons.append("LONG_ARCHIVE_SEGMENTED")
+
+    if reasons:
+        return True, reasons
+
+    has_structured_region = bool(
+        (structured_fam and (getattr(structured_fam, "region", None) or "").strip())
+        or (rule_admitted and rule_admitted.get("region"))
+    )
+    has_structured_core = bool(
+        structured_fam
+        and (
+            getattr(structured_fam, "members", None)
+            or getattr(structured_fam, "identities", None)
+            or getattr(structured_fam, "has_medical_need", None)
+            or getattr(structured_fam, "has_housing_need", None)
+            or getattr(structured_fam, "has_industry_need", None)
+        )
+    )
+    if has_structured_region and has_structured_core:
+        return False, ["STRUCTURED_FAST_TRACK"]
+
+    return True, ["INCOMPLETE_STRUCTURED_FIELDS"]
+
+
+def _safe_parse_json(raw: str) -> Optional[dict[str, Any]]:
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
+    try:
+        obj = json.loads(cleaned)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        m = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+        if not m:
+            return None
+        try:
+            obj = json.loads(m.group(0))
+            return obj if isinstance(obj, dict) else None
+        except Exception:
+            return None
+
+
+_BOILERPLATE_ARCHIVE_LINE_RE = re.compile(
+    r"^(?:"
+    r"\d+\.\s*义务教育[：:]\s*不存在.*?(?:失学|辍学)|"
+    r"\d+\.\s*住房保障[：:]\s*住房类型为.*?(?:安全住房|稳固安全)|"
+    r"\d+\.\s*安全饮水[：:]\s*饮水取水方式为.*?不存在饮水安全问题|"
+    r"\d+\.\s*(?:工资性收入|生产经营性收入|财产性收入)[：:]\s*总收入\s*0(?:\.0+)?\s*元.*?(?:净收入\s*0(?:\.0+)?\s*元)?|"
+    r"[二三四五]、[“\"].*?[”\"].*?[：:]?$"
+    r")"
+)
+
+
+def condense_relevant_material(raw_text: str) -> str:
+    """
+    剥离问卷问答与完全无信号的空白套话，但绝不对长档案做 2,000 字符硬截断，
+    确保长材料末尾交代的成员近况、已享待遇、补充说明或前后矛盾完整保留。
+    """
+    archive_part, _ = SurveyInterpreter.split_archive_and_survey(raw_text or "")
+    source = archive_part if archive_part else (raw_text or "")
+    kept: list[str] = []
+    for line in source.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if _BOILERPLATE_ARCHIVE_LINE_RE.match(stripped):
+            continue
+        kept.append(stripped)
+    condensed = "\n".join(kept).strip()
+    return condensed or source.strip()
+
+
+_SECTION_SPLIT_RE = re.compile(
+    r"(?m)^(?=(?:[一二三四五六七八九十]+、|(?:补充说明|家庭近况|末尾补充|入户核查补充|备注|已享受待遇)[：:]))"
+)
+
+
+def split_material_into_segments(condensed_text: str, max_segment_chars: int = 1600) -> list[str]:
+    """
+    将长家庭档案按章节、成员或自然段落分段，避免单次上下文过长或丢失末尾事实。
+    若总长度 <= max_segment_chars，返回单段 `[condensed_text]`；
+    若超过阈值，按章节/行边界切分，且每段自动携带首部属地与家庭概况头信息以防成员串户。
+    """
+    text = (condensed_text or "").strip()
+    if not text:
+        return []
+    if len(text) <= max_segment_chars:
+        return [text]
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    header_lines: list[str] = []
+    for ln in lines[:4]:
+        if len(ln) <= 160:
+            header_lines.append(ln)
+    header_prefix = "\n".join(header_lines[:2]).strip()
+
+    raw_blocks = [b.strip() for b in _SECTION_SPLIT_RE.split(text) if b.strip()]
+    if len(raw_blocks) <= 1:
+        raw_blocks = lines
+
+    segments: list[str] = []
+    current_buf: list[str] = []
+    current_len = 0
+
+    for block in raw_blocks:
+        if len(block) > max_segment_chars:
+            sub_chunks = [part.strip() for part in re.split(r"(?<=[。；;\n])", block) if part.strip()]
+        else:
+            sub_chunks = [block]
+
+        for chunk in sub_chunks:
+            if current_buf and current_len + len(chunk) + 1 > max_segment_chars:
+                seg_body = "\n".join(current_buf).strip()
+                if segments and header_prefix and not seg_body.startswith(header_prefix[:15]):
+                    seg_body = f"【本户基本头信息】{header_prefix}\n{seg_body}"
+                segments.append(seg_body)
+                current_buf = [chunk]
+                current_len = len(chunk)
+            else:
+                current_buf.append(chunk)
+                current_len += len(chunk) + 1
+
+    if current_buf:
+        seg_body = "\n".join(current_buf).strip()
+        if segments and header_prefix and not seg_body.startswith(header_prefix[:15]):
+            seg_body = f"【本户基本头信息】{header_prefix}\n{seg_body}"
+        segments.append(seg_body)
+
+    return segments
+
+
+def _build_extract_messages(
+    segment_text: str,
+    structured_fam: Any = None,
+    *,
+    segment_index: int = 1,
+    segment_total: int = 1,
+) -> list[dict[str, str]]:
+    seg_tag = (
+        f"<家庭原文 第{segment_index}/{segment_total}段>"
+        if segment_total > 1
+        else "<家庭原文>"
+    )
+    end_tag = "</家庭原文>"
+    parts = [seg_tag, segment_text, end_tag]
+    if structured_fam is not None:
+        summary = {
+            k: v for k, v in {
+                "region": getattr(structured_fam, "region", None),
+                "identities": getattr(structured_fam, "identities", None),
+                "household_size": getattr(structured_fam, "household_size", None),
+                "members": [
+                    {"role_name": m.role_name, "age": m.age, "is_student": m.is_student}
+                    for m in (getattr(structured_fam, "members", None) or [])
+                ],
+            }.items() if v
+        }
+        if summary:
+            parts.extend(["", "<结构化字段>", json.dumps(summary, ensure_ascii=False), "</结构化字段>"])
+    return [
+        {"role": "system", "content": LLM_EXTRACT_SYSTEM_PROMPT},
+        {"role": "user", "content": "\n".join(parts)},
+    ]
+
+
+def _merge_segment_llm_payloads(payloads: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge extracted JSON payloads across multiple segments of a long household archive."""
+    if not payloads:
+        return {}
+    if len(payloads) == 1:
+        return payloads[0]
+
+    merged: dict[str, Any] = {
+        "region": None,
+        "town": None,
+        "confirmed_identities": [],
+        "ambiguous_identities": [],
+        "poverty_causes": [],
+        "health_tags": [],
+        "has_medical_need": False,
+        "has_housing_need": False,
+        "has_industry_need": False,
+        "uncertain_needs": [],
+        "intent_signals": [],
+        "resolved_needs": [],
+        "already_received_benefits": [],
+        "conflicts": [],
+        "missing_hints": [],
+        "evidence": {},
+        "members": [],
+    }
+    members_by_role: dict[str, dict[str, Any]] = {}
+
+    for p in payloads:
+        if not isinstance(p, dict):
+            continue
+        if not merged["region"] and isinstance(p.get("region"), str) and p["region"].strip():
+            merged["region"] = p["region"].strip()
+        if not merged["town"] and isinstance(p.get("town"), str) and p["town"].strip():
+            merged["town"] = p["town"].strip()
+
+        for list_key in (
+            "confirmed_identities",
+            "ambiguous_identities",
+            "poverty_causes",
+            "health_tags",
+            "uncertain_needs",
+            "intent_signals",
+            "already_received_benefits",
+            "missing_hints",
+        ):
+            for item in p.get(list_key) or []:
+                if isinstance(item, str) and item.strip() and item.strip() not in merged[list_key]:
+                    merged[list_key].append(item.strip())
+
+        for bool_key in ("has_medical_need", "has_housing_need", "has_industry_need"):
+            if p.get(bool_key) is True:
+                merged[bool_key] = True
+
+        for rn in p.get("resolved_needs") or []:
+            if isinstance(rn, dict) and (rn.get("problem") or rn.get("query")):
+                merged["resolved_needs"].append(rn)
+
+        for conf in p.get("conflicts") or []:
+            if isinstance(conf, dict) and conf.get("detail"):
+                merged["conflicts"].append(conf)
+
+        if isinstance(p.get("evidence"), dict):
+            for k, v in p["evidence"].items():
+                if isinstance(v, str) and v.strip():
+                    merged["evidence"][k] = v.strip()
+
+        for lm in p.get("members") or []:
+            if not isinstance(lm, dict):
+                continue
+            rname = str(lm.get("role_name") or "").strip()
+            if not rname:
+                continue
+            existing = members_by_role.get(rname)
+            if existing is None:
+                existing = dict(lm)
+                members_by_role[rname] = existing
+                merged["members"].append(existing)
+            else:
+                for k, v in lm.items():
+                    if v is None or v == "" or v == []:
+                        continue
+                    if k in ("health_tags", "education_stages") and isinstance(v, list):
+                        cur = existing.setdefault(k, [])
+                        for x in v:
+                            if x and x not in cur:
+                                cur.append(x)
+                    elif k == "evidence" and isinstance(v, str):
+                        prev_ev = existing.get("evidence") or ""
+                        if v not in prev_ev:
+                            existing["evidence"] = f"{prev_ev}；{v}".strip("；")
+                    else:
+                        # Later segments (tail updates/corrections) override or fill earlier values
+                        existing[k] = v
+
+    return merged
+
+
+async def run_llm_fact_extraction(
+    db: Optional[AsyncSession],
+    *,
+    raw_text: str,
+    structured_fam: Any = None,
+    profiles: Optional[dict[str, Any]] = None,
+    budget: Optional[ExecutionBudget] = None,
+    trigger_reasons: Optional[list[str]] = None,
+) -> tuple[Optional[dict[str, Any]], ModelCallResult]:
+    """Call Chat model to extract household/member facts, segmenting long materials so tail facts are never truncated."""
+    relevant = condense_relevant_material(raw_text)
+    segments = split_material_into_segments(relevant, max_segment_chars=1600)
+    if not segments:
+        return None, ModelCallResult(None, "SKIPPED_EMPTY", 0.0)
+
+    is_hard_case = bool(
+        len(segments) > 1
+        or (trigger_reasons and any(r in ("STRUCTURED_TEXT_CONFLICT", "AMBIGUITY_IN_TEXT", "LONG_ARCHIVE_SEGMENTED") for r in trigger_reasons))
+        or len(relevant) >= int(settings.CHAT_HARD_CASE_MIN_CHARS)
+    )
+    timeout_sec = float(
+        settings.CHAT_HARD_CASE_TIMEOUT_SEC if is_hard_case else settings.CHAT_EXTRACT_TIMEOUT_SEC
+    )
+
+    parsed_segments: list[dict[str, Any]] = []
+    total_latency_ms = 0.0
+    last_res: Optional[ModelCallResult] = None
+
+    # 标准四段式档案若仅因末尾「五、纳入建议/补充说明」触发主模型抽取，仅截取头信息+末尾增量段落轻量提取，避免重抽前四节已知结构化字段
+    is_short_sec5_addon = (
+        len(segments) == 1
+        and len(relevant) < 1800
+        and ("一、家庭基本情况" in relevant or "全家参加城乡居民医保" in relevant)
+        and not is_hard_case
+    )
+    if is_short_sec5_addon:
+        sec5_m = _EXTRA_NARRATIVE_SECTION_RE.search(relevant)
+        if sec5_m:
+            head_ln = relevant.splitlines()[0][:120] if relevant.splitlines() else ""
+            segments = [f"{head_ln}\n{relevant[sec5_m.start():].strip()}".strip()]
+        else:
+            is_short_sec5_addon = False
+
+    for idx, seg_text in enumerate(segments, start=1):
+        messages = _build_extract_messages(
+            seg_text,
+            structured_fam,
+            segment_index=idx,
+            segment_total=len(segments),
+        )
+        if is_short_sec5_addon and messages:
+            messages[-1]["content"] += "\n（注：前四节常规人口收支已解析，请仅针对上述补充段落提取增量身份、诉求、已享待遇或冲突；若无新增成员细节则 members 填 []。）"
+        res = await ModelScheduler.call_chat(
+            db,
+            messages=messages,
+            profiles=profiles,
+            purpose="extract",
+            max_tokens=360 if is_short_sec5_addon else 640,
+            temperature=0.0,
+            timeout_sec=timeout_sec,
+            budget=budget,
+            enabled=getattr(settings, "ENABLE_LLM_FACT_EXTRACTION", True),
+        )
+        total_latency_ms += res.latency_ms
+        last_res = res
+        if not res.value:
+            continue
+        parsed = _safe_parse_json(str(res.value))
+        if parsed:
+            parsed_segments.append(parsed)
+
+    if not parsed_segments:
+        if last_res and last_res.value:
+            return None, ModelCallResult(None, "FALLBACK_PARSE_ERROR", total_latency_ms, "invalid_json")
+        return None, last_res or ModelCallResult(None, "FALLBACK_EMPTY", total_latency_ms)
+
+    merged_payload = _merge_segment_llm_payloads(parsed_segments)
+    status = "CALLED" if len(segments) == 1 else f"CALLED_SEGMENTED_{len(segments)}"
+    return merged_payload, ModelCallResult(merged_payload, status, total_latency_ms)
+
+
+_IDENTITY_ALIAS_MAP = {
+    "脱贫户": "脱贫户/脱贫人口",
+    "脱贫人口": "脱贫户/脱贫人口",
+    "低保户": "低保对象",
+    "低保": "低保对象",
+    "特困户": "特困人员",
+    "五保户": "特困人员",
+    "监测户": "监测对象(防止返贫致贫对象)",
+    "监测对象": "监测对象(防止返贫致贫对象)",
+}
+
+
+def merge_llm_facts_safely(
+    *,
+    raw_text: str,
+    eligibility_facts: dict[str, Any],
+    extracted_facts: dict[str, Any],
+    clues: dict[str, Any],
+    evidence_map: dict[str, Any],
+    llm_payload: Optional[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], list[str]]:
+    """Merge LLM-extracted facts, member attributes, and problem/intent analysis into eligibility_facts and retrieval_clues."""
+    extra_questions: list[str] = []
+    if not llm_payload:
+        return eligibility_facts, extracted_facts, clues, extra_questions
+
+    # 1. Region / town supplement only when deterministic extraction missed it (never override conflict)
+    if not eligibility_facts.get("region") and isinstance(llm_payload.get("region"), str):
+        reg = extract_region(llm_payload["region"])
+        if reg and reg != "江西省":
+            eligibility_facts["region"] = reg
+            extracted_facts["region"] = reg
+            if not eligibility_facts.get("town") and isinstance(llm_payload.get("town"), str):
+                tw = extract_town(llm_payload["town"])
+                if tw:
+                    eligibility_facts["town"] = tw
+                    extracted_facts["town"] = tw
+
+    # 2. Ambiguous identities -> ONLY retrieval_clues (never eligibility_facts!)
+    for raw_ident in llm_payload.get("ambiguous_identities") or []:
+        ident = _IDENTITY_ALIAS_MAP.get(str(raw_ident or "").strip(), str(raw_ident or "").strip())
+        if ident in _VALID_IDENTITIES and ident not in (eligibility_facts.get("identities") or []):
+            if ident not in clues["ambiguous_identities"]:
+                clues["ambiguous_identities"].append(ident)
+            short = ident.split("(")[0].split("/")[0]
+            if short not in clues["query_terms"]:
+                clues["query_terms"].append(short)
+
+    # 3. Confirmed identities: accept only if not explicitly negated by deterministic rules or ambiguous in text
+    ambiguous_text_guard = bool(re.search(r"低保\s*或\s*特困|特困\s*或\s*低保", raw_text or ""))
+    for raw_ident in llm_payload.get("confirmed_identities") or []:
+        ident = _IDENTITY_ALIAS_MAP.get(str(raw_ident or "").strip(), str(raw_ident or "").strip())
+        if ident not in _VALID_IDENTITIES:
+            continue
+        if ident == "低保对象" and (eligibility_facts.get("household_dibao_absent") or ambiguous_text_guard):
+            continue
+        if ident == "特困人员" and (eligibility_facts.get("household_tek_absent") or ambiguous_text_guard):
+            continue
+        if ident not in eligibility_facts.setdefault("identities", []):
+            anchor_map = {
+                "低保对象": ("低保",),
+                "特困人员": ("特困", "五保"),
+                "脱贫户/脱贫人口": ("脱贫", "建档立卡"),
+                "监测对象(防止返贫致贫对象)": ("监测", "返贫", "突发严重", "边缘易致贫"),
+                "残疾人": ("残疾",),
+                "孤儿/困境儿童": ("孤儿", "事实无人抚养", "困境儿童"),
+                "高校毕业生": ("高校毕业生", "毕业"),
+            }
+            anchors = anchor_map.get(ident, ())
+            if not anchors or any(a in (raw_text or "") for a in anchors):
+                eligibility_facts["identities"].append(ident)
+                if ident not in extracted_facts.setdefault("identities", []):
+                    extracted_facts["identities"].append(ident)
+
+    # 4. Poverty causes / health / needs / resolved_needs / intent_signals
+    for cause in llm_payload.get("poverty_causes") or []:
+        if isinstance(cause, str) and cause and cause not in eligibility_facts.setdefault("poverty_causes", []):
+            if cause in (raw_text or ""):
+                eligibility_facts["poverty_causes"].append(cause)
+
+    for htag in llm_payload.get("health_tags") or []:
+        if isinstance(htag, str) and htag and htag not in eligibility_facts.setdefault("health_tags", []):
+            eligibility_facts["health_tags"].append(htag)
+
+    for bool_key in ("has_medical_need", "has_housing_need", "has_industry_need"):
+        if bool_key == "has_housing_need" and eligibility_facts.get("housing_safe") is True:
+            continue
+        if llm_payload.get(bool_key) is True and eligibility_facts.get(bool_key) is None:
+            eligibility_facts[bool_key] = True
+            extracted_facts[bool_key] = True
+
+    if eligibility_facts.get("household_dibao_absent") is True and clues.get("ambiguous_identities"):
+        clues["ambiguous_identities"] = [i for i in clues["ambiguous_identities"] if i != "低保对象"]
+    if eligibility_facts.get("household_tek_absent") is True and clues.get("ambiguous_identities"):
+        clues["ambiguous_identities"] = [i for i in clues["ambiguous_identities"] if i != "特困人员"]
+
+    for u_need in llm_payload.get("uncertain_needs") or []:
+        if isinstance(u_need, str) and u_need.strip() and u_need.strip() not in clues["uncertain_needs"]:
+            clues["uncertain_needs"].append(u_need.strip())
+
+    intent_signals = clues.setdefault("intent_signals", [])
+    for sig in llm_payload.get("intent_signals") or []:
+        if isinstance(sig, str) and sig.strip() in _VALID_INTENT_SIGNALS and sig.strip() not in intent_signals:
+            intent_signals.append(sig.strip())
+
+    resolved_needs = clues.setdefault("resolved_needs", [])
+    for rn in llm_payload.get("resolved_needs") or []:
+        if not isinstance(rn, dict):
+            continue
+        cat = str(rn.get("need_category") or "").strip()
+        prob = str(rn.get("problem") or "").strip()
+        q_str = str(rn.get("query") or prob).strip()
+        willingness = str(rn.get("willingness") or "EXPLICIT").strip().upper()
+        if not (prob or q_str):
+            continue
+        resolved_needs.append({
+            "need_category": cat,
+            "problem": prob,
+            "willingness": willingness if willingness in ("EXPLICIT", "IMPLICIT", "UNCERTAIN") else "EXPLICIT",
+            "member": str(rn.get("member") or "整户").strip(),
+            "query": q_str,
+            "evidence": str(rn.get("evidence") or "").strip(),
+        })
+        if cat and cat not in clues["uncertain_needs"]:
+            clues["uncertain_needs"].append(cat)
+        if q_str and q_str not in clues["query_terms"]:
+            clues["query_terms"].append(q_str)
+
+    already_received = clues.setdefault("already_received_benefits", [])
+    for arb in llm_payload.get("already_received_benefits") or []:
+        if isinstance(arb, str) and arb.strip() and arb.strip() not in already_received:
+            already_received.append(arb.strip())
+
+    # 5. Conflicts & evidence preservation
+    llm_ev = llm_payload.get("evidence")
+    if isinstance(llm_ev, dict):
+        for k, v in llm_ev.items():
+            if isinstance(v, str) and v.strip() and k not in evidence_map:
+                evidence_map[k] = {"text": v.strip(), "source": "LLM"}
+
+    for conf in llm_payload.get("conflicts") or []:
+        if isinstance(conf, dict) and conf.get("detail"):
+            clues["conflicts"].append({"field": str(conf.get("field") or "unknown"), "detail": str(conf["detail"])})
+            extra_questions.append(f"信息存在冲突：{conf['detail']}，请核实。")
+
+    for hint in llm_payload.get("missing_hints") or []:
+        if isinstance(hint, str) and hint.strip():
+            clues["missing_hints"].append(hint.strip())
+
+    # 6. Member enrichment: match existing members or append new ones with explicit per-member isolation
+    llm_members = llm_payload.get("members") or []
+    if isinstance(llm_members, list) and llm_members:
+        existing_members = eligibility_facts.setdefault("members", [])
+        by_role = {m.get("role_name"): m for m in existing_members if m.get("role_name")}
+        for lm in llm_members:
+            if not isinstance(lm, dict):
+                continue
+            rname = str(lm.get("role_name") or "").strip()
+            if not rname:
+                continue
+            target = by_role.get(rname)
+            if target is None:
+                target = next(
+                    (
+                        m for m in existing_members
+                        if (m.get("base_role") and m["base_role"] == rname)
+                        or (m.get("role_name") and (rname in m["role_name"] or m["role_name"] in rname))
+                    ),
+                    None,
+                )
+            if target is None:
+                target = {
+                    "member_ref_id": f"P{len(existing_members) + 1:02d}",
+                    "role_name": rname,
+                    "health_tags": [],
+                }
+                existing_members.append(target)
+                by_role[rname] = target
+
+            if target.get("age") is None and isinstance(lm.get("age"), int) and 0 <= lm["age"] <= 120:
+                target["age"] = lm["age"]
+            if target.get("labor_capacity") is None and isinstance(lm.get("labor_capacity"), str) and lm["labor_capacity"].strip():
+                target["labor_capacity"] = lm["labor_capacity"].strip()
+            if target.get("is_student") is None and isinstance(lm.get("is_student"), bool):
+                target["is_student"] = lm["is_student"]
+            if isinstance(lm.get("education_stages"), list) and target.get("is_student") is not False:
+                cur_stages = target.setdefault("education_stages", [])
+                for st in lm["education_stages"]:
+                    if isinstance(st, str) and st and st not in cur_stages:
+                        cur_stages.append(st)
+            if target.get("boarding") is None and isinstance(lm.get("boarding"), bool):
+                target["boarding"] = lm["boarding"]
+            for htag in lm.get("health_tags") or []:
+                if isinstance(htag, str) and htag and htag not in target.setdefault("health_tags", []):
+                    target["health_tags"].append(htag)
+                    if any(k in htag for k in ("大病", "重病", "慢性病")) and not eligibility_facts.get("has_medical_need"):
+                        eligibility_facts["has_medical_need"] = True
+                        extracted_facts["has_medical_need"] = True
+            for bkey in (
+                "disability_certified",
+                "pension_insurance_enrolled",
+                "confirmed_out_of_province_work",
+                "first_skill_assessment",
+                "skill_assessment_certificate",
+                "vocational_student",
+            ):
+                if target.get(bkey) is None and isinstance(lm.get(bkey), bool):
+                    target[bkey] = lm[bkey]
+            if target.get("disability_level") is None and isinstance(lm.get("disability_level"), (int, str)) and str(lm["disability_level"]).strip():
+                target["disability_level"] = lm["disability_level"]
+            if target.get("out_of_province_work_months") is None and isinstance(lm.get("out_of_province_work_months"), (int, float)):
+                target["out_of_province_work_months"] = int(lm["out_of_province_work_months"])
+            if target.get("work_location") is None and isinstance(lm.get("work_location"), str) and lm["work_location"].strip():
+                target["work_location"] = lm["work_location"].strip()
+            if (
+                (target.get("first_skill_assessment") is True or target.get("skill_assessment_certificate") is True)
+                and target.get("skill_subsidy_audience") is None
+                and (eligibility_facts.get("identities") or eligibility_facts.get("poverty_causes"))
+            ):
+                target["skill_subsidy_audience"] = True
+                if target.get("is_student") is False and target.get("vocational_student") is None:
+                    target["vocational_student"] = False
+            if not ambiguous_text_guard:
+                for ikey in ("receives_dibao", "receives_tek"):
+                    if target.get(ikey) is None and isinstance(lm.get(ikey), bool):
+                        target[ikey] = lm[ikey]
+            if isinstance(lm.get("evidence"), str) and lm["evidence"].strip():
+                evidence_map[f"member:{target['role_name']}"] = {"text": lm["evidence"].strip(), "source": "LLM"}
+
+    return eligibility_facts, extracted_facts, clues, extra_questions

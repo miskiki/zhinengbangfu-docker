@@ -1,0 +1,33 @@
+# 本地配置与凭据
+.env
+.env.*
+!.env.example
+
+# 运行时数据
+/backend/storage/
+/tests/verification_report.txt
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# 前端
+node_modules/
+/frontend/dist/
+
+# 本地编辑器与 Office 临时文件
+.vscode/
+.idea/
+~$*
+Thumbs.db
+
+# 本地隔离工作区（git worktree）
+.worktrees/
+
+# 政策样本数据（含联系方式，不入库）
+/政策文件/
+/policy_files/

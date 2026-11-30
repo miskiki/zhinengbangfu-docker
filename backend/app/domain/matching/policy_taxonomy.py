@@ -1,0 +1,457 @@
+"""Shared domain taxonomy for policy role, narrow audiences, education stages,
+industry crops, benefit family deduplication, and mutual-exclusion resolution.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from typing import Any, Optional
+
+# ---------------------------------------------------------------------------
+# 1. Policy actionability role classification
+# ---------------------------------------------------------------------------
+_REFERENCE_TITLE_RE = re.compile(
+    r"母文件|程序性规则|管理办法|工作指南|实施意见|实施细则|的通知|劳务报酬比例|政策明白纸|"
+    r"(?:安排方案|工作方案|实施方案|行动方案|标准通知|申报通知|工作通知)$"
+)
+_EMPLOYER_SIDE_RE = re.compile(
+    r"吸纳就业|用人单位|企业招用|帮扶车间.{0,6}(?:奖补|补助|补贴)|"
+    r"经营主体|合作社.{0,6}(?:奖补|补助|补贴)|电商企业|服务站点补助"
+)
+_NON_SUBSTANTIVE_ADMIN_RE = re.compile(
+    r"劝返|控辍保学|摸排|排查|宣讲|宣传|家访|建立台账|信息共享|1131|就业之家一站式|农村公路健康发展"
+)
+
+
+def classify_policy_role(
+    title: str,
+    target_groups: str = "",
+    content_text: str = "",
+) -> str:
+    """Classify whether a policy row is directly actionable for a household."""
+    t = (title or "").strip()
+    if _REFERENCE_TITLE_RE.search(t):
+        return "REFERENCE_POLICY"
+    if _EMPLOYER_SIDE_RE.search(f"{t} {target_groups or ''}"):
+        return "EMPLOYER_SIDE"
+    if _NON_SUBSTANTIVE_ADMIN_RE.search(t):
+        return "NON_SUBSTANTIVE_ADMIN"
+    return "ACTIONABLE_HOUSEHOLD"
+
+
+# ---------------------------------------------------------------------------
+# 2. Narrow special-audience tags (HARD guards to prevent false positives)
+# ---------------------------------------------------------------------------
+SPECIAL_TAG_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("新生儿", re.compile(r"新生儿|出生48小时|42天内|遗传四项筛查|听力筛查")),
+    ("孕产妇/备孕", re.compile(r"孕产妇|孕妇|产妇|妊娠\d|产前筛查|产前诊断|地中海贫血|婚检|孕优检|生育报销|叶酸|出生缺陷防控")),
+    ("孤儿/事实无人抚养", re.compile(r"孤儿|事实无人抚养|福彩圆梦")),
+    ("艾滋病病毒感染儿童", re.compile(r"艾滋病")),
+    ("水库移民", re.compile(r"水库移民")),
+    ("计生特殊家庭", re.compile(r"计划生育|计生特殊|独生子女伤残|独生子女死亡|失独")),
+    ("高校毕业生", re.compile(r"高校毕业生|毕业学年")),
+    ("残疾儿童", re.compile(r"残疾儿童")),
+    ("重度残疾", re.compile(r"重度残疾")),
+    ("残疾人机动轮椅车", re.compile(r"机动轮椅车|轮椅车燃油")),
+    ("先天性/特定病种", re.compile(r"先心病|先天性心脏病|唇腭裂|白内障|严重精神障碍|耐多药结核")),
+    ("退役军人/优抚", re.compile(r"退役军人|优抚对象|军烈属")),
+    ("失业/就业困难", re.compile(r"失业人员|就业困难人员|灵活就业人员")),
+]
+
+
+_BROAD_AID_IDENTITY_RE = re.compile(r"低保|特困|脱贫|监测|防止返贫|返贫致贫")
+
+
+def extract_policy_special_tags(
+    title: str,
+    target_groups: str = "",
+    conditions: str = "",
+    content_text: str = "",
+) -> list[str]:
+    """Extract narrow special-audience tags that MUST be satisfied by the household/member."""
+    t = title or ""
+    cnd = conditions or ""
+    cnt = content_text or ""
+    tags: list[str] = []
+
+    # 1. 妇幼/新生儿/孕产妇守卫（含“民生实事”“出生缺陷防控服务”等泛称标题，只要条件/内容主语为新生儿或孕妇）
+    for stage_tag in ("新生儿", "孕产妇/备孕"):
+        pat = dict(SPECIAL_TAG_PATTERNS)[stage_tag]
+        if stage_tag == "新生儿" and re.search(r"资助参保|医保补助", t):
+            continue
+        if pat.search(t) or pat.search(cnd) or (t == "民生实事" and pat.search(cnt)):
+            tags.append(stage_tag)
+
+    for tag, pat in SPECIAL_TAG_PATTERNS:
+        if tag in ("新生儿", "孕产妇/备孕"):
+            continue
+        if pat.search(t) and tag not in tags:
+            tags.append(tag)
+    if tags:
+        return tags
+
+    tgt = target_groups or ""
+    if not _BROAD_AID_IDENTITY_RE.search(tgt):
+        for tag, pat in SPECIAL_TAG_PATTERNS:
+            if pat.search(tgt) and tag not in tags:
+                tags.append(tag)
+    if not tags and cnd:
+        if "感染艾滋病病毒" in cnd or "艾滋病" in cnd:
+            tags.append("艾滋病病毒感染儿童")
+        elif "儿童" in t and re.search(r"父母(?:双方|一方).{0,18}(?:死亡|失踪|重残|服刑|戒毒|撤销监护)", cnd):
+            tags.append("孤儿/事实无人抚养")
+    if not tags and cnd and not _BROAD_AID_IDENTITY_RE.search(f"{tgt} {cnd}"):
+        for tag in ("水库移民", "计生特殊家庭", "先天性/特定病种", "失业/就业困难", "残疾人机动轮椅车"):
+            pat = dict(SPECIAL_TAG_PATTERNS)[tag]
+            if pat.search(cnd) and tag not in tags:
+                tags.append(tag)
+    return tags
+
+
+def extract_member_special_tags(text: str, health_tags: Optional[list[str]] = None) -> list[str]:
+    """Extract narrow special-audience tags present in household/member facts."""
+    tags: list[str] = []
+    src = text or ""
+    h_str = " ".join(health_tags or [])
+    for tag, pat in SPECIAL_TAG_PATTERNS:
+        if re.search(rf"(?:不是|并非|非|无|没有).{{0,4}}(?:{pat.pattern})", src):
+            continue
+        if tag == "孕产妇/备孕":
+            if re.search(r"孕妇|孕产妇|怀孕|妊娠|产妇|备孕|分娩|待产", src):
+                tags.append(tag)
+            continue
+        if pat.search(src) or pat.search(h_str):
+            if tag not in tags:
+                tags.append(tag)
+    if "返乡农民工" in src and not re.search(r"(?:不是|非|并非)返乡农民工", src):
+        tags.append("返乡农民工")
+    # Map explicit severe disability level (一级/二级残疾) to 重度残疾
+    if "重度残疾" not in tags and re.search(r"[一二12]级.{0,4}残疾|重度.{0,4}残疾", f"{src} {h_str}"):
+        tags.append("重度残疾")
+    return tags
+
+
+# ---------------------------------------------------------------------------
+# 3. Education stage taxonomy
+# ---------------------------------------------------------------------------
+EDU_STAGE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("学前", re.compile(r"学前|幼儿园|学龄前")),
+    ("小学", re.compile(r"小学|(?<![高中职专技院学大硕博])[一二三四五六1-6]年级|义务教育")),
+    ("初中", re.compile(r"初中|初[一二三]|[七八九7-9]年级|义务教育")),
+    ("高中", re.compile(r"普通高中|高中阶段|高[一二三]|高中(?!职)")),
+    ("中职", re.compile(r"中职|中等职业|中专|(?<!高)职高|技工学校|技工院校|技校|技师学院|雨露计划")),
+    ("高职", re.compile(r"高职|高等职业|高职高专|高专|雨露计划")),
+    ("本专科", re.compile(r"本专科|本科|专科|大专|高职高专|普通高校|高校学生|大学生|高考入学|生源地信用助学贷款|国家助学贷款|高等教育(?!—研究生)")),
+    ("研究生", re.compile(r"研究生|硕士|博士")),
+]
+
+
+def extract_policy_education_stages(
+    title: str,
+    target_groups: str = "",
+    conditions: str = "",
+    category_1: str = "",
+    content_text: str = "",
+) -> list[str]:
+    """Extract applicable education stages for an education policy."""
+    if "教育" not in (category_1 or "") and not re.search(
+        r"学前|幼儿园|义务教育|寄宿生|非寄宿生|寄宿制|高中|中职|高职|雨露计划|助学金|助学贷款|免学费|免学杂费|课后服务|高考入学|研究生|本专科",
+        f"{title or ''} {conditions or ''}",
+    ):
+        return []
+    # Prefer title first (most accurate); fall back to target + conditions, then content_text
+    stages: list[str] = []
+    for stage, pat in EDU_STAGE_PATTERNS:
+        if pat.search(title or "") and stage not in stages:
+            stages.append(stage)
+    if not stages:
+        combined = f"{target_groups or ''} {conditions or ''}"
+        for stage, pat in EDU_STAGE_PATTERNS:
+            if pat.search(combined) and stage not in stages:
+                stages.append(stage)
+    if not stages and content_text:
+        for stage, pat in EDU_STAGE_PATTERNS:
+            if pat.search(content_text) and stage not in stages:
+                stages.append(stage)
+    # 义务教育保障类（含寄宿生/非寄宿生补助、营养改善等）若未显式写明学段，默认限定小学/初中
+    if not stages and (
+        category_1 == "义务教育保障"
+        or any(w in (title or "") for w in ("寄宿生", "非寄宿生", "营养改善"))
+    ):
+        stages = ["小学", "初中"]
+    return stages
+
+
+def infer_member_education_stages(
+    text: str = "",
+    age: Optional[int] = None,
+    is_student: Optional[bool] = None,
+) -> list[str]:
+    """Infer education stage(s) of a student member from text and/or age."""
+    stages: list[str] = []
+    src = text or ""
+    has_non_compulsory = bool(
+        re.search(r"幼儿园|学前|学龄前|普通高中|高中|高[一二三]|中职|中专|(?<!高)职高|技校|技工学校|技工院校|技师学院|中等职业|高职|高职高专|大专|高专|高等职业|大学|本科|专科|高校|本专科|研究生|硕士|博士", src)
+    )
+    for stage, pat in [
+        ("学前", re.compile(r"幼儿园|学前|学龄前")),
+        ("小学", re.compile(r"小学" if has_non_compulsory else r"小学|(?<![高中职专技院学大硕博])[一二三四五六1-6]年级")),
+        ("初中", re.compile(r"初中|初[一二三]|[七八九7-9]年级")),
+        ("高中", re.compile(r"普通高中|高中(?!职)|高[一二三]")),
+        ("中职", re.compile(r"中职|中专|(?<!高)职高|技校|技工学校|技工院校|技师学院|中等职业")),
+        ("高职", re.compile(r"高职|高职高专|大专|高专|高等职业")),
+        ("本专科", re.compile(r"大学|本科|专科|大专|高职高专|高校|本专科")),
+        ("研究生", re.compile(r"研究生|硕士|博士")),
+    ]:
+        if pat.search(src) and stage not in stages:
+            stages.append(stage)
+    if stages:
+        return stages
+    if is_student is True and age is not None:
+        if 3 <= age <= 5:
+            return ["学前"]
+        if 6 <= age <= 12:
+            return ["小学"]
+        if 13 <= age <= 15:
+            return ["初中"]
+        if 16 <= age <= 18:
+            return ["高中", "中职"]
+        if 19 <= age <= 23:
+            return ["高职", "本专科"]
+        if 24 <= age <= 28:
+            return ["研究生"]
+    return stages
+
+
+# ---------------------------------------------------------------------------
+# 4. Industry crop/livestock taxonomy
+# ---------------------------------------------------------------------------
+INDUSTRY_CROP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("水稻", re.compile(r"水稻|稻谷|早稻|晚稻|双季稻|再生稻")),
+    ("油茶", re.compile(r"油茶")),
+    ("蜜柚", re.compile(r"蜜柚|柚子")),
+    ("脐橙", re.compile(r"脐橙|柑橘|橘柚")),
+    ("茶叶", re.compile(r"茶叶|茶园|白茶|绿茶")),
+    ("蔬菜", re.compile(r"蔬菜|大棚蔬菜|高山蔬菜|设施蔬菜")),
+    ("中药材", re.compile(r"中药材|药材")),
+    ("烟叶", re.compile(r"烟叶|烤烟")),
+    ("牛", re.compile(r"肉牛|奶牛|黄牛|养牛|牛舍")),
+    ("猪", re.compile(r"生猪|能繁母猪|养猪")),
+    ("羊", re.compile(r"肉羊|山羊|黑山羊|养羊")),
+    ("家禽", re.compile(r"家禽|蛋鸡|肉鸡|土鸡|麻鸭|养鸭|养鹅|肉鸽")),
+    ("水产", re.compile(r"水产|养鱼|小龙虾|稻渔|稻虾|特种水产")),
+    ("食用菌", re.compile(r"食用菌|香菇|木耳|竹荪")),
+    ("蜜蜂", re.compile(r"蜜蜂|养蜂|中蜂")),
+    ("红薯", re.compile(r"红薯|番薯|甘薯")),
+    ("牧草", re.compile(r"牧草")),
+    ("花生", re.compile(r"花生")),
+    ("大豆", re.compile(r"大豆")),
+    ("玉米", re.compile(r"玉米")),
+    ("竹", re.compile(r"毛竹|竹林|雷竹")),
+    ("蚕桑", re.compile(r"蚕桑|桑蚕")),
+    ("林果", re.compile(r"林果|果树|猕猴桃|杨梅|蓝莓|桃树|水蜜桃|黄桃|蜜桃|李子|奈李|梨树|雪梨|翠冠梨|葡萄|火龙果")),
+]
+
+
+def extract_industry_crops(
+    title: str = "",
+    category_3: str = "",
+    conditions: str = "",
+) -> list[str]:
+    """Extract specific crop/livestock tags from a policy or household text."""
+    # Check title + category_3 first to avoid noisy boilerplate matches
+    primary = f"{title or ''} {category_3 or ''}"
+    crops: list[str] = []
+    for crop, pat in INDUSTRY_CROP_PATTERNS:
+        if pat.search(primary) and crop not in crops:
+            crops.append(crop)
+    if not crops and conditions:
+        for crop, pat in INDUSTRY_CROP_PATTERNS:
+            if pat.search(conditions) and crop not in crops:
+                crops.append(crop)
+    return crops
+
+
+# ---------------------------------------------------------------------------
+# 5. Semantic Benefit Family Key (for Province/City/County folding & dedup)
+# ---------------------------------------------------------------------------
+_BENEFIT_FAMILY_RULES: list[tuple[str, re.Pattern[str]]] = [
+    ("低保标准", re.compile(r"(?:最低生活保障|城乡低保|农村低保|城市低保).{0,8}(?:标准|省定标准|保障|$)")),
+    ("特困供养标准", re.compile(r"特困人员.{0,8}(?:基本生活|供养|救助供养)")),
+    ("特困照料护理", re.compile(r"特困人员.{0,6}照料护理")),
+    ("医疗救助", re.compile(r"医疗救助(?!.*母文件)")),
+    ("大病保险", re.compile(r"大病保险")),
+    ("资助参保", re.compile(r"资助参保|医保补助|定额医保补助|参保资助")),
+    ("先诊疗后付费", re.compile(r"先诊疗后付费")),
+    ("一站式结算", re.compile(r"一站式结算")),
+    ("专项救治", re.compile(r"专项救治")),
+    ("雨露计划", re.compile(r"雨露计划")),
+    ("义务教育生活补助", re.compile(r"义务教育.{0,12}(?:生活补助|寄宿生补助|非寄宿生补助)")),
+    ("义务教育免学杂费", re.compile(r"义务教育.{0,8}免学杂费")),
+    ("普通高中国家助学金", re.compile(r"普通高中.{0,6}国家助学金")),
+    ("普通高中免学费", re.compile(r"普通高中.{0,6}免学(?:杂)?费")),
+    ("中职国家助学金", re.compile(r"(?:中等职业|中职).{0,6}国家助学金")),
+    ("中职免学费", re.compile(r"(?:中等职业|中职).{0,6}免学费")),
+    ("学前教育资助", re.compile(r"学前教育.{0,6}(?:资助|补助)")),
+    ("本专科国家助学金", re.compile(r"(?:本专科|普通高校).{0,6}国家助学金")),
+    ("研究生国家助学金", re.compile(r"研究生.{0,6}国家助学金")),
+    ("国家助学贷款", re.compile(r"(?:国家|生源地信用)助学贷款")),
+    ("高考入学资助", re.compile(r"高考入学.{0,6}资助")),
+    ("帮扶小额信贷", re.compile(r"小额信贷")),
+    ("防贫保险", re.compile(r"防贫保(?:险)?")),
+    ("公益性岗位", re.compile(r"(?:公益性岗位|乡村公益岗位|保洁员等从事公益性)")),
+    ("省外务工交通补贴", re.compile(r"(?:省外|外出)务工.{0,6}交通补贴")),
+    ("就业技能培训补贴", re.compile(r"(?:免费)?(?:就业|职业)技能培训")),
+    ("职业培训生活费补贴", re.compile(r"(?:职业|技能)培训生活费补贴")),
+    ("养老保险代缴", re.compile(r"养老保险.{0,8}代缴|代缴.{0,6}养老保险|贫困人员基本养老保险应保尽保")),
+    ("危房改造", re.compile(r"危房改造")),
+    ("困难残疾人生活补贴", re.compile(r"困难残疾人生活补贴")),
+    ("重度残疾人护理补贴", re.compile(r"重度残疾人护理补贴")),
+    ("残疾人轮椅车燃油补贴", re.compile(r"机动轮椅车燃油补贴")),
+    ("高龄补贴", re.compile(r"高龄(?:老人)?补贴|80周岁以上老年人")),
+    ("到户产业奖补", re.compile(r"到户产业奖补")),
+]
+
+_REGION_PREFIX_RE = re.compile(
+    r"^(?:江西省|[\u4e00-\u9fa5]{2,4}(?:市|县|区|管理局|新区管委会|经开区))+"
+)
+_YEAR_PREFIX_RE = re.compile(r"^20\d{2}年?")
+_PARENS_SUFFIX_RE = re.compile(r"[（(][^（）()]{0,24}(?:口径|文号|省定|省级|赣[农金财民人教医卫住水林乡].*?)[）)]")
+_GENERIC_SUFFIX_RE = re.compile(r"(?:政策标准|补贴标准|补助标准|保障标准|标准|政策)$")
+
+
+def normalize_policy_title(title: str) -> str:
+    """Normalize a policy title by stripping region prefixes, years, doc codes, and generic suffixes."""
+    t = unicodedata.normalize("NFKC", title or "").strip()
+    t = re.sub(r"\s+", "", t)
+    t = _YEAR_PREFIX_RE.sub("", t)
+    t = _REGION_PREFIX_RE.sub("", t)
+    t = _PARENS_SUFFIX_RE.sub("", t)
+    t = _GENERIC_SUFFIX_RE.sub("", t)
+    return t or re.sub(r"\s+", "", unicodedata.normalize("NFKC", title or ""))
+
+
+def compute_benefit_family_key(
+    category_1: str,
+    category_2: Optional[str],
+    category_3: Optional[str],
+    title: str,
+) -> tuple[str, str]:
+    """Return a semantic (group_type, canonical_family_key) for folding provincial/county & duplicate rows."""
+    t = unicodedata.normalize("NFKC", title or "").strip()
+    for fam_name, pat in _BENEFIT_FAMILY_RULES:
+        if pat.search(t):
+            # Distinguish crop-specific industry subsidies from generic 到户产业奖补
+            return ("BENEFIT_FAMILY", fam_name)
+
+    norm_t = normalize_policy_title(t)
+    # 产业帮扶下若包含明确的三级分类（如鸡、茶叶、早稻、油茶），按品种保留独立键，避免不同种养品种被误折叠
+    if category_1 == "产业帮扶" and category_3 and category_3.strip():
+        return ("INDUSTRY_CROP", f"{norm_t}:{category_3.strip()}")
+
+    return ("NORMALIZED_TITLE", f"{category_1 or ''}:{norm_t}")
+
+
+# ---------------------------------------------------------------------------
+# 6. Mutual-exclusion tier detection
+# ---------------------------------------------------------------------------
+def detect_mutex_group(title: str) -> Optional[tuple[str, str]]:
+    """Detect mutually exclusive tier group and sub-tier for a measure."""
+    t = title or ""
+    if "特困人员照料护理补贴" in t:
+        for tier in ("一类区域", "二类区域", "三类区域"):
+            if tier in t:
+                return ("特困照料护理区域档", tier)
+    if "特困" in t and ("失能" in t or "全自理" in t):
+        if "全自理" in t:
+            return ("特困自理失能档", "全自理")
+        if "失能" in t:
+            return ("特困自理失能档", "失能/半失能")
+    if "义务教育" in t and ("寄宿生" in t or "非寄宿生" in t):
+        if "非寄宿" in t:
+            return ("义务教育寄宿档", "非寄宿")
+        return ("义务教育寄宿档", "寄宿")
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 7. Farming-fact assessment & willingness-driven policy gate
+# ---------------------------------------------------------------------------
+_FARMING_FACT_RE = re.compile(
+    r"务农|耕地\s*[1-9]|耕地面积.{0,6}[1-9]|农田|水田|旱地|林地|果园|"
+    r"(?:种植|养殖).{0,12}(?:\d+|水稻|稻谷|油茶|蔬菜|果|牛|羊|猪|鸡|鸭|鱼|蜜蜂|茶叶|脐橙|蜜柚)|"
+    r"农林产品|农业生产|生产经营性收入.{0,12}总收入\s*[1-9]"
+)
+_NO_FARMING_RE = re.compile(r"无耕地|没有耕地|不务农|未务农|无农田|无人务农")
+
+
+def assess_household_farming_facts(
+    facts: dict[str, Any],
+    raw_text: str = "",
+    survey_profile: Optional[dict[str, Any]] = None,
+) -> bool:
+    """Return True if the household has actual farming/farmland/agri-forestry facts or farming willingness."""
+    if facts.get("has_industry_need") or (facts.get("industry_crops") or []):
+        return True
+    if isinstance(survey_profile, dict) and survey_profile.get("has_survey"):
+        directives = survey_profile.get("directives") or {}
+        if directives.get("supplement_planting") or directives.get("supplement_breeding"):
+            return True
+    txt = raw_text or ""
+    if txt and _FARMING_FACT_RE.search(txt) and not _NO_FARMING_RE.search(txt):
+        return True
+    return False
+
+
+def classify_policy_intent_gate(
+    title: str,
+    category_1: str = "",
+    conditions: str = "",
+) -> Optional[str]:
+    """Identify policies that require specific household activity or subjective willingness
+    (rather than being unconditional safety-net entitlements).
+    """
+    t = (title or "").strip()
+    c1 = (category_1 or "").strip()
+
+    # 1. 农机购置/农林生产设施类（生产生活条件改善）
+    if any(w in t for w in ("农机购置", "农机报废", "农业机械", "耕地地力保护")):
+        return "AGRI_EQUIPMENT"
+
+    # 2. 金融信贷/贴息类（小额信贷、创业担保贷款等）
+    if c1 == "金融帮扶" and any(w in t for w in ("小额信贷", "信贷通", "贷款", "贴息")):
+        return "FINANCE_LOAN"
+
+    # 3. 创业补贴/创业培训类（强意愿驱动）
+    if any(w in t for w in ("创业补贴", "创业培训", "低成本创业", "创业担保贷款", "就业创业贷款")):
+        return "ENTREPRENEURSHIP"
+
+    # 已完成鉴定的补贴由证书和鉴定事实判断。
+    if "技能鉴定补贴" in t:
+        return None
+    if any(w in t for w in ("技能培训", "职业培训", "乡村工匠")):
+        return "SKILL_TRAINING"
+
+    # 5. 公益性岗位类（意愿驱动）
+    if c1 == "公益岗位帮扶" or any(w in t for w in ("公益性岗位", "乡村公益岗位")):
+        return "PUBLIC_JOB"
+
+    # 6. 外出/省外务工交通补贴（需明确外出/省外务工事实）
+    if any(w in t for w in ("务工交通补贴", "一次性交通补贴", "交通补贴")):
+        return "MIGRANT_TRANSPORT"
+
+    # 7. 求职补贴（需应届高校毕业生/明确求职身份）
+    if "求职补贴" in t or "求职创业补贴" in t:
+        return "JOB_SEEKING"
+
+    # 8. 免费疾病筛查/体检/义诊（如结直肠癌筛查、两癌筛查、健康体检：无患病/非因病家庭不建议推送）
+    if any(w in t for w in ("结直肠癌筛查", "两癌筛查", "宫颈癌筛查", "乳腺癌筛查", "肺癌筛查", "胃癌筛查", "免费体检", "健康体检", "义诊")):
+        return "HEALTH_SCREENING"
+
+    # 9. 倾斜救助/低保边缘/刚性支出互斥或高收入门槛控制
+    if "倾斜救助" in t:
+        return "TILTED_MEDICAL_AID"
+
+    return None
+

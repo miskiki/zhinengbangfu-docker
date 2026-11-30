@@ -1,0 +1,146 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "JiangxiSmartAidRuleDSL",
+  "description": "江西省智能帮扶系统受控资格规则DSL Schema（白名单算子、三值逻辑、禁止任意脚本执行）",
+  "type": "object",
+  "required": ["schema_version", "rule_version_id", "scope", "eligibility", "approval_state"],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "enum": ["1.0", "1.1", "1.2"]
+    },
+    "rule_version_id": {
+      "type": "string"
+    },
+    "scope": {
+      "type": "string",
+      "enum": ["PERSON", "FAMILY"]
+    },
+    "eligibility": {
+      "$ref": "#/$defs/conditionGroup"
+    },
+    "exclusions": {
+      "$ref": "#/$defs/conditionGroup"
+    },
+    "combination": {
+      "type": "object",
+      "properties": {
+        "mutex_measure_ids": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "allow_stacking": {
+          "type": "boolean",
+          "default": true
+        },
+        "note": {
+          "type": "string"
+        }
+      }
+    },
+    "amount": {
+      "type": ["object", "null"],
+      "properties": {
+        "calc_mode": {
+          "type": "string",
+          "enum": ["FIXED", "TIERED", "RATIO", "DIFF", "CAPPED", "SERVICE_ONLY", "UNSPECIFIED"]
+        },
+        "standard_value": {
+          "type": ["string", "number", "null"]
+        },
+        "max_limit": {
+          "type": ["string", "number", "null"]
+        },
+        "unit": {
+          "type": ["string", "null"]
+        },
+        "cycle": {
+          "type": ["string", "null"]
+        },
+        "display_text": {
+          "type": "string"
+        },
+        "amount_status": {
+          "type": "string",
+          "enum": ["VERIFIED", "UNIT_UNVERIFIED", "POLICY_TEXT_ONLY"]
+        }
+      }
+    },
+    "source_ref_ids": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "approval_state": {
+      "type": "string",
+      "enum": ["DRAFT", "AUTO_ACTIVATED", "APPROVED", "REJECTED", "PENDING_REVIEW"]
+    }
+  },
+  "$defs": {
+    "conditionGroup": {
+      "type": "object",
+      "properties": {
+        "label": { "type": "string" },
+        "all": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/conditionNode" }
+        },
+        "any": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/conditionNode" }
+        },
+        "not": {
+          "$ref": "#/$defs/conditionNode"
+        }
+      }
+    },
+    "conditionNode": {
+      "type": "object",
+      "properties": {
+        "op": {
+          "type": "string",
+          "enum": [
+            "EQ",
+            "NEQ",
+            "NOT_EQ",
+            "IN",
+            "NOT_IN",
+            "GTE",
+            "GT",
+            "LTE",
+            "BETWEEN",
+            "HAS_IDENTITY",
+            "REGION_APPLIES",
+            "WITHIN_POLICY_VALIDITY",
+            "EXISTS_PERSON",
+            "COUNT_PERSONS",
+            "HOUSEHOLD_SUM",
+            "NOT_ALREADY_RECEIVED",
+            "KEYWORD_MATCH"
+          ]
+        },
+        "field": { "type": "string" },
+        "label": { "type": "string" },
+        "issue_region": { "type": "string" },
+        "value": {},
+        "min": { "type": "number" },
+        "max": { "type": "number" },
+        "unit": { "type": "string" },
+        "required_level": {
+          "type": "string",
+          "enum": ["HARD", "SOFT_VERIFY"],
+          "default": "HARD"
+        },
+        "all": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/conditionNode" }
+        },
+        "any": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/conditionNode" }
+        },
+        "not": { "$ref": "#/$defs/conditionNode" }
+      }
+    }
+  }
+}
+

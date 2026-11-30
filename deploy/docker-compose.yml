@@ -1,0 +1,109 @@
+name: aid-match
+
+services:
+  postgres:
+    image: registry-1.docker.io/pgvector/pgvector:0.8.0-pg17
+    container_name: aid_match_postgres
+    restart: "no"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-aid_match_db}
+      POSTGRES_USER: ${POSTGRES_USER:-aid_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aid_secret_2026}
+      TZ: Asia/Shanghai
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ../migrations/init_pgvector.sql:/docker-entrypoint-initdb.d/01_init_pgvector.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-aid_admin} -d $${POSTGRES_DB:-aid_match_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - internal
+
+  redis:
+    image: registry-1.docker.io/library/redis:7.4-alpine
+    container_name: aid_match_redis
+    restart: "no"
+    command: redis-server --appendonly yes
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - internal
+
+  api:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: aid_match_api
+    restart: "no"
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-aid_admin}:${POSTGRES_PASSWORD:-aid_secret_2026}@postgres:5432/${POSTGRES_DB:-aid_match_db}
+      REDIS_URL: redis://redis:6379/0
+      STORAGE_ROOT: /data/storage
+      POLICY_SAMPLE_DIR: /data/sample_policies
+      TZ: Asia/Shanghai
+      MODEL_LOOPBACK_HOST: ${MODEL_LOOPBACK_HOST-host.docker.internal}
+      CHAT_MODEL_ENDPOINT: ${CHAT_MODEL_ENDPOINT-http://192.168.10.131:8081}
+      CHAT_MODEL_NAME: ${CHAT_MODEL_NAME:-auto}
+      CHAT_MODEL_API_KEY: ${CHAT_MODEL_API_KEY:-}
+      EMBEDDING_MODEL_ENDPOINT: ${EMBEDDING_MODEL_ENDPOINT-http://192.168.10.131:8083}
+      EMBEDDING_MODEL_NAME: ${EMBEDDING_MODEL_NAME:-auto}
+      EMBEDDING_MODEL_API_KEY: ${EMBEDDING_MODEL_API_KEY:-}
+      RERANKER_MODEL_ENDPOINT: ${RERANKER_MODEL_ENDPOINT-http://192.168.10.131:8084}
+      RERANKER_MODEL_NAME: ${RERANKER_MODEL_NAME:-auto}
+      RERANKER_MODEL_API_KEY: ${RERANKER_MODEL_API_KEY:-}
+    ports:
+      # 局域网模式：默认监听所有网卡（0.0.0.0），同事可通过 http://<本机IP>:8000 访问
+      - "${BIND_HOST:-0.0.0.0}:${API_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    volumes:
+      - storage_data:/data/storage
+      # 政策样本目录：Windows 下为 ../政策文件；Linux 建议叠加 docker-compose.linux.yml
+      - ../${POLICY_DIR:-政策文件}:/data/sample_policies:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - internal
+      - egress
+
+  frontend:
+    build: ../frontend
+    restart: "no"
+    ports:
+      # 局域网模式：默认监听所有网卡（0.0.0.0），同事可通过 http://<本机IP>:5173 访问
+      - "${BIND_HOST:-0.0.0.0}:${FRONTEND_PORT:-5173}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    networks:
+      - internal
+
+volumes:
+  pgdata:
+  redisdata:
+  storage_data:
+
+networks:
+  internal:
+    internal: false
+  egress:
+    driver: bridge
+

@@ -1,0 +1,10 @@
+# Linux 部署覆盖文件（在 docker-compose.yml 基础上叠加使用）
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.linux.yml up -d --build --wait
+#
+# 说明：主 docker-compose.yml 使用中文路径挂载政策目录，Linux 下若目录不存在会直接报错。
+# 本文件改用 OR 语法（目录不存在则自动创建），并支持用 POLICY_DIR 指定政策目录。
+services:
+  api:
+    volumes:
+      - storage_data:/data/storage
+      - ../${POLICY_DIR:-政策文件}:/data/sample_policies:ro
