@@ -124,3 +124,14 @@ python -m pytest tests -q
 
 - PostgreSQL 数据、Redis 数据、上传原件均保存在 Docker 命名卷（`pgdata`、`redisdata`、`storage_data`）中，`docker compose down` 不会删除数据；如需彻底清理请显式执行 `docker compose down -v`。
 - 版本更新前建议先备份数据卷，再执行 `docker compose up -d --build`。
+- 政策样本目录（`政策文件/`）与本地 `deploy/.env` 不纳入版本库，请各自单独备份。
+
+## 同步到云端
+
+Windows 下修改代码后，可在项目根目录执行：
+
+```powershell
+.\sync_to_github.ps1
+```
+
+脚本会把源码与配置同步到本仓库 `main` 分支（自动排除依赖目录、构建产物、政策数据与本地 `.env`），并自动提交、推送。
