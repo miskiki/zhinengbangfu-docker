@@ -184,7 +184,10 @@ def test_100_yuan_pension_uses_approved_source_and_same_member_facts():
         (prefix.replace("非在校生", "高中在读") + "，未参加职工养老保险。", "FALSE"),
         (prefix.replace("江西户籍", "非江西户籍") + "，未参加职工养老保险。", "FALSE"),
         (prefix.replace("49", "68") + "，未参加职工养老保险，正在领取城乡居民养老金。", "FALSE"),
-        (prefix.replace("49", "68") + "，未参加职工养老保险。", "UNKNOWN"),
+        # 68 岁已超过代缴缴费期上限（地方经办口径 16-59 周岁），直接排除而非待核验
+        (prefix.replace("49", "68") + "，未参加职工养老保险。", "FALSE"),
+        # 59 岁仍在缴费期内、参保状态未知 → 由“缴费阶段”推定可代缴（TRUE）
+        (prefix.replace("49", "59") + "，未参加职工养老保险。", "TRUE"),
         (prefix.replace("享受低保", "享受低保或特困待遇") + "，未参加职工养老保险。", "UNKNOWN"),
         ("户主49岁，享受低保，江西户籍，非在校生，已参加职工养老保险；"
          "配偶45岁，不享受低保，不是特困人员，江西户籍，非在校生，未参加职工养老保险。", "UNKNOWN"),
@@ -472,10 +475,15 @@ def test_observed_policy_gates_use_the_correct_beneficiary_and_duration():
         "年满16周岁（不含在校学生）、具有江西省户籍、未参加城镇职工基本养老保险",
         target="低保对象、脱贫户和防止返贫致贫对象",
     )
+    # 代缴属缴费端，地方经办口径 16-59 周岁；60 岁及以上应走待遇，不再代缴。
     facts, _, _ = admit_household_facts([
-        "本户为监测对象。户主68岁，非在校学生，江西户籍，未参加职工养老保险，正在缴纳城乡居民基本养老保险。"
+        "本户为监测对象。户主59岁，非在校学生，江西户籍，未参加职工养老保险，正在缴纳城乡居民基本养老保险。"
     ])
     assert decide(pension, **facts)["verdict"] == "TRUE"
+    over_age, _, _ = admit_household_facts([
+        "本户为监测对象。户主68岁，非在校学生，江西户籍，未参加职工养老保险，正在缴纳城乡居民基本养老保险。"
+    ])
+    assert decide(pension, **over_age)["verdict"] == "FALSE"
 
     skill = compile_rule("职业技能鉴定补贴", "取得职业技能等级证书；其他对象限制原文未说明",
                          target="通过初次职业技能鉴定并取得相应证书者", category="就业帮扶")
@@ -702,11 +710,15 @@ def test_disabled_spouse_pension_policy_excludes_healthy_head_and_negated_dibao_
         assert "林果" not in facts.get("industry_crops", [])
 
         res_combined = decide(combined_rule, **facts)
-        assert res_combined["verdict"] == "UNKNOWN"
-        assert [b["role_name"] for b in res_combined["beneficiaries"]] == ["江秉桃（配偶）"]
+        # 两人均已满60岁且户内有养老金收入 ⇒ 参保状态是已知事实，应直接认定为已享受待遇，
+        # 不再输出“城乡居民养老保险参保状态”待核验（原断言 UNKNOWN 记录的是已修复的缺陷）。
+        assert res_combined["verdict"] == "TRUE"
         assert all("邓帮照" not in r for r in res_combined["matched_reasons"])
         assert any("江秉桃" in r and "重度残疾" in r for r in res_combined["matched_reasons"])
-        assert res_combined["missing_fields"] == ["城乡居民养老保险参保状态"]
+        assert res_combined["missing_fields"] == []
+        assert all("城乡居民养老保险参保状态" not in r for r in res_combined["matched_reasons"])
+        # 关键行为：仅一级重度残疾配偶江秉桃进入认定，健康户主邓帮照不得借用配偶残疾身份
+        assert [b["role_name"] for b in res_combined["beneficiaries"]] == ["江秉桃（配偶）"]
 
         assert decide(local_sub_rule, **facts)["verdict"] == "FALSE"
 

@@ -36,12 +36,13 @@ def test_negated_student_pension_policy_not_inverted():
     assert stu_conds, "Expected NOT_EQ student exclusion condition"
     assert all(c["op"] == "NOT_EQ" for c in stu_conds)
 
-    # A 60yo eligible adult with explicit non-receipt can still be in the contribution phase.
+    # A 59yo eligible adult with explicit non-receipt can still be in the contribution phase.
+    # （代缴属缴费端，地方经办口径 16-59 周岁；60 岁及以上应走待遇，不在此政策范围。）
     adult_facts = {
         "region": "莲花县",
         "identities": ["低保对象"],
         "pension_insurance_enrolled": True,
-        "members": [{"role_name": "户主", "age": 60, "is_student": False, "pension_insurance_enrolled": True,
+        "members": [{"role_name": "户主", "age": 59, "is_student": False, "pension_insurance_enrolled": True,
                      "receives_dibao": True, "jiangxi_hukou": True, "employee_pension_enrolled": False,
                      "receives_pension": False, "health_tags": []}],
     }

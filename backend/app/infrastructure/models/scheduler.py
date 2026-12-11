@@ -1,4 +1,7 @@
-"""Independent scheduling, concurrency limits, timeouts, and budget guards for Chat, Embedding, and Reranker models."""
+"""Independent scheduling, concurrency limits, timeouts, and budget guards for Chat, Embedding, and Reranker models.
+
+中文说明：本模块为对话/嵌入/重排三类模型提供统一的调度层，负责按角色限流、超时控制、预算护栏与失败兜底，向上层只返回结构化结果而不抛异常。
+"""
 
 from __future__ import annotations
 
@@ -12,25 +15,31 @@ from weakref import WeakKeyDictionary
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.infrastructure.models import capacity
 from app.infrastructure.models.gateway import ModelGateway, PRELOADED_PROFILES
 
 logger = logging.getLogger(__name__)
 
 
 class _LoopSemaphorePool:
-    """Maintain per-event-loop semaphores so asyncio.run() in tests never hits cross-loop errors."""
+    """Maintain per-event-loop semaphores so asyncio.run() in tests never hits cross-loop errors.
+
+    中文说明：按事件循环隔离信号量，避免测试中多次 asyncio.run() 触发跨循环错误。
+    """
 
     def __init__(self) -> None:
+        """初始化按事件循环索引的信号量表（弱引用，事件循环回收后自动释放）。"""
         self._by_loop: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, int], asyncio.Semaphore]] = WeakKeyDictionary()
 
     def get(self, role: str, limit: int) -> asyncio.Semaphore:
+        """取（必要时创建）指定角色与并发上限对应的信号量，保证同一事件循环内复用。"""
         loop = asyncio.get_running_loop()
         cap = max(1, int(limit))
-        role_map = self._by_loop.setdefault(loop, {})
+        role_map = self._by_loop.setdefault(loop, {})  # 同一事件循环内按角色缓存信号量表，首次访问时创建。
         key = (role, cap)
         sem = role_map.get(key)
         if sem is None:
-            sem = asyncio.Semaphore(cap)
+            sem = asyncio.Semaphore(cap)  # 并发上限至少为 1，避免配置为 0 时永久阻塞。
             role_map[key] = sem
         return sem
 
@@ -38,23 +47,42 @@ class _LoopSemaphorePool:
 _SEMAPHORES = _LoopSemaphorePool()
 
 
+async def _role_semaphore(role: str, profiles: Optional[dict[str, Any]], configured: int) -> asyncio.Semaphore:
+    """按服务端真实槽位取信号量：单槽位服务端自动收敛为串行，多槽位用满配置上限。
+
+    探测失败（非 llama.cpp / 公网服务）时回退到配置值，行为与改造前一致。
+    """
+    profile = (profiles or {}).get(role)
+    endpoint = (getattr(profile, "endpoint_url", "") or "").strip() if profile else ""
+    limit = await capacity.effective_concurrency(role, endpoint, configured)
+    return _SEMAPHORES.get(role, limit)
+
+
 @dataclass
 class ExecutionBudget:
-    """Tracks elapsed wall time and remaining budget for a single recommendation request or batch."""
+    """Tracks elapsed wall time and remaining budget for a single recommendation request or batch.
+
+    中文说明：记录单次请求/批次的墙钟起点与总预算，用于后续判断是否还值得发起模型调用。
+    """
 
     total_budget_sec: float = field(default_factory=lambda: float(settings.BATCH_REQUEST_BUDGET_SEC))
     started_at: float = field(default_factory=perf_counter)
 
     def remaining_sec(self) -> float:
+        """返回当前请求/批次剩余的预算秒数（可能为负）。"""
         return self.total_budget_sec - (perf_counter() - self.started_at)
 
     def has_budget(self, reserve_sec: float = 0.0) -> bool:
+        """判断剩余预算是否大于保留值，用于决定是否还能继续调用模型。"""
         return self.remaining_sec() > reserve_sec
 
 
 @dataclass
 class ModelCallResult:
-    """Structured outcome for a single scheduled model call."""
+    """Structured outcome for a single scheduled model call.
+
+    中文说明：统一封装一次模型调用的返回值、状态码、耗时与失败细节。
+    """
 
     value: Any
     status: str  # CALLED | DISABLED | SKIPPED_NOT_NEEDED | SKIPPED_NO_ENDPOINT | BUDGET_SKIPPED | FALLBACK_TIMEOUT | FALLBACK_OFFLINE | FALLBACK_ERROR
@@ -63,14 +91,18 @@ class ModelCallResult:
 
 
 class ModelScheduler:
-    """Decoupled scheduler for Chat, Embedding, and Reranker with per-role concurrency and timeouts."""
+    """Decoupled scheduler for Chat, Embedding, and Reranker with per-role concurrency and timeouts.
+
+    中文说明：三类模型的统一入口，内部按角色取信号量并做超时/预算控制。
+    """
 
     @staticmethod
     def _has_active_endpoint(profiles: dict[str, Any], role: str) -> bool:
+        """判断某角色是否配置了启用且非空的端点。"""
         profile = profiles.get(role)
         if not profile:
             return False
-        if not (profile.capability_json or {}).get("active", True):
+        if not (profile.capability_json or {}).get("active", True):  # capability_json 里 active 默认为 True，显式关闭的配置不参与调用。
             return False
         return bool((profile.endpoint_url or "").strip())
 
@@ -88,11 +120,12 @@ class ModelScheduler:
         budget: Optional[ExecutionBudget] = None,
         enabled: bool = True,
     ) -> ModelCallResult:
-        if not enabled:
+        """调度一次对话模型调用：受角色并发、超时与预算约束，失败时返回兜底结果而不抛异常。"""
+        if not enabled:  # 功能开关关闭时直接返回，连端点都不读取。
             return ModelCallResult(None, "DISABLED")
         if profiles is None and db is not None:
             profiles = await ModelGateway.get_profiles(db)
-        if profiles is not None and not cls._has_active_endpoint(profiles, "chat"):
+        if profiles is not None and not cls._has_active_endpoint(profiles, "chat"):  # 配置了 profiles 但没有可用 chat 端点时，跳过调用而不是等待超时。
             return ModelCallResult(None, "SKIPPED_NO_ENDPOINT")
 
         eff_timeout = timeout_sec or (
@@ -100,18 +133,18 @@ class ModelScheduler:
         )
         if budget is not None:
             rem = budget.remaining_sec()
-            if rem <= 1.2:
+            if rem <= 1.2:  # 剩余预算不足 1.2 秒时不再发起请求，留出收尾时间。
                 return ModelCallResult(None, "BUDGET_SKIPPED", detail=f"remaining={rem:.2f}s")
-            eff_timeout = min(eff_timeout, max(1.0, rem - 0.5))
+            eff_timeout = min(eff_timeout, max(1.0, rem - 0.5))  # 把单次超时压缩到剩余预算之内，避免整批请求被一个慢调用拖垮。
 
-        sem = _SEMAPHORES.get("chat", settings.CHAT_CONCURRENCY)
+        sem = await _role_semaphore("chat", profiles, settings.CHAT_CONCURRENCY)
         started = perf_counter()
-        token = PRELOADED_PROFILES.set(profiles) if profiles is not None else None
+        token = PRELOADED_PROFILES.set(profiles) if profiles is not None else None  # 把 profiles 放进上下文变量，供 ModelGateway 内部复用，避免重复查库。
         try:
             async with sem:
                 call_timeout = eff_timeout
                 if budget is not None:
-                    rem_after = budget.remaining_sec()
+                    rem_after = budget.remaining_sec()  # 排队等待信号量期间预算可能已被消耗，拿到锁后需再次检查。
                     if rem_after <= 1.2:
                         return ModelCallResult(None, "BUDGET_SKIPPED", detail=f"remaining={rem_after:.2f}s")
                     call_timeout = min(eff_timeout, max(1.0, rem_after - 0.3))
@@ -123,10 +156,10 @@ class ModelScheduler:
                         temperature=temperature,
                         timeout_sec=call_timeout,
                     ),
-                    timeout=call_timeout + 0.5,
+                    timeout=call_timeout + 0.5,  # 外层 wait_for 比内层超时多留 0.5 秒，让内层先抛自己的超时异常。
                 )
             elapsed = (perf_counter() - started) * 1000
-            if text and str(text).strip():
+            if text and str(text).strip():  # 模型返回空文本按离线兜底处理，避免把空串当成有效回答。
                 return ModelCallResult(str(text).strip(), "CALLED", elapsed)
             return ModelCallResult(None, "FALLBACK_OFFLINE", elapsed)
         except asyncio.TimeoutError:
@@ -138,7 +171,7 @@ class ModelScheduler:
             logger.warning("scheduler.chat_error purpose=%s err=%s", purpose, type(exc).__name__)
             return ModelCallResult(None, "FALLBACK_ERROR", elapsed, type(exc).__name__)
         finally:
-            if token is not None:
+            if token is not None:  # 无论成功失败都恢复上下文变量，防止污染同一任务的后续调用。
                 PRELOADED_PROFILES.reset(token)
 
     @classmethod
@@ -152,36 +185,37 @@ class ModelScheduler:
         budget: Optional[ExecutionBudget] = None,
         enabled: bool = True,
     ) -> ModelCallResult:
+        """批量生成查询向量：按配置分批、受并发与预算约束，返回向量列表或兜底状态。"""
         if not enabled:
             return ModelCallResult(None, "DISABLED")
-        if not texts:
+        if not texts:  # 空输入无需调用模型，直接返回空结果。
             return ModelCallResult([], "SKIPPED_NOT_NEEDED")
         if profiles is None and db is not None:
             profiles = await ModelGateway.get_profiles(db)
         emb_profile = (profiles or {}).get("embedding")
-        if profiles is not None and not cls._has_active_endpoint(profiles, "embedding"):
+        if profiles is not None and not cls._has_active_endpoint(profiles, "embedding"):  # 只有 profiles 明确给出时才判断端点可用性；未传时交给下游自行发现。
             return ModelCallResult(None, "SKIPPED_NO_ENDPOINT")
 
         eff_timeout = timeout_sec or settings.EMBEDDING_TIMEOUT_SEC
         if budget is not None:
             rem = budget.remaining_sec()
-            if rem <= 0.8:
+            if rem <= 0.8:  # 嵌入预算阈值略低于对话，因为单次嵌入耗时更短。
                 return ModelCallResult(None, "BUDGET_SKIPPED", detail=f"remaining={rem:.2f}s")
             eff_timeout = min(eff_timeout, max(0.8, rem - 0.3))
 
-        sem = _SEMAPHORES.get("embedding", settings.EMBEDDING_CONCURRENCY)
+        sem = await _role_semaphore("embedding", profiles, settings.EMBEDDING_CONCURRENCY)
         batch_size = max(1, int(settings.EMBEDDING_QUERY_BATCH_SIZE))
         started = perf_counter()
         all_vecs: list[list[float]] = []
         try:
             async with sem:
                 for offset in range(0, len(texts), batch_size):
-                    chunk = [t[:400] for t in texts[offset:offset + batch_size]]
+                    chunk = [t[:400] for t in texts[offset:offset + batch_size]]  # 单条文本截断到 400 字符，控制请求体大小与服务端耗时。
                     vecs = await asyncio.wait_for(
                         ModelGateway.embed_candidates(db, chunk, emb_profile),
                         timeout=eff_timeout + 0.5,
                     )
-                    if not vecs or len(vecs) != len(chunk):
+                    if not vecs or len(vecs) != len(chunk):  # 返回条数不匹配说明服务端截断或丢批，整批按失败处理。
                         elapsed = (perf_counter() - started) * 1000
                         return ModelCallResult(None, "FALLBACK_OFFLINE", elapsed, "incomplete_embedding_batch")
                     all_vecs.extend(vecs)
@@ -207,9 +241,10 @@ class ModelScheduler:
         budget: Optional[ExecutionBudget] = None,
         enabled: bool = True,
     ) -> ModelCallResult:
+        """对单户候选文档重排：优先在线 reranker，失败时返回 scores=None 由调用方走 RRF 兜底。"""
         if not enabled:
             return ModelCallResult(None, "DISABLED")
-        if len(documents) < 2:
+        if len(documents) < 2:  # 少于两条文档时重排没有意义，直接跳过。
             return ModelCallResult(None, "SKIPPED_NOT_NEEDED")
         if profiles is None and db is not None:
             profiles = await ModelGateway.get_profiles(db)
@@ -219,7 +254,7 @@ class ModelScheduler:
         eff_timeout = timeout_sec or float(
             ((rr_profile.capability_json if rr_profile else {}) or {}).get("timeout_sec", settings.RERANKER_TIMEOUT_SEC)
         )
-        if rr_profile and "qwen" in f"{getattr(rr_profile, 'model_name', '')} {((getattr(rr_profile, 'capability_json', None) or {}).get('nickname', ''))}".lower():
+        if rr_profile and "qwen" in f"{getattr(rr_profile, 'model_name', '')} {((getattr(rr_profile, 'capability_json', None) or {}).get('nickname', ''))}".lower():  # Qwen reranker 走 completions 打分较慢，超时下限抬高到配置值。
             eff_timeout = max(eff_timeout, float(settings.RERANKER_TIMEOUT_SEC))
         if budget is not None:
             rem = budget.remaining_sec()
@@ -227,7 +262,7 @@ class ModelScheduler:
                 return ModelCallResult(None, "BUDGET_SKIPPED", detail=f"remaining={rem:.2f}s")
             eff_timeout = min(eff_timeout, max(0.8, rem - 0.3))
 
-        sem = _SEMAPHORES.get("reranker", settings.RERANKER_CONCURRENCY)
+        sem = await _role_semaphore("reranker", profiles, settings.RERANKER_CONCURRENCY)
         started = perf_counter()
         token = PRELOADED_PROFILES.set(profiles) if profiles is not None else None
         try:
@@ -238,14 +273,14 @@ class ModelScheduler:
                     if rem_after <= 0.8:
                         return ModelCallResult(None, "BUDGET_SKIPPED", detail=f"remaining={rem_after:.2f}s")
                     call_timeout = min(eff_timeout, max(0.8, rem_after - 0.3))
-                scores, mode = await asyncio.wait_for(
+                scores, mode = await asyncio.wait_for(  # 外层 wait_for 同样比内层超时多 0.5 秒。
                     ModelGateway.rerank_candidates(db, query, documents),
                     timeout=call_timeout + 0.5,
                 )
             elapsed = (perf_counter() - started) * 1000
-            if scores is not None and len(scores) == len(documents):
+            if scores is not None and len(scores) == len(documents):  # 分数条数与文档数不一致时不能直接使用，交给兜底逻辑。
                 return ModelCallResult({"scores": scores, "mode": mode}, "CALLED", elapsed)
-            status = "SKIPPED_NO_ENDPOINT" if (profiles is not None and not has_endpoint) else "FALLBACK_OFFLINE"
+            status = "SKIPPED_NO_ENDPOINT" if (profiles is not None and not has_endpoint) else "FALLBACK_OFFLINE"  # 有端点但返回空分数按离线兜底；未配置端点则标记为跳过。
             return ModelCallResult({"scores": None, "mode": mode}, status, elapsed)
         except asyncio.TimeoutError:
             elapsed = (perf_counter() - started) * 1000
@@ -255,6 +290,80 @@ class ModelScheduler:
             elapsed = (perf_counter() - started) * 1000
             logger.warning("scheduler.rerank_error err=%s", type(exc).__name__)
             return ModelCallResult({"scores": None, "mode": "HYBRID_RRF_FALLBACK"}, "FALLBACK_ERROR", elapsed, type(exc).__name__)
+        finally:
+            if token is not None:
+                PRELOADED_PROFILES.reset(token)
+
+    @classmethod
+    async def rerank_docs_batch(
+        cls,
+        db: Optional[AsyncSession],
+        *,
+        batch_inputs: list[tuple[str, list[str]]],
+        profiles: Optional[dict[str, Any]] = None,
+        timeout_sec: Optional[float] = None,
+        budget: Optional[ExecutionBudget] = None,
+        enabled: bool = True,
+    ) -> ModelCallResult:
+        """跨户合并重排：把多户的 (query, docs) 一次性交给 ModelGateway.rerank_batches。
+
+        与 rerank_docs 共用 reranker 信号量、超时与预算护栏；失败时统一返回
+        scores=None，由调用方逐户回退，绝不向上抛异常。
+        """
+        if not enabled:
+            return ModelCallResult(None, "DISABLED")
+        if not batch_inputs:
+            return ModelCallResult([], "SKIPPED_NOT_NEEDED")
+        if profiles is None and db is not None:
+            profiles = await ModelGateway.get_profiles(db)
+        rr_profile = (profiles or {}).get("reranker")
+        has_endpoint = cls._has_active_endpoint(profiles or {}, "reranker")
+        if profiles is not None and not has_endpoint:  # 没有可用 reranker 端点时整批跳过，由调用方逐户回退。
+            return ModelCallResult({"scores": None, "mode": "HYBRID_RRF_FALLBACK"}, "SKIPPED_NO_ENDPOINT")
+
+        eff_timeout = timeout_sec or float(
+            ((rr_profile.capability_json if rr_profile else {}) or {}).get("timeout_sec", settings.RERANKER_TIMEOUT_SEC)
+        )
+        if rr_profile and "qwen" in f"{getattr(rr_profile, 'model_name', '')} {((getattr(rr_profile, 'capability_json', None) or {}).get('nickname', ''))}".lower():
+            eff_timeout = max(eff_timeout, float(settings.RERANKER_TIMEOUT_SEC))
+        if budget is not None:
+            rem = budget.remaining_sec()
+            if rem <= 0.8:
+                return ModelCallResult({"scores": None, "mode": "HYBRID_RRF_FALLBACK"},
+                                       "BUDGET_SKIPPED", detail=f"remaining={rem:.2f}s")
+            eff_timeout = min(eff_timeout, max(0.8, rem - 0.3))
+
+        sem = await _role_semaphore("reranker", profiles, settings.RERANKER_CONCURRENCY)
+        started = perf_counter()
+        token = PRELOADED_PROFILES.set(profiles) if profiles is not None else None
+        try:
+            async with sem:
+                call_timeout = eff_timeout
+                if budget is not None:
+                    rem_after = budget.remaining_sec()
+                    if rem_after <= 0.8:
+                        return ModelCallResult({"scores": None, "mode": "HYBRID_RRF_FALLBACK"},
+                                               "BUDGET_SKIPPED", detail=f"remaining={rem_after:.2f}s")
+                    call_timeout = min(eff_timeout, max(0.8, rem_after - 0.3))
+                scores, mode = await asyncio.wait_for(
+                    ModelGateway.rerank_batches(db, batch_inputs),
+                    timeout=call_timeout + 0.5,
+                )
+            elapsed = (perf_counter() - started) * 1000
+            if scores and len(scores) == len(batch_inputs) and any(s is not None for s in scores):  # 至少有一个非 None 分数才认为批量重排成功。
+                return ModelCallResult({"scores": scores, "mode": mode}, "CALLED", elapsed)
+            return ModelCallResult({"scores": None, "mode": mode or "HYBRID_RRF_FALLBACK"},
+                                   "FALLBACK_OFFLINE", elapsed)
+        except asyncio.TimeoutError:
+            elapsed = (perf_counter() - started) * 1000
+            logger.warning("scheduler.rerank_batch_timeout families=%d timeout=%.1fs", len(batch_inputs), eff_timeout)
+            return ModelCallResult({"scores": None, "mode": "HYBRID_RRF_FALLBACK"},
+                                   "FALLBACK_TIMEOUT", elapsed, f"timeout>{eff_timeout:.1f}s")
+        except Exception as exc:
+            elapsed = (perf_counter() - started) * 1000
+            logger.warning("scheduler.rerank_batch_error err=%s", type(exc).__name__)
+            return ModelCallResult({"scores": None, "mode": "HYBRID_RRF_FALLBACK"},
+                                   "FALLBACK_ERROR", elapsed, type(exc).__name__)
         finally:
             if token is not None:
                 PRELOADED_PROFILES.reset(token)

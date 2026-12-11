@@ -1,4 +1,8 @@
-"""LLM clause-by-clause evidence verification for key candidates and screening-clue measures."""
+"""LLM clause-by-clause evidence verification for key candidates and screening-clue measures.
+
+对重点候选政策与词表线索措施执行大模型逐条条款证据核验：输出适用成员、家庭原文依据、
+对应政策条款依据以及仍缺失的核实条件，供正式建议与待核实线索分流使用。
+"""
 
 from __future__ import annotations
 
@@ -30,14 +34,17 @@ CLAUSE_VERIFY_SYSTEM_PROMPT = """你是江西省智能帮扶系统的「政策�
 
 
 def _safe_parse_verify_json(raw: str) -> list[dict[str, Any]]:
+    """容错解析模型返回的核验 JSON：兼容代码块包裹、前后杂文与裸数组，返回字典条目列表。"""
     if not raw:
         return []
     cleaned = raw.strip()
     if cleaned.startswith("```"):
+        # 模型偶尔会加 Markdown 代码块围栏，先剥掉再解析
         cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
     try:
         obj = json.loads(cleaned)
     except Exception:
+        # 解析失败时退而截取首个大括号片段，容忍模型在 JSON 前后附带说明文字
         m = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
         if not m:
             return []
@@ -57,9 +64,11 @@ def _format_dual_evidence_reason(
     household_evidence: str,
     policy_clause_evidence: str,
 ) -> str:
+    """把适用成员、家庭依据与政策条款依据拼成“家庭依据 ↔ 政策条款”的双边证据说明。"""
     h_ev = (household_evidence or "").strip().strip("「」\"'")
     p_ev = (policy_clause_evidence or "").strip().strip("「」\"'")
     mem = (beneficiary_member or "").strip()
+    # 整户/全家类成员标签不单独加前缀，避免出现“[整户]”这类冗余展示
     prefix = f"[{mem}] " if (mem and mem not in ("整户", "全家", "家庭")) else ""
     parts: list[str] = []
     if h_ev:
@@ -309,6 +318,7 @@ async def verify_candidates_with_llm(
         try:
             _obj = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_val, flags=re.IGNORECASE | re.DOTALL).strip())
             if isinstance(_obj, dict) and isinstance(_obj.get("verifications"), list) and len(_obj["verifications"]) == 0:
+                # 空数组是模型给出的合法结论（本批候选均不适用），不能与解析失败混为一谈而触发降级
                 parsed_valid_empty = True
         except Exception:
             pass
@@ -343,6 +353,7 @@ async def verify_candidates_with_llm(
     members = eligibility_facts.get("members") or []
 
     def _resolve_beneficiaries(ben_name: str, existing_bens: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """把模型给出的成员称谓映射回家庭事实中的成员条目；已有受益对象时原样保留。"""
         if existing_bens:
             return existing_bens
         b_clean = (ben_name or "").strip()
@@ -353,6 +364,7 @@ async def verify_candidates_with_llm(
             brole = m.get("base_role") or ""
             if b_clean == rname or b_clean == brole or (b_clean in rname) or (rname and rname in b_clean):
                 return [{"member_ref_id": m.get("member_ref_id"), "role_name": rname}]
+        # 模型给出的称谓无法对上任何成员时，保留称谓并默认挂到 P01，避免静默丢弃受益对象信息
         return [{"member_ref_id": "P01", "role_name": b_clean}]
 
     # 1. 处理已有 items_dto 的证据对齐
@@ -444,6 +456,7 @@ async def verify_candidates_with_llm(
         if verdict_str == "ELIGIBLE" and rule_verdict != "FALSE" and rule_approved and region_ok and (
             not rc.get("missing_fields") or rc.get("_semantic_intent_hit")
         ):
+            # 模型判符合也必须同时通过规则红线（硬性 FALSE、未批准、属地不符均不得转正）
             rc["eligibility_status"] = "MATCHED_CONDITIONS"
             rc["eligibility_label"] = "符合已知条件"
             rc["missing_fields"] = []

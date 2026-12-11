@@ -36,7 +36,7 @@ read_env() {
 }
 
 compose() {
-  docker compose -f "$COMPOSE_FILE" -f "$LINUX_OVERLAY" --env-file "$ENV_FILE" "$@"
+  docker compose -f "$COMPOSE_FILE" -f "$LINUX_OVERLAY" --env-file "$ENV_FILE" --profile docker-app "$@"
 }
 
 case "${1:-up}" in

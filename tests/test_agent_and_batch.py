@@ -1073,7 +1073,8 @@ def test_jiangxi_archive_member_extraction_parity_and_no_false_entrepreneurship(
     )
     assert not q_raw
     assert [m["role_name"] for m in elig_raw["members"]] == [m["role_name"] for m in admitted["members"]]
-    assert set(extracted_raw["need_categories"]) == {"健康帮扶", "义务教育保障", "其他教育帮扶", "就业帮扶", "综合保障"}
+    # 阶段 2 引入 CATEGORY_CAUSE_PRIOR 后，因病/因学还会推导社会帮扶等先验大类，核心五类必须全部包含
+    assert set(extracted_raw["need_categories"]) >= {"健康帮扶", "义务教育保障", "其他教育帮扶", "就业帮扶", "综合保障"}
     assert query_raw
 
 

@@ -7,6 +7,9 @@ Compares:
 
 Run from repo root:
     python backend/scripts/eval_upgrade_pipeline.py
+
+本脚本用于离线评测：在模拟模型网关下逐户对比三种推荐口径的漏荐与双边依据率，
+并批量运行 50 户名单统计模型调用、重复推荐与耗时，全程不依赖真实模型服务。
 """
 
 from __future__ import annotations
@@ -35,8 +38,10 @@ from test_upgrade_pipeline import _seed_upgrade_catalog  # noqa: E402
 
 
 def _load_50_families() -> list[dict]:
+    """读取前端控制台维护的 families.json 样本；文件不存在时退回内置 50 户仿真数据，保证脚本可独立运行。"""
     path = ROOT.parent / "batch-api-console" / "src" / "data" / "families.json"
     if not path.exists():
+        # 样本文件缺失时用合成数据兜底，避免评测因环境缺文件直接中断
         return [
             {
                 "family_id": f"SIM-{i:03d}",
@@ -52,6 +57,7 @@ def _load_50_families() -> list[dict]:
 
 
 def _to_batch_inputs(raw_fams: list[dict]) -> list[BatchFamilyInput]:
+    """把原始家庭字典转换成批量推荐入参，统一地区为莲花县，并兼容 archive_text 与 raw_text 两种文本字段。"""
     out = []
     for f in raw_fams:
         out.append(BatchFamilyInput(
@@ -67,6 +73,7 @@ def _to_batch_inputs(raw_fams: list[dict]) -> list[BatchFamilyInput]:
 
 def _build_reviewed_benchmark_families() -> list[dict[str, Any]]:
     """构造人工复核的典型对比家庭样本（覆盖长档案末尾事实、多人属性防串、换表述无固定词召回、双边证据与待核实单问题）。"""
+    # 37 条随访台账用于把关键事实推到 2000 字之后，专门检验长档案末尾信息是否被截断丢失
     padding = "\n".join(
         f"第{i:02d}次常态化入户随访台账：生产生活平稳，住房与饮水安全持续达标，家庭卫生整洁，政策宣传到位。"
         for i in range(1, 38)
@@ -130,6 +137,7 @@ async def _simulate_legacy_rule_first_on_family(db, fam_dict: dict[str, Any]) ->
     2) 固定词表直接过滤（无“技能/鉴定/证书/培训/职业资格”直接丢弃技能鉴定，无“公益性岗位/公益岗/护林员/保洁员”直接丢弃公益岗）；
     3) 无主模型政策条款逐条证据核验。
     """
+    # 旧版口径固定截断到 2000 字，长档案末尾的事实会直接丢失，这里刻意保留以复现该缺陷
     raw_truncated = (fam_dict["raw_text"] or "")[:2000]
     is_std_archive = "一、家庭基本情况" in raw_truncated
     res = await run_batch_recommendations(
@@ -151,6 +159,7 @@ async def _simulate_legacy_rule_first_on_family(db, fam_dict: dict[str, Any]) ->
     )
     r = res.results[0]
     # Apply legacy fixed-word drops and strip dual-evidence formatting
+    # 旧版按固定词表直接丢弃措施，并抹掉“家庭依据”以模拟当时缺失双边证据
     legacy_items = []
     for it in r.items:
         if "技能鉴定" in it.measure_title and not re.search(r"技能|鉴定|证书|培训|职业资格", raw_truncated):
@@ -176,6 +185,8 @@ async def _simulate_legacy_rule_first_on_family(db, fam_dict: dict[str, Any]) ->
 
 
 async def main() -> None:
+    """评测主流程：依次执行人工复核样本的三版本逐户对比与 50 户批量评测，结束后释放数据库引擎。"""
+    # 最多取前 50 户，样本文件不足时按实际数量评测，不补造数据
     raw_50 = _load_50_families()[:50]
     fam_inputs = _to_batch_inputs(raw_50)
     reviewed_cases = _build_reviewed_benchmark_families()
@@ -185,6 +196,7 @@ async def main() -> None:
         await _seed_upgrade_catalog(db)
 
     async def mock_embed(db, texts, profile=None):
+        """按关键词返回固定的四维模拟向量，用于在无真实嵌入模型时稳定复现检索结果。"""
         vecs = []
         for t in texts:
             if any(k in t for k in ("技能鉴定", "电工", "焊工", "本本", "职业资格")):
@@ -198,9 +210,11 @@ async def main() -> None:
         return vecs
 
     async def mock_rerank(db, query, docs):
+        """按文档原始顺序生成递减的模拟相关度分数，保证重排结果可预测。"""
         return [1.0 - idx * 0.04 for idx in range(len(docs))], "ONLINE_RERANKER:eval-mock"
 
     async def mock_chat(db, *, messages, **kwargs):
+        """按系统提示词区分档案理解与条款核验两类调用，返回构造好的 JSON 或固定文本，替代真实大模型。"""
         sys_p = messages[0]["content"]
         user_p = messages[1]["content"]
         if "家庭档案深度理解与需求分析助手" in sys_p or "家庭事实核对抽取助手" in sys_p:
@@ -318,6 +332,7 @@ async def main() -> None:
                 })
             return json.dumps({"verifications": vers}, ensure_ascii=False)
 
+        # 非档案理解、非条款核验的其它模型调用（如归因总结）统一返回固定话术，保证离线评测可复现
         return "结合该户家庭成员实际情况与政策原文条款核对，建议优先办理上述符合条件的帮扶措施。"
 
     try:
@@ -329,6 +344,7 @@ async def main() -> None:
             patch("app.infrastructure.models.gateway.ModelGateway.chat_messages", side_effect=mock_chat),
         ):
             for case in reviewed_cases:
+                # 每个版本各开一个独立会话，避免上一轮的事务状态影响下一版本结果
                 async with SyncToAsyncSessionAdapter(factory()) as db:
                     leg = await _simulate_legacy_rule_first_on_family(db, case)
                 async with SyncToAsyncSessionAdapter(factory()) as db:
@@ -371,6 +387,7 @@ async def main() -> None:
                     off_r = off_res.results[0]
 
                 exp_all = case["expected_items"] | case["expected_leads"]
+                # 期望项包含正式推荐与线索两类，对比时合并计算漏荐
                 leg_found = set(leg["items"]) | set(leg["leads"])
                 mod_found = {it.measure_id for it in mod_r.items} | {ld.measure_id for ld in mod_r.policy_leads}
                 off_found = {it.measure_id for it in off_r.items} | {ld.measure_id for ld in off_r.policy_leads}
@@ -406,6 +423,7 @@ async def main() -> None:
                 t0 = perf_counter()
                 all_res = []
                 for idx, start in enumerate((0, 20, 40), start=1):
+                    # 按 20+20+10 切块，最后一块不足 20 户由切片自动截断
                     async with SyncToAsyncSessionAdapter(factory()) as db:
                         chunk_res = await run_batch_recommendations(
                             db,
@@ -443,6 +461,7 @@ async def main() -> None:
                     f"    models_used={model_totals}"
                 )
     finally:
+        # 即使评测中途抛错也要释放连接池，防止进程挂住不退出
         engine.dispose()
 
 

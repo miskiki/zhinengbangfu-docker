@@ -44,8 +44,10 @@ def test_frontend_dev_script_binds_all_interfaces():
 def test_backend_container_binds_all_interfaces():
     dockerfile = _read("backend/Dockerfile")
     assert '"--host", "0.0.0.0"' in dockerfile
-    # CORS 放行所有来源，局域网任意来源的浏览器都能调用 API
-    assert 'allow_origins=["*"]' in _read("backend/app/main.py")
+    # CORS 收紧为显式白名单 + 局域网私网正则，严禁通配符 * 与 credentials 并存
+    main_src = _read("backend/app/main.py")
+    assert 'allow_origins=["*"]' not in main_src
+    assert "allow_origin_regex=_cors_origin_regex" in main_src
 
 
 def test_start_and_stop_scripts_advertise_lan_mode():

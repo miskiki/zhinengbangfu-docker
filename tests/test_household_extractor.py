@@ -87,3 +87,49 @@ def test_evidence_survives_question_punctuation_and_numbered_members():
     adult, pupil = facts["members"]
     assert adult["jiangxi_hukou"] is True and adult["employee_pension_enrolled"] is False
     assert pupil["is_student"] is True and pupil["education_stages"] == ["高中"]
+
+
+def test_household_labor_capacity_not_polluted_by_single_no_labor_member():
+    """单个无劳动力成员不得把整个家庭打成无劳动力。"""
+    from app.domain.conversation.extractor import HouseholdFactExtractor
+
+    text = (
+        "一、家庭基本情况：\n"
+        "张三,户主，40岁，健康，普通劳动力，已就业，务工就业渠道为自行外出务工，务工就业地点为省外，已连续务工3个月以上。\n"
+        "李四,配偶，38岁，患大病，患病名称肺癌，无劳动力。"
+    )
+    facts = HouseholdFactExtractor.extract_facts_from_segment(text)
+    assert facts["labor_capacity"] != "丧失劳动力,无劳动力"
+    assert facts["labor_capacity"] in ("普通劳动力", "弱劳动力或半劳动力")
+
+
+def test_household_labor_capacity_all_no_labor_stays_no_labor():
+    """全员无劳动力时，家庭级仍应是无劳动力。"""
+    from app.domain.conversation.extractor import HouseholdFactExtractor
+
+    text = (
+        "一、家庭基本情况：\n"
+        "王五,户主，75岁，患大病，无劳动力。\n"
+        "赵六,配偶，72岁，长期慢性病，无劳动力。"
+    )
+    facts = HouseholdFactExtractor.extract_facts_from_segment(text)
+    assert facts["labor_capacity"] == "丧失劳动力,无劳动力"
+
+
+def test_member_employment_status_and_stability():
+    """成员必须产出就业状态与稳定性，供规则 2 判定。"""
+    from app.domain.conversation.extractor import HouseholdFactExtractor
+
+    text = (
+        "一、家庭基本情况：\n"
+        "张三,户主，40岁，健康，普通劳动力，已就业，务工就业渠道为自行外出务工，务工就业地点为省外，已连续务工3个月以上。\n"
+        "李四,配偶，38岁，健康，普通劳动力，未就业。\n"
+        "王五,之子，15岁，健康，无劳动力，就读公办学校，在读八年级。"
+    )
+    facts = HouseholdFactExtractor.extract_facts_from_segment(text)
+    members = {m["role_name"]: m for m in facts["members"]}
+    assert members["户主"]["employment_status"] == "EMPLOYED"
+    assert members["户主"]["employment_stability"] == "STABLE"
+    assert members["配偶"]["employment_status"] == "UNEMPLOYED"
+    assert members["之子"]["employment_status"] == "NO_LABOR"
+

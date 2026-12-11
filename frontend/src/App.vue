@@ -64,18 +64,41 @@
         <rect x="4" y="4" width="16" height="16" rx="2" />
         <path d="M8 9h8M8 13h8M8 17h5" />
       </symbol>
+      <symbol id="i-thumb" viewBox="0 0 24 24">
+        <path d="M7 10.5V20H4.6A1.6 1.6 0 0 1 3 18.4v-6.3a1.6 1.6 0 0 1 1.6-1.6H7Z" />
+        <path d="M7 19.5h9.8a2 2 0 0 0 2-1.6l1.1-5.7a2 2 0 0 0-2-2.4H13.9V5a2 2 0 0 0-2-2L7 10.5" />
+      </symbol>
+      <symbol id="i-db" viewBox="0 0 24 24">
+        <ellipse cx="12" cy="5.6" rx="7.4" ry="2.7" />
+        <path d="M4.6 5.6v5.9c0 1.5 3.3 2.7 7.4 2.7s7.4-1.2 7.4-2.7V5.6" />
+        <path d="M4.6 11.5v5.9c0 1.5 3.3 2.7 7.4 2.7s7.4-1.2 7.4-2.7v-5.9" />
+      </symbol>
     </svg>
 
-    <div class="app">
+    <!-- 认证初始化态 / 登录注册网关 -->
+    <div v-if="!authChecked" class="auth-boot-screen">
+      <div class="auth-boot-card">
+        <span class="auth-spinner dark"></span>
+        <span>正在核验登录状态…</span>
+      </div>
+    </div>
+
+    <AuthView v-else-if="!currentUser" @authenticated="handleAuthenticated" />
+
+    <div v-else class="app">
       <!-- 左侧导航栏 -->
       <aside class="rail" aria-label="主导航">
         <div class="identity">
           <span class="identity-mark">
-            <svg class="ic ic-lg"><use href="#i-brand" /></svg>
+            <svg class="brand-glyph" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 6.4c-1.9-1.4-4.2-2-7-1.7v12.6c2.8-.3 5.1.3 7 1.7 1.9-1.4 4.2-2 7-1.7V4.7c-2.8-.3-5.1.3-7 1.7Z" />
+              <path d="M12 6.4v12.6" />
+              <path class="brand-glyph-lines" d="M8.3 8.9h2.2M8.3 11.7h2.2M13.5 8.9h2.2M13.5 11.7h2.2" />
+            </svg>
           </span>
-          <div>
+          <div class="identity-text">
             <strong>知策</strong>
-            <small>智能帮扶工作台</small>
+            <small>江西省智能帮扶系统</small>
           </div>
         </div>
 
@@ -91,19 +114,19 @@
             <span>智能对话</span>
           </button>
           <button class="nav-btn" :class="{ active: currentPage === 'recommend' }" @click="switchPage('recommend')">
-            <svg class="ic"><use href="#i-recommend" /></svg>
+            <svg class="ic"><use href="#i-thumb" /></svg>
             <span>帮扶推荐</span>
           </button>
           <button class="nav-btn" :class="{ active: currentPage === 'library' }" @click="switchPage('library')">
-            <svg class="ic"><use href="#i-book" /></svg>
+            <svg class="ic"><use href="#i-db" /></svg>
             <span>政策资料库</span>
             <span v-if="catalogMetrics.total_measures" class="count-mini">{{ catalogMetrics.total_measures }}</span>
           </button>
-          <button class="nav-btn" :class="{ active: currentPage === 'imports' }" @click="switchPage('imports')">
+          <button v-if="isAdmin" class="nav-btn" :class="{ active: currentPage === 'imports' }" @click="switchPage('imports')">
             <svg class="ic"><use href="#i-upload" /></svg>
             <span>文件导入</span>
           </button>
-          <button class="nav-btn" :class="{ active: currentPage === 'review' }" @click="switchPage('review')">
+          <button v-if="isAdmin" class="nav-btn" :class="{ active: currentPage === 'review' }" @click="switchPage('review')">
             <svg class="ic"><use href="#i-check" /></svg>
             <span>政策校核</span>
             <span v-if="reviewQueue.length" class="count-mini">{{ reviewQueue.length }}</span>
@@ -122,21 +145,36 @@
             :key="conv.session_id"
             type="button"
             class="recent-item"
+            :class="{
+              active:
+                (currentPage === 'agent' && conv.session_id === activeAgentSessionId) ||
+                (currentPage === 'recommend' && conv.session_id === activeSessionId),
+            }"
             @click="loadConversation(conv.session_id)"
           >
             <span class="mode-chip" :class="conv.mode === 'agent' ? 'agent' : ''">
               {{ conv.mode === 'agent' ? '对话' : '推荐' }}
             </span>
-            <span>{{ conv.title }}</span>
+            <span class="recent-title">{{ conv.title }}</span>
           </button>
         </div>
 
         <div class="rail-bottom">
-          <div class="profile" role="button" tabindex="0" title="后台设置：模型与上下文"
-               @click="openSettings" @keydown.enter.prevent="openSettings">
-            <div class="profile-dot">策</div>
-            <div class="profile-text"><b>江西省智能帮扶系统</b></div>
-          </div>
+          <button
+            type="button"
+            class="rail-user-trigger"
+            title="点击打开系统设置"
+            @click="openSettings()"
+          >
+            <span class="rail-user-avatar" :class="{ admin: isAdmin }">
+              {{ (currentUser.display_name || currentUser.username || '用').slice(0, 1) }}
+            </span>
+            <span class="rail-user-meta">
+              <strong>{{ currentUser.display_name }}</strong>
+              <small>{{ isAdmin ? '管理员 · 系统设置' : '普通账号 · 账号设置' }}</small>
+            </span>
+            <svg class="ic ic-sm rail-user-gear" aria-hidden="true"><use href="#i-settings" /></svg>
+          </button>
         </div>
       </aside>
 
@@ -144,8 +182,8 @@
       <main class="workspace">
         <header class="topbar">
           <div class="breadcrumb">
-            知策
-            <svg class="ic ic-sm"><use href="#i-chevron" /></svg>
+            <span>工作空间</span>
+            <span class="crumb-sep">/</span>
             <strong>{{ pageNames[currentPage] }}</strong>
           </div>
         </header>
@@ -156,57 +194,34 @@
           <div ref="threadScrollRef" class="thread-scroll">
             <div class="thread">
               <div class="thread-intro">
-                <div>
-                  <h1>帮扶推荐</h1>
-                </div>
-                <button
-                  type="button"
-                  class="subtle-api-btn"
-                  title="打开外部系统批量推荐接口测试窗口"
-                  @click="openApiTestModal"
-                >
-                  外部接口测试
-                </button>
+                <h1>帮扶推荐</h1>
+                <p>入户匹配 · 输入校验 · 内存淘汰</p>
               </div>
 
-              <div v-if="chatMessages.length === 0" style="text-align: center; padding: 38px 0 32px">
-                <div class="page-eyebrow">入户匹配 · 输入校验 · 内存淘汰</div>
-                <h1 style="font-size: 24px; font-weight: 700; margin: 0 0 10px">
-                  输入家庭用户信息，生成智能帮扶计划推荐表
-                </h1>
-                <p style="margin: 0 auto 22px; color: var(--muted); font-size: 13.5px; max-width: 640px; line-height: 1.7">
-                  {{
-                    catalogMetrics.total_measures === 0
-                      ? '提示：当前政策库为空，建议先前往「文件导入」上传政策 Excel 文件。'
-                      : `当前已加载 ${catalogMetrics.total_measures} 条政策规则。若输入无关文本，将拦截并返回状态代号 4001 的空推荐表。`
-                  }}
-                </p>
-                <div style="display: flex; gap: 10px; justify-content: center; flex-wrap: wrap">
-                  <button
-                    v-if="catalogMetrics.total_measures === 0"
-                    class="primary-btn"
-                    @click="switchPage('imports')"
-                  >
-                    <svg class="ic ic-sm"><use href="#i-upload" /></svg>
-                    前往上传政策文件
+              <div v-if="chatMessages.length === 0" class="chat-empty">
+                <h2>输入家庭用户信息，生成智能帮扶计划推荐表</h2>
+                <div class="quick-row">
+                  <button class="quick-chip" @click="fillRecommendPrompt(REAL_LIANHUA_SAMPLE_TEXT)">
+                    填入样本：莲花县刘某户
                   </button>
                   <button
-                    class="light-btn"
-                    @click="fillRecommendPrompt(REAL_LIANHUA_SAMPLE_TEXT)"
-                  >
-                    填入真实样本：萍乡市莲花县刘某户
-                  </button>
-                  <button
-                    class="light-btn"
+                    class="quick-chip"
                     @click="fillRecommendPrompt('家庭一：莲花县脱贫户，家里有人患大病住院医疗费用负担重，还有一个孩子在读高中；\n家庭二：江西省防止返贫监测对象劳动力，今年准备去省外务工打工，同时家里想种稻谷和发展养殖。')"
                   >
-                    填入示例：一次输入两户自动拆分
+                    填入两户示例 · 自动拆分
+                  </button>
+                  <button
+                    v-if="isAdmin && catalogMetrics.total_measures === 0"
+                    class="quick-chip"
+                    @click="switchPage('imports')"
+                  >
+                    政策库为空 · 前往导入
                   </button>
                 </div>
               </div>
 
               <!-- 帮扶推荐消息流 -->
-              <div style="display: flex; flex-direction: column; gap: 26px">
+              <div class="thread-flow" style="display: flex; flex-direction: column; gap: 26px">
                 <div
                   v-for="msg in chatMessages"
                   :key="msg.message_id"
@@ -266,19 +281,48 @@
             </div>
           </div>
 
-          <!-- 帮扶推荐底部输入框与内存控制 -->
+          <!-- 帮扶推荐底部输入框与上下文控制 -->
           <div class="composer-wrap">
             <div class="composer-inner">
-              <!-- 上下文占比环形图（多色）：放置于输入框右上角，点击弹出明细 -->
-              <button
-                class="context-donut"
-                type="button"
-                :title="`上下文已占用 ${tokenPercent}%`"
-                :style="{ background: donutGradient }"
-                @click.stop="contextPopoverOpen = !contextPopoverOpen"
-              >
-                <span class="donut-hole">{{ tokenPercent }}%</span>
-              </button>
+              <div class="composer">
+                <textarea
+                  v-model="chatInput"
+                  placeholder="输入单户或多户家庭信息，生成帮扶计划推荐表……"
+                  aria-label="帮扶推荐输入框"
+                  :disabled="sendingChat"
+                  @keydown.enter.exact.prevent="handleSendChat"
+                ></textarea>
+                <div class="composer-bottom">
+                  <div class="composer-left">
+                    <button type="button" class="composer-link" @click="openApiTestModal">
+                      <svg class="ic ic-sm"><use href="#i-paperclip" /></svg>
+                      <span>切换至 <span class="bracket">[外部批量接口]</span> 测试</span>
+                    </button>
+                    <span class="foot-sep"></span>
+                    <span class="composer-hint">Enter 提交 · 非家庭文本返回 4001 空表</span>
+                  </div>
+                  <div class="composer-right">
+                    <button
+                      class="token-meter"
+                      type="button"
+                      :title="`上下文剩余 ${formatNum(projectedFreeTokens)} Tokens`"
+                      @click.stop="contextPopoverOpen = !contextPopoverOpen"
+                    >
+                      <span class="token-ring" :class="{ warn: tokenPercent >= activeContextUsage.compression_threshold }" :style="{ '--pct': tokenPercent + '%' }"></span>
+                      <span>{{ compactTokens(projectedFreeTokens) }}</span>
+                    </button>
+                    <button
+                      class="send-btn"
+                      type="button"
+                      :disabled="sendingChat || !chatInput.trim()"
+                      aria-label="生成推荐"
+                      @click="handleSendChat"
+                    >
+                      <svg class="ic"><use href="#i-arrow" /></svg>
+                    </button>
+                  </div>
+                </div>
+              </div>
 
               <div v-if="contextPopoverOpen" class="context-pop" @click.stop>
                 <div class="pop-heading">上下文占用 {{ tokenPercent }}%</div>
@@ -289,33 +333,6 @@
                 <button class="context-action" @click="triggerManualCompress">清理旧记忆</button>
               </div>
 
-              <div class="composer">
-                <textarea
-                  v-model="chatInput"
-                  placeholder="请输入单户或多户家庭用户信息（含地区、身份、成员情况或帮扶需求）以生成智能帮扶计划推荐表……"
-                  aria-label="帮扶推荐输入框"
-                  :disabled="sendingChat"
-                  @keydown.enter.exact.prevent="handleSendChat"
-                ></textarea>
-                <div class="composer-bottom">
-                  <div class="composer-left">
-                    <button type="button" @click="recommendSubMode = 'api_test'">
-                      <svg class="ic ic-sm"><use href="#i-recommend" /></svg>
-                      <span>切换至外部批量接口测试样式</span>
-                    </button>
-                    <span class="subtle-note">Enter 提交推荐 · 非家庭文本将反馈 4001 空表</span>
-                  </div>
-                  <button
-                    class="send-btn"
-                    type="button"
-                    :disabled="sendingChat || !chatInput.trim()"
-                    aria-label="生成推荐"
-                    @click="handleSendChat"
-                  >
-                    <svg class="ic"><use href="#i-arrow" /></svg>
-                  </button>
-                </div>
-              </div>
               <p v-if="focusedMeasureTitle" class="composer-disclaimer">
                 <span class="focus-inline">当前追问政策：{{ focusedMeasureTitle }}</span>
               </p>
@@ -328,48 +345,41 @@
           <div ref="agentScrollRef" class="thread-scroll">
             <div class="thread">
               <div class="thread-intro">
-                <div>
-                  <h1>智能对话</h1>
-                </div>
+                <h1>智能对话</h1>
+                <p>全库政策问答 · 连续追问 · 申报指导</p>
               </div>
 
-              <div v-if="agentMessages.length === 0" style="text-align: center; padding: 36px 0 38px">
-                <div class="page-eyebrow">全库政策问答 · 连续追问 · 申领指导</div>
-                <h1 style="font-size: 24px; font-weight: 700; margin: 0 0 10px">
-                  有什么帮扶政策问题，或想结合家庭情况咨询建议？
-                </h1>
-                <p style="margin: 0 auto 22px; color: var(--muted); font-size: 13.5px; max-width: 620px; line-height: 1.7">
-                  已直连全库政策知识与资格核验工具。提问后还可继续追问“第1条怎么申请？”、“要准备什么材料？”、“如果符合条件能同时领吗？”。
-                </p>
-                <div style="display: flex; gap: 10px; justify-content: center; flex-wrap: wrap">
+              <div v-if="agentMessages.length === 0" class="chat-empty">
+                <h2>有什么帮扶政策问题，或想结合家庭情况咨询建议？</h2>
+                <div class="quick-row">
                   <button
-                    class="light-btn"
+                    class="quick-chip"
                     @click="fillAgentPrompt('系统目前数据库中一共有多少条帮扶政策？主要覆盖哪些类别和地区？')"
                   >
-                    查询全库政策统计与覆盖情况
+                    全库政策统计
                   </button>
                   <button
-                    class="light-btn"
+                    class="quick-chip"
                     @click="fillAgentPrompt('帮我查一下江西省关于雨露计划、高等教育资助或义务教育保障的政策及资助标准？')"
                   >
-                    检索教育助学政策与标准
+                    教育助学政策
                   </button>
                   <button
-                    class="light-btn"
+                    class="quick-chip"
                     @click="fillAgentPrompt('低保和特困人员救助供养怎么申请，需要什么材料、找哪个部门办理？')"
                   >
-                    咨询申请方式与经办部门
+                    申请方式与经办部门
                   </button>
                   <button
-                    class="light-btn"
+                    class="quick-chip"
                     @click="fillAgentPrompt('我家是莲花县脱贫户，家里老人72岁常年吃药看病，孩子在读高职，这种情况有哪些政策适合申请？先办哪几项？')"
                   >
-                    结合家庭情况问政策与建议
+                    结合家庭情况问建议
                   </button>
                 </div>
               </div>
 
-              <div style="display: flex; flex-direction: column; gap: 25px">
+              <div class="thread-flow" style="display: flex; flex-direction: column; gap: 25px">
                 <div
                   v-for="msg in agentMessages"
                   :key="msg.message_id"
@@ -419,16 +429,45 @@
 
           <div class="composer-wrap">
             <div class="composer-inner">
-              <!-- 上下文占比环形图（多色）：放置于输入框右上角，点击弹出明细 -->
-              <button
-                class="context-donut"
-                type="button"
-                :title="`上下文已占用 ${tokenPercent}%`"
-                :style="{ background: donutGradient }"
-                @click.stop="contextPopoverOpen = !contextPopoverOpen"
-              >
-                <span class="donut-hole">{{ tokenPercent }}%</span>
-              </button>
+              <div class="composer">
+                <textarea
+                  v-model="agentInput"
+                  placeholder="询问帮扶政策、申领方式，或描述家庭情况获取建议……"
+                  aria-label="智能对话输入框"
+                  :disabled="sendingAgent"
+                  @keydown.enter.exact.prevent="handleSendAgent"
+                ></textarea>
+                <div class="composer-bottom">
+                  <div class="composer-left">
+                    <button type="button" class="composer-link" @click="switchPage('recommend')">
+                      <svg class="ic ic-sm"><use href="#i-paperclip" /></svg>
+                      <span>前往 <span class="bracket">[帮扶推荐]</span> 接口工作台</span>
+                    </button>
+                    <span class="foot-sep"></span>
+                    <span class="composer-hint">Enter 发送 · Shift + Enter 换行</span>
+                  </div>
+                  <div class="composer-right">
+                    <button
+                      class="token-meter"
+                      type="button"
+                      :title="`上下文剩余 ${formatNum(projectedFreeTokens)} Tokens`"
+                      @click.stop="contextPopoverOpen = !contextPopoverOpen"
+                    >
+                      <span class="token-ring" :class="{ warn: tokenPercent >= activeContextUsage.compression_threshold }" :style="{ '--pct': tokenPercent + '%' }"></span>
+                      <span>{{ compactTokens(projectedFreeTokens) }}</span>
+                    </button>
+                    <button
+                      class="send-btn"
+                      type="button"
+                      :disabled="sendingAgent || !agentInput.trim()"
+                      aria-label="发送给智能体"
+                      @click="handleSendAgent"
+                    >
+                      <svg class="ic"><use href="#i-arrow" /></svg>
+                    </button>
+                  </div>
+                </div>
+              </div>
 
               <div v-if="contextPopoverOpen" class="context-pop" @click.stop>
                 <div class="pop-heading">上下文占用 {{ tokenPercent }}%</div>
@@ -439,33 +478,6 @@
                 <button class="context-action" @click="triggerManualCompress">清理旧记忆</button>
               </div>
 
-              <div class="composer">
-                <textarea
-                  v-model="agentInput"
-                  placeholder="自由询问全库任意政策、申领方式、经办部门，或连续追问“第1条怎么申请？”、描述家庭情况获取建议……"
-                  aria-label="智能对话输入框"
-                  :disabled="sendingAgent"
-                  @keydown.enter.exact.prevent="handleSendAgent"
-                ></textarea>
-                <div class="composer-bottom">
-                  <div class="composer-left">
-                    <button type="button" @click="switchPage('recommend')">
-                      <svg class="ic ic-sm"><use href="#i-recommend" /></svg>
-                      <span>前往「帮扶推荐」接口工作台</span>
-                    </button>
-                    <span class="subtle-note">Enter 发送 · Shift + Enter 换行</span>
-                  </div>
-                  <button
-                    class="send-btn"
-                    type="button"
-                    :disabled="sendingAgent || !agentInput.trim()"
-                    aria-label="发送给智能体"
-                    @click="handleSendAgent"
-                  >
-                    <svg class="ic"><use href="#i-arrow" /></svg>
-                  </button>
-                </div>
-              </div>
               <p v-if="agentFocusedMeasureTitle" class="composer-disclaimer">
                 <span class="focus-inline">当前聚焦政策：{{ agentFocusedMeasureTitle }}</span>
               </p>
@@ -479,7 +491,6 @@
             <div class="page-wrap">
               <div class="section-line">
                 <div>
-                  <div class="page-eyebrow">政策目录</div>
                   <h1 class="page-h1">政策资料库</h1>
                   <p class="page-sub">
                     按「政策措施」与「原始文件」双视角管理，分类、适用范围、自动识别业务字段与来源行级定位独立可追溯。
@@ -489,7 +500,7 @@
                   <a class="primary-btn" href="/api/v1/policy-measures/export">
                     导出重点政策工作簿
                   </a>
-                  <button class="primary-btn" @click="switchPage('imports')">
+                  <button v-if="isAdmin" class="primary-btn" @click="switchPage('imports')">
                     <svg class="ic ic-sm"><use href="#i-plus" /></svg>
                     导入政策文件
                   </button>
@@ -517,7 +528,7 @@
                   <input
                     v-model="catalogFilter.q"
                     placeholder="搜索政策名称、适用区域（如莲花县）、关键词..."
-                    @input="loadCatalogMeasures(1)"
+                    @input="scheduleCatalogSearch"
                   />
                 </label>
                 <select v-model="catalogFilter.category" class="select" @change="loadCatalogMeasures(1)">
@@ -655,14 +666,24 @@
                       <td><strong>{{ f.measure_count }} 条</strong></td>
                       <td>{{ f.uploaded_at }}</td>
                       <td>
+                        <button
+                          type="button"
+                          class="link-action"
+                          style="margin-right: 10px"
+                          @click="openFilePreview(f)"
+                        >
+                          预览内容
+                        </button>
                         <a
                           class="link-action"
+                          style="margin-right: 10px"
                           :href="`/api/v1/policy-files/${f.file_id}/download`"
                           target="_blank"
                         >
                           下载原件
                         </a>
                         <button
+                          v-if="isAdmin"
                           class="link-action"
                           style="color: #a6524b"
                           @click="handleDeleteFile(f.file_id)"
@@ -689,7 +710,6 @@
             <div class="page-wrap">
               <div class="section-line">
                 <div>
-                  <div class="page-eyebrow">异构文件接入与智能字段识别</div>
                   <h1 class="page-h1">政策文件导入</h1>
                   <p class="page-sub">
                     自动识别表格中的业务字段，根据适用对象、条件、劳动能力、健康、年龄和致贫类型生成规则草案，供政策校核工作台签发。
@@ -840,7 +860,6 @@
             <div class="page-wrap">
               <div class="section-line">
                 <div>
-                  <div class="page-eyebrow">规则核验与微调</div>
                   <h1 class="page-h1">政策校核</h1>
                   <p class="page-sub">
                     左侧对照原表定位（Sheet + 行号 + 自然语言总结），右侧核验或修改自动转换的结构化资格条件与补贴标准。
@@ -952,20 +971,24 @@
                       </div>
                       <div>
                         <div class="field-label">
-                          已转换的结构化资格规则摘要（可编辑修正）
+                          政策适用条件（可编辑修正，签发后将同步重编译规则）
                         </div>
                         <textarea
                           v-model="reviewDraftText"
                           class="review-textarea"
-                          aria-label="结构化条件"
+                          aria-label="政策适用条件"
                         ></textarea>
                       </div>
                     </div>
 
                     <div class="review-checks">
                       <div class="review-check">
-                        <span>原文行级定位（Sheet + 行号 + 有效业务字段提取）</span>
-                        <span class="pill">已关联可追溯</span>
+                        <span>政策措施名称（若与正文不符可直接校正）</span>
+                        <input
+                          v-model="reviewTitleText"
+                          class="form-control"
+                          style="height: 30px; width: 260px; font-size: 11.5px"
+                        />
                       </div>
                       <div class="review-check">
                         <span>补贴标准与计量单位</span>
@@ -990,11 +1013,11 @@
                     <button class="light-btn" @click="openPolicyDrawer(currentReviewItem.measure_id, undefined, undefined, currentReviewItem.version_id)">
                       打开右侧抽屉查看原表各列详情
                     </button>
-                    <button class="light-btn" @click="saveReview('SAVE_DRAFT')">
+                    <button class="light-btn" :disabled="reviewSaving" @click="saveReview('SAVE_DRAFT')">
                       保存修改
                     </button>
-                    <button class="primary-btn" @click="saveReview('APPROVE_PUBLISH')">
-                      标记已审阅并签发
+                    <button class="primary-btn" :disabled="reviewSaving" @click="saveReview('APPROVE_PUBLISH')">
+                      {{ reviewSaving ? '正在签发…' : '标记已审阅并签发' }}
                     </button>
                   </div>
                 </div>
@@ -1009,7 +1032,6 @@
             <div class="page-wrap">
               <div class="section-line">
                 <div>
-                  <div class="page-eyebrow">咨询记录</div>
                   <h1 class="page-h1">会话历史</h1>
                   <p class="page-sub">
                     查看此前的咨询任务与临时家庭事实快照。系统严格遵循数据最小化原则，不建立独立的长期农户档案库。
@@ -1027,7 +1049,7 @@
                 </div>
               </div>
 
-              <div class="history-wrap">
+              <div class="history-wrap" :class="{ 'with-detail': selectedHistoryConv }">
                 <div>
                   <div class="search-field" style="margin-bottom: 19px; max-width: 520px">
                     <svg class="ic"><use href="#i-search" /></svg>
@@ -1075,6 +1097,8 @@
                     <dd>{{ selectedHistoryConv.mode === 'agent' ? '智能对话（知策政策顾问智能体）' : '帮扶推荐（家庭事实匹配）' }}</dd>
                     <dt>最近活动</dt>
                     <dd>{{ selectedHistoryConv.updated_at }}</dd>
+                    <dt>消息记录</dt>
+                    <dd>已保存 {{ selectedHistoryConv.message_count ?? 0 }} 条对话消息</dd>
                     <dt>识别摘要</dt>
                     <dd>{{ selectedHistoryConv.summary_text }}</dd>
                     <dt>上下文占用</dt>
@@ -1102,30 +1126,112 @@
           </div>
         </section>
 
-        <!-- 设置中心弹窗：由左下角「策」打开，左侧为设置分类（当前仅模型设置），右侧为对应内容 -->
+        <!-- 统一系统设置弹窗：由左下角用户头像打开，普通账号仅见个人账号设置，管理员可见全部系统管理 -->
         <Transition name="settings-modal">
           <div v-if="settingsModalOpen" class="settings-modal-mask" @click.self="closeSettings">
-            <div class="settings-center" role="dialog" aria-modal="true" aria-label="设置">
+            <div class="settings-center" role="dialog" aria-modal="true" aria-label="系统设置">
               <button class="settings-close" aria-label="关闭设置" @click="closeSettings">
                 <svg class="ic"><use href="#i-close" /></svg>
               </button>
 
               <div class="settings-center-body">
-                <!-- 左侧设置分类导航（预留扩展，当前仅"模型设置"） -->
+                <!-- 左侧设置分类导航 -->
                 <nav class="settings-catalog" aria-label="设置分类">
-                  <div class="settings-catalog-title">设置</div>
-                  <button class="settings-catalog-item active" type="button">
-                    <svg class="ic"><use href="#i-settings" /></svg>
-                    <span>模型设置</span>
-                  </button>
+                  <div class="settings-catalog-head">
+                    <div class="settings-catalog-title">系统设置</div>
+                    <div v-if="currentUser" class="settings-catalog-user">
+                      <span class="settings-mini-avatar" :class="{ admin: isAdmin }">
+                        {{ (currentUser.display_name || currentUser.username || '用').slice(0, 1) }}
+                      </span>
+                      <div>
+                        <strong>{{ currentUser.display_name }}</strong>
+                        <small>{{ isAdmin ? '管理员' : '普通账号' }}</small>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="settings-catalog-group">
+                    <div class="settings-catalog-group-label">个人</div>
+                    <button
+                      class="settings-catalog-item"
+                      :class="{ active: settingsSection === 'account' }"
+                      type="button"
+                      @click="switchSettingsSection('account')"
+                    >
+                      <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
+                        <circle cx="12" cy="8" r="4" />
+                        <path d="M4 20c1.6-4 4.8-6 8-6s6.4 2 8 6" />
+                      </svg>
+                      <span>账号与安全</span>
+                    </button>
+                  </div>
+
+                  <div v-if="isAdmin" class="settings-catalog-group">
+                    <div class="settings-catalog-group-label">系统管理</div>
+                    <button
+                      class="settings-catalog-item"
+                      :class="{ active: settingsSection === 'users' }"
+                      type="button"
+                      @click="switchSettingsSection('users')"
+                    >
+                      <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+                        <circle cx="9" cy="7" r="4" />
+                        <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+                        <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                      </svg>
+                      <span>账号与权限</span>
+                    </button>
+                    <button
+                      class="settings-catalog-item"
+                      :class="{ active: settingsSection === 'models' }"
+                      type="button"
+                      @click="switchSettingsSection('models')"
+                    >
+                      <svg class="ic"><use href="#i-settings" /></svg>
+                      <span>模型与向量库</span>
+                    </button>
+                    <button
+                      class="settings-catalog-item"
+                      :class="{ active: settingsSection === 'api-clients' }"
+                      type="button"
+                      @click="switchSettingsSection('api-clients')"
+                    >
+                      <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4" />
+                        <path d="m21 2-9.6 9.6" />
+                        <circle cx="7.5" cy="15.5" r="5.5" />
+                      </svg>
+                      <span>外部接口凭证</span>
+                    </button>
+                  </div>
+
+                  <div class="settings-catalog-foot">
+                    <button type="button" class="settings-logout-btn" @click="handleLogout">
+                      <svg class="ic ic-sm" viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+                        <polyline points="16 17 21 12 16 7" />
+                        <line x1="21" y1="12" x2="9" y2="12" />
+                      </svg>
+                      <span>退出登录</span>
+                    </button>
+                  </div>
                 </nav>
 
-                <!-- 右侧内容区：模型设置 -->
+                <!-- 右侧内容区 -->
                 <div class="settings-content">
                   <div class="settings-content-inner">
+                    <AdminManagementPanels
+                      v-if="settingsSection !== 'models'"
+                      :section="settingsSection"
+                      :current-user="currentUser"
+                      @toast="showToast"
+                      @logout="handleLogout"
+                    />
+                    <template v-else-if="isAdmin">
                     <div class="settings-content-head">
-                      <h2 class="settings-center-title">模型设置</h2>
-                      <p>管理政策咨询使用的模型，以及对话的上下文预算。</p>
+                      <h2 class="settings-center-title">模型与向量库</h2>
+                      <p>管理政策咨询与帮扶匹配使用的对话、嵌入、重排模型及上下文窗口预算。</p>
                     </div>
                     <div class="settings-layout">
                       <nav class="settings-menu" aria-label="模型设置子项">
@@ -1321,6 +1427,7 @@
                     </template>
                   </div>
                     </div>
+                    </template>
                   </div>
                 </div>
               </div>
@@ -1667,7 +1774,7 @@
                 >
                   下载原件
                 </a>
-                <label class="light-btn" style="padding: 5px 10px; font-size: 11px; cursor: pointer">
+                <label v-if="isAdmin" class="light-btn" style="padding: 5px 10px; font-size: 11px; cursor: pointer">
                   <span>挂接原件</span>
                   <input
                     type="file"
@@ -1796,10 +1903,12 @@
               :key="res.family_id"
               class="api-family-result-card"
             >
+              <p v-if="res.attribution" class="answer-lead">{{ res.attribution }}</p>
               <FamilyRecommendationsTable
                 :compact="true"
                 :family-title="res.family_id"
                 :family-groups="res.status_code === 0 ? [mapBatchResultToGroup(res)] : []"
+                :coverage-gaps="res.coverage_gaps || []"
                 :invalid-result-code="res.status_code !== 0 ? res.status_code : undefined"
                 :invalid-message="res.status_code !== 0 ? res.message : undefined"
                 @open-policy="openPolicyDrawer"
@@ -1845,6 +1954,13 @@
       </div>
     </aside>
 
+    <!-- 政策原始文件在线预览弹窗 -->
+    <PolicyFilePreviewModal
+      :open="filePreviewOpen"
+      :file="filePreviewTarget"
+      @close="filePreviewOpen = false"
+    />
+
     <!-- 全局轻提示 Toast -->
     <div class="toast" :class="{ show: toastVisible }" role="status">
       {{ toastMessage }}
@@ -1854,8 +1970,11 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue'
-import { api } from './api/client'
+import { api, setAuthToken, setUnauthorizedHandler, type AuthUserProfile } from './api/client'
+import AuthView from './components/AuthView.vue'
+import AdminManagementPanels from './components/AdminManagementPanels.vue'
 import FamilyRecommendationsTable from './components/FamilyRecommendationsTable.vue'
+import PolicyFilePreviewModal from './components/PolicyFilePreviewModal.vue'
 import { renderMarkdown } from './utils/markdown'
 
 function isHouseholdPendingField(s: string): boolean {
@@ -1908,13 +2027,114 @@ const pageNames: Record<PageKey, string> = {
   history: '会话历史',
 }
 
+const authChecked = ref(false)
+const currentUser = ref<AuthUserProfile | null>(null)
+const isAdmin = computed(() => currentUser.value?.role === 'admin')
+
+const filePreviewOpen = ref(false)
+const filePreviewTarget = ref<{ file_id: string; name: string; size: number } | null>(null)
+function openFilePreview(file: { file_id: string; name: string; size: number }) {
+  filePreviewTarget.value = file
+  filePreviewOpen.value = true
+}
+
+// 前端轻量缓存：避免点击左侧菜单和切换历史会话时重复阻塞等待网络
+const conversationDetailCache = new Map<string, any>()
+const tabLoadedAt: Record<string, number> = {}
+const TAB_FRESH_MS = 20_000
+let catalogSearchTimer: ReturnType<typeof setTimeout> | undefined
+let catalogRequestSeq = 0
+
+function markTabFresh(key: string) {
+  tabLoadedAt[key] = Date.now()
+}
+function isTabFresh(key: string): boolean {
+  return Date.now() - (tabLoadedAt[key] || 0) < TAB_FRESH_MS
+}
+function invalidateTabCache(...keys: string[]) {
+  for (const k of keys) delete tabLoadedAt[k]
+}
+
+function resetWorkspaceStateForAccountSwitch() {
+  clearTimeout(rebuildTimer)
+  clearTimeout(catalogSearchTimer)
+  settingsModalOpen.value = false
+  drawerOpen.value = false
+  filePreviewOpen.value = false
+  filePreviewTarget.value = null
+  conversationDetailCache.clear()
+  for (const k of Object.keys(tabLoadedAt)) delete tabLoadedAt[k]
+  conversations.value = []
+  activeSessionId.value = ''
+  activeAgentSessionId.value = ''
+  chatMessages.value = []
+  agentMessages.value = []
+  selectedHistoryId.value = ''
+  reviewQueue.value = []
+  importJobs.value = []
+  writeStorage(STORAGE_KEY_REC_SESSION, '')
+  writeStorage(STORAGE_KEY_AGT_SESSION, '')
+}
+
+async function initWorkspaceForCurrentUser() {
+  if (!currentUser.value) return
+  if (isAdmin.value) {
+    await loadModelProfiles()
+    void refreshRebuild()
+  }
+  await loadCatalogMeasures(1)
+  await loadConversationsList()
+  const savedPage = readStorage(STORAGE_KEY_PAGE) as PageKey | ''
+  const forbiddenForUser = !isAdmin.value && (savedPage === 'imports' || savedPage === 'review')
+  const initialMode: 'agent' | 'recommend' = !forbiddenForUser && savedPage === 'recommend' ? 'recommend' : 'agent'
+  currentPage.value = initialMode
+  const targetConv = pickPreferredConversation(initialMode)
+  if (targetConv) {
+    await loadConversation(targetConv.session_id)
+  } else {
+    await startNewConversation(initialMode)
+  }
+}
+
+async function handleAuthenticated(user: AuthUserProfile) {
+  resetWorkspaceStateForAccountSwitch()
+  currentUser.value = user
+  authChecked.value = true
+  await initWorkspaceForCurrentUser()
+  showToast(`欢迎回来，${user.display_name}（${user.role === 'admin' ? '管理员' : '普通账号'}）`)
+}
+
+async function handleLogout() {
+  try {
+    await api.authLogout()
+  } catch {
+    // 忽略退出时网络错误，本地立即清空状态
+  }
+  setAuthToken('')
+  resetWorkspaceStateForAccountSwitch()
+  currentUser.value = null
+  showToast('已安全退出登录')
+}
+
 const currentPage = ref<PageKey>('agent')
 const libraryView = ref<'measures' | 'files'>('measures')
+const settingsSection = ref<'account' | 'models' | 'users' | 'api-clients'>('account')
 const settingsTab = ref<'chat' | 'embedding' | 'reranker' | 'memory'>('chat')
 const settingsModalOpen = ref(false)
-function openSettings() {
+function switchSettingsSection(section: 'account' | 'models' | 'users' | 'api-clients') {
+  if (!isAdmin.value && section !== 'account') {
+    settingsSection.value = 'account'
+    return
+  }
+  settingsSection.value = section
+  if (section === 'models') {
+    void loadModelProfiles()
+  }
+}
+function openSettings(section?: 'account' | 'models' | 'users' | 'api-clients') {
+  const target = section || 'account'
+  switchSettingsSection(target)
   settingsModalOpen.value = true
-  void loadModelProfiles()
 }
 function closeSettings() {
   settingsModalOpen.value = false
@@ -1967,9 +2187,11 @@ const reviewQueue = ref<any[]>([])
 const reviewCounts = ref({ pending: 0, approved: 0, total: 0 })
 const approvingAll = ref(false)
 const activeReviewIndex = ref(0)
+const reviewTitleText = ref('')
 const reviewDraftText = ref('')
 const reviewAmountText = ref('')
 const reviewRegionText = ref('')
+const reviewSaving = ref(false)
 const currentReviewItem = computed(() => reviewQueue.value[activeReviewIndex.value] || null)
 
 // 会话与聊天状态（帮扶推荐 + 智能对话独立隔离）
@@ -2132,54 +2354,104 @@ const projectedFreeTokens = computed(() =>
 const tokenPercent = computed(() =>
   Math.min(100, Math.round((projectedUsedTokens.value / Math.max(1, activeContextUsage.value.limit)) * 100))
 )
-// 上下文占比环形图：按「已占用 / 输出预留 / 剩余可用」三段占比生成多色圆锥渐变
-const donutGradient = computed(() => {
-  const limit = Math.max(1, activeContextUsage.value.limit)
-  const used = Math.min(100, (projectedUsedTokens.value / limit) * 100)
-  const reserved = Math.max(0, Math.min(100 - used, (activeContextUsage.value.output_reserved / limit) * 100))
-  const usedColor = used >= activeContextUsage.value.compression_threshold ? '#c0583f' : '#2f8f6b'
-  const usedEnd = used
-  const reservedEnd = used + reserved
-  return (
-    `conic-gradient(` +
-    `${usedColor} 0 ${usedEnd}%, ` +
-    `#d3a441 ${usedEnd}% ${reservedEnd}%, ` +
-    `#dfe6df ${reservedEnd}% 100%)`
-  )
-})
+// 输入框底部 Token 指示器：以紧凑单位展示剩余可用上下文
+const compactTokens = (n: number) => {
+  const value = Math.max(0, Math.round(n || 0))
+  if (value >= 1000000) return `${(value / 1000000).toFixed(1).replace(/\.0$/, '')}m`
+  if (value >= 1000) return `${Math.round(value / 1000)}k`
+  return String(value)
+}
 
-// 页面切换
+const STORAGE_KEY_PAGE = 'zhice:last_page'
+const STORAGE_KEY_REC_SESSION = 'zhice:last_recommend_session_id'
+const STORAGE_KEY_AGT_SESSION = 'zhice:last_agent_session_id'
+
+function readStorage(key: string): string {
+  try {
+    return window.localStorage.getItem(key) || ''
+  } catch {
+    return ''
+  }
+}
+
+function writeStorage(key: string, val: string) {
+  try {
+    if (val) window.localStorage.setItem(key, val)
+    else window.localStorage.removeItem(key)
+  } catch {
+    // 忽略隐私模式下 localStorage 不可用的异常
+  }
+}
+
+function pickPreferredConversation(mode: 'agent' | 'recommend') {
+  const isTarget = (c: any) =>
+    mode === 'agent'
+      ? c.mode === 'agent' || c.session_id?.startsWith('AGT_')
+      : c.mode !== 'agent' && !c.session_id?.startsWith('AGT_')
+  const savedId = readStorage(mode === 'agent' ? STORAGE_KEY_AGT_SESSION : STORAGE_KEY_REC_SESSION)
+  if (savedId) {
+    const saved = conversations.value.find(c => c.session_id === savedId && isTarget(c))
+    if (saved) return saved
+  }
+  const withMsgs = conversations.value.find(c => isTarget(c) && (c.message_count ?? 0) > 0)
+  return withMsgs || conversations.value.find(isTarget)
+}
+
+// 页面切换（立即切页渲染，按需后台刷新，避免点击左侧功能卡顿）
 async function switchPage(page: PageKey) {
+  if (!isAdmin.value && (page === 'imports' || page === 'review')) {
+    showToast('当前账号为普通账号，无权访问系统导入或校核管理功能。')
+    return
+  }
   currentPage.value = page
+  writeStorage(STORAGE_KEY_PAGE, page)
   contextPopoverOpen.value = false
   if (page === 'agent' && !activeAgentSessionId.value) {
-    const existingAgent = conversations.value.find(c => c.mode === 'agent' || c.session_id?.startsWith('AGT_'))
+    const existingAgent = pickPreferredConversation('agent')
     if (existingAgent) {
-      await loadConversation(existingAgent.session_id)
+      void loadConversation(existingAgent.session_id)
     } else {
-      await startNewConversation('agent')
+      void startNewConversation('agent')
     }
   } else if (page === 'recommend' && !activeSessionId.value) {
-    const existingRec = conversations.value.find(c => c.mode !== 'agent' && !c.session_id?.startsWith('AGT_'))
+    const existingRec = pickPreferredConversation('recommend')
     if (existingRec) {
-      await loadConversation(existingRec.session_id)
+      void loadConversation(existingRec.session_id)
     } else {
-      await startNewConversation('recommend')
+      void startNewConversation('recommend')
     }
   } else if (page === 'library') {
-    await loadCatalogMeasures(1)
-    await loadPolicyFiles()
+    if (!catalogMeasures.value.length || !isTabFresh('library')) {
+      void loadCatalogMeasures(catalogPage.value || 1)
+    }
+    if (!policyFiles.value.length || !isTabFresh('files')) {
+      void loadPolicyFiles()
+    }
   } else if (page === 'imports') {
-    await loadImportJobs()
+    if (!importJobs.value.length || !isTabFresh('imports')) {
+      void loadImportJobs()
+    }
   } else if (page === 'review') {
-    await loadReviewQueue()
+    if (!isTabFresh('review')) {
+      void loadReviewQueue()
+    }
   } else if (page === 'history') {
-    await loadConversationsList()
+    if (!conversations.value.length || !isTabFresh('history')) {
+      void loadConversationsList()
+    }
   }
+}
+
+function scheduleCatalogSearch() {
+  clearTimeout(catalogSearchTimer)
+  catalogSearchTimer = setTimeout(() => {
+    void loadCatalogMeasures(1)
+  }, 240)
 }
 
 // 加载政策资料库
 async function loadCatalogMeasures(page = 1) {
+  const seq = ++catalogRequestSeq
   catalogPage.value = page
   try {
     const res = await api.getPolicyMeasures({
@@ -2188,12 +2460,14 @@ async function loadCatalogMeasures(page = 1) {
       status: catalogFilter.value.status,
       page,
     })
+    if (seq !== catalogRequestSeq) return
     catalogMeasures.value = res.items || []
     catalogTotal.value = res.total || 0
     if (res.metrics) catalogMetrics.value = res.metrics
     if (res.categories) availableCategories.value = res.categories
+    markTabFresh('library')
   } catch (e: any) {
-    showToast(e.message)
+    if (seq === catalogRequestSeq) showToast(e.message)
   }
 }
 
@@ -2201,6 +2475,7 @@ async function loadPolicyFiles() {
   try {
     const res = await api.getPolicyFiles()
     policyFiles.value = res.items || []
+    markTabFresh('files')
   } catch (e: any) {
     showToast(e.message)
   }
@@ -2209,9 +2484,9 @@ async function loadPolicyFiles() {
 async function handleDeleteFile(fileId: string) {
   try {
     await api.deletePolicyFile(fileId)
+    invalidateTabCache('library', 'files', 'review')
     showToast('已删除该文件及其关联的政策条目')
-    await loadPolicyFiles()
-    await loadCatalogMeasures(1)
+    await Promise.all([loadPolicyFiles(), loadCatalogMeasures(1)])
   } catch (e: any) {
     showToast(e.message)
   }
@@ -2222,6 +2497,7 @@ async function loadImportJobs() {
   try {
     const res = await api.getImportJobs()
     importJobs.value = res.items || []
+    markTabFresh('imports')
   } catch (e: any) {
     showToast(e.message)
   }
@@ -2277,10 +2553,12 @@ async function loadReviewQueue(status: 'PENDING_REVIEW' | 'APPROVED' = reviewFil
       selectReviewItem(0)
     } else {
       activeReviewIndex.value = 0
+      reviewTitleText.value = ''
       reviewDraftText.value = ''
       reviewAmountText.value = ''
       reviewRegionText.value = ''
     }
+    markTabFresh('review')
   } catch (e: any) {
     showToast(e.message)
   }
@@ -2290,7 +2568,8 @@ function selectReviewItem(idx: number) {
   activeReviewIndex.value = idx
   const item = reviewQueue.value[idx]
   if (item) {
-    reviewDraftText.value = item.human_readable_rule || item.conditions_text || ''
+    reviewTitleText.value = item.title || ''
+    reviewDraftText.value = item.conditions_text || ''
     reviewAmountText.value = item.amount_display || ''
     reviewRegionText.value = item.region_text || ''
   }
@@ -2298,10 +2577,12 @@ function selectReviewItem(idx: number) {
 
 async function saveReview(action: 'SAVE_DRAFT' | 'APPROVE_PUBLISH') {
   const item = currentReviewItem.value
-  if (!item) return
+  if (!item || reviewSaving.value) return
+  reviewSaving.value = true
   try {
     const res = await api.submitReviewUpdate(item.version_id, {
       rule_version_id: item.rule_version_id,
+      title: reviewTitleText.value,
       conditions_text: reviewDraftText.value,
       amount_display: reviewAmountText.value,
       region_text: reviewRegionText.value,
@@ -2312,6 +2593,8 @@ async function saveReview(action: 'SAVE_DRAFT' | 'APPROVE_PUBLISH') {
     await loadCatalogMeasures(catalogPage.value)
   } catch (e: any) {
     showToast(e.message)
+  } finally {
+    reviewSaving.value = false
   }
 }
 
@@ -2374,12 +2657,16 @@ async function startNewConversation(mode: 'recommend' | 'agent' | Event = 'recom
     if (change !== conversationChange) return
     if (resolvedMode === 'agent') {
       activeAgentSessionId.value = res.session_id
+      writeStorage(STORAGE_KEY_AGT_SESSION, res.session_id)
+      writeStorage(STORAGE_KEY_PAGE, 'agent')
       agentMessages.value = []
       if (res.context_usage) agentContextUsage.value = res.context_usage
       agentFocusedMeasureId.value = undefined
       agentFocusedMeasureTitle.value = ''
     } else {
       activeSessionId.value = res.session_id
+      writeStorage(STORAGE_KEY_REC_SESSION, res.session_id)
+      writeStorage(STORAGE_KEY_PAGE, 'recommend')
       chatMessages.value = []
       if (res.context_usage) contextUsage.value = res.context_usage
       focusedMeasureId.value = undefined
@@ -2395,51 +2682,98 @@ async function loadConversationsList() {
   const request = ++conversationListRequest
   try {
     const res = await api.getConversations()
-    if (request === conversationListRequest) conversations.value = res.items || []
+    if (request === conversationListRequest) {
+      conversations.value = res.items || []
+      markTabFresh('history')
+    }
   } catch (e: any) {
     showToast(e.message)
   }
 }
 
+function applyLoadedConversation(res: any, sessionId: string) {
+  const isAgent = res.mode === 'agent' || sessionId.startsWith('AGT_')
+  if (isAgent) {
+    agentRequest?.abort()
+    agentRequest = undefined
+    sendingAgent.value = false
+    agentInput.value = ''
+    agentFocusedMeasureId.value = undefined
+    agentFocusedMeasureTitle.value = ''
+    activeAgentSessionId.value = res.session_id
+    writeStorage(STORAGE_KEY_AGT_SESSION, res.session_id)
+    writeStorage(STORAGE_KEY_PAGE, 'agent')
+    agentMessages.value = res.messages || []
+    if (res.context_usage) agentContextUsage.value = res.context_usage
+    currentPage.value = 'agent'
+  } else {
+    chatRequest?.abort()
+    chatRequest = undefined
+    sendingChat.value = false
+    chatInput.value = ''
+    focusedMeasureId.value = undefined
+    focusedMeasureTitle.value = ''
+    activeSessionId.value = res.session_id
+    writeStorage(STORAGE_KEY_REC_SESSION, res.session_id)
+    writeStorage(STORAGE_KEY_PAGE, 'recommend')
+    chatMessages.value = res.messages || []
+    if (res.context_usage) contextUsage.value = res.context_usage
+    currentPage.value = 'recommend'
+  }
+  return isAgent
+}
+
 async function loadConversation(sessionId: string) {
+  // 已停留在当前会话且缓存已加载时直接切页，零延迟响应
+  const cached = conversationDetailCache.get(sessionId)
+  if (
+    cached &&
+    ((sessionId === activeAgentSessionId.value && agentMessages.value.length > 0) ||
+      (sessionId === activeSessionId.value && chatMessages.value.length > 0))
+  ) {
+    const isAgent = cached.mode === 'agent' || sessionId.startsWith('AGT_')
+    currentPage.value = isAgent ? 'agent' : 'recommend'
+    writeStorage(STORAGE_KEY_PAGE, currentPage.value)
+    return
+  }
+
   const change = ++conversationChange
+  // 命中缓存先瞬时渲染，后台静默同步最新消息，避免点击历史会话卡顿
+  if (cached) {
+    const isAgentCached = applyLoadedConversation(cached, sessionId)
+    void scrollToBottom(isAgentCached ? 'agent' : 'recommend')
+  } else {
+    const likelyAgent = sessionId.startsWith('AGT_')
+    currentPage.value = likelyAgent ? 'agent' : 'recommend'
+    writeStorage(STORAGE_KEY_PAGE, currentPage.value)
+  }
+
   try {
     const res = await api.getConversationDetail(sessionId)
     if (change !== conversationChange) return
-    const isAgent = res.mode === 'agent' || sessionId.startsWith('AGT_')
-    if (isAgent) {
-      agentRequest?.abort()
-      agentRequest = undefined
-      sendingAgent.value = false
-      agentInput.value = ''
-      agentFocusedMeasureId.value = undefined
-      agentFocusedMeasureTitle.value = ''
-      activeAgentSessionId.value = res.session_id
-      agentMessages.value = res.messages || []
-      if (res.context_usage) agentContextUsage.value = res.context_usage
-      currentPage.value = 'agent'
-    } else {
-      chatRequest?.abort()
-      chatRequest = undefined
-      sendingChat.value = false
-      chatInput.value = ''
-      focusedMeasureId.value = undefined
-      focusedMeasureTitle.value = ''
-      activeSessionId.value = res.session_id
-      chatMessages.value = res.messages || []
-      if (res.context_usage) contextUsage.value = res.context_usage
-      currentPage.value = 'recommend'
+    conversationDetailCache.set(sessionId, res)
+    // 若缓存已展示且消息条数与最新一条消息 ID 完全一致，则跳过重复 DOM 重绘
+    const prevMsgs = cached?.messages || []
+    const nextMsgs = res.messages || []
+    const sameSnapshot =
+      Boolean(cached) &&
+      prevMsgs.length === nextMsgs.length &&
+      (prevMsgs.length === 0 ||
+        prevMsgs[prevMsgs.length - 1]?.message_id === nextMsgs[nextMsgs.length - 1]?.message_id)
+    if (!sameSnapshot) {
+      const isAgent = applyLoadedConversation(res, sessionId)
+      await scrollToBottom(isAgent ? 'agent' : 'recommend')
     }
-    await loadConversationsList()
-    await scrollToBottom(isAgent ? 'agent' : 'recommend')
   } catch (e: any) {
-    showToast(e.message)
+    if (!cached) showToast(e.message)
   }
 }
 
 async function handleDeleteConversation(sessionId: string) {
   try {
     await api.deleteConversation(sessionId)
+    conversationDetailCache.delete(sessionId)
+    invalidateTabCache('history')
     showToast('已清除该会话及其临时事实与上下文记忆')
     await loadConversationsList()
     if (activeSessionId.value === sessionId) {
@@ -2553,6 +2887,8 @@ async function streamIntoThread(options: {
       void scrollToBottom(mode)
     })
     if (getAbortRef() !== request) return
+    conversationDetailCache.delete(sessionId)
+    invalidateTabCache('history')
     onFinishSuccess()
     await loadConversationsList()
     await scrollToBottom(mode)
@@ -2666,6 +3002,8 @@ function mapBatchResultToGroup(res: any) {
     family_ref_id: res.family_id,
     family_display_name: res.family_display_name || res.family_id,
     extracted_facts_summary: res.extracted_facts_summary || '',
+    attribution: res.attribution || '',
+    coverage_gaps: res.coverage_gaps || [],
     items: res.items || [],
     policy_leads: res.policy_leads || [],
     pending_questions: res.pending_questions || [],
@@ -2992,7 +3330,7 @@ async function refreshRebuild() {
 
 async function openEmbeddingSettings() {
   settingsTab.value = 'embedding'
-  openSettings()
+  openSettings('models')
 }
 
 function handleSaveModel(role: 'memory') {
@@ -3013,15 +3351,22 @@ onMounted(async () => {
   document.addEventListener('click', () => {
     contextPopoverOpen.value = false
   })
-  await loadModelProfiles()
-  void refreshRebuild()
-  await loadCatalogMeasures(1)
-  await loadConversationsList()
-  const agentConv = conversations.value.find(c => c.mode === 'agent' || c.session_id?.startsWith('AGT_'))
-  if (agentConv) {
-    await loadConversation(agentConv.session_id)
-  } else {
-    await startNewConversation('agent')
+  setUnauthorizedHandler(() => {
+    if (currentUser.value) {
+      resetWorkspaceStateForAccountSwitch()
+      currentUser.value = null
+      showToast('登录状态已过期，请重新登录。')
+    }
+  })
+  try {
+    const res = await api.authMe()
+    currentUser.value = res.user
+    authChecked.value = true
+    await initWorkspaceForCurrentUser()
+  } catch {
+    setAuthToken('')
+    currentUser.value = null
+    authChecked.value = true
   }
 })
 onUnmounted(() => clearTimeout(rebuildTimer))

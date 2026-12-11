@@ -1,3 +1,9 @@
+"""政策导入、校核、推荐匹配与智能体对话的 HTTP 接口层。
+
+中文说明：本模块只做参数校验、权限守卫与编排，业务判定全部下沉到 domain 层；
+所有流式接口统一走 _stream_ndjson（SSE/NDJSON）并在独立数据库会话中执行。
+"""
+
 import asyncio
 import hashlib
 import json
@@ -16,6 +22,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.infrastructure.db.session import get_db
+from app.infrastructure.security.auth import (
+    AuthPrincipal,
+    require_admin,
+    require_batch_caller,
+    require_policy_read_caller,
+    require_user,
+)
 from app.infrastructure.db.models import (
     PolicyFile,
     PolicyDocument,
@@ -81,11 +94,13 @@ embedding_rebuild_status: dict[str, Any] = {"state": "idle", "completed": 0, "to
 
 
 def ensure_model_config_available() -> None:
+    """模型配置变更前的守卫：政策向量重建期间禁止修改模型配置，返回 409。"""
     if embedding_rebuild_status["state"] == "running":
         raise HTTPException(409, "政策向量正在重建，请完成后再修改模型配置。")
 
 
 def publish_sse(session_id: str, event_name: str, data: dict[str, Any]) -> None:
+    """向指定会话的所有 SSE 订阅队列推送事件（对话流式输出用）。"""
     queues = SSE_QUEUES.get(session_id, [])
     for q in queues:
         try:
@@ -95,7 +110,28 @@ def publish_sse(session_id: str, event_name: str, data: dict[str, Any]) -> None:
 
 
 def now_iso() -> str:
+    """返回本地时区的当前时间字符串（yyyy-MM-dd HH:mm:ss），供接口对外展示。"""
     return datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def resolve_policy_file_path(
+    object_key: str,
+    file_role: Optional[str] = None,
+    storage_root: Optional[Path] = None,
+) -> Path:
+    """兼容容器历史路径（如 /data/storage/originals/...）与本机 STORAGE_ROOT 目录。"""
+    root = storage_root or settings.STORAGE_ROOT
+    direct = Path(object_key)
+    if direct.exists() and direct.is_file():
+        return direct
+    file_name = Path(object_key.replace("\\", "/")).name
+    preferred = "attachments" if (file_role or "").upper() == "ATTACHMENT" else "originals"
+    secondary = "originals" if preferred == "attachments" else "attachments"
+    for sub in (preferred, secondary):
+        candidate = root / sub / file_name
+        if candidate.exists() and candidate.is_file():
+            return candidate
+    return root / preferred / file_name
 
 
 async def _ingest_single_file(
@@ -106,6 +142,7 @@ async def _ingest_single_file(
     mime_type: str,
     max_rows_limit: int = 10000,
 ) -> dict[str, Any]:
+    """解析并入库单个政策文件：按哈希去重、落盘原件、建立导入任务并提取政策措施。"""
     started = perf_counter()
     logger.info("import.started bytes=%d row_limit=%d", len(raw_bytes), max_rows_limit)
     sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
@@ -148,10 +185,13 @@ async def _ingest_single_file(
     file_id = existing_file.file_id if existing_file else f"FILE_{uuid.uuid4().hex[:10].upper()}"
     job_id = f"JOB_{uuid.uuid4().hex[:10].upper()}"
     ext = Path(file_name).suffix.lower() or ".xlsx"
-    saved_path = Path(existing_file.object_key) if existing_file else (
-        settings.STORAGE_ROOT / "originals" / f"{file_id}_{sha256_hex[:12]}{ext}"
+    saved_path = (
+        resolve_policy_file_path(existing_file.object_key, existing_file.file_role)
+        if existing_file
+        else (settings.STORAGE_ROOT / "originals" / f"{file_id}_{sha256_hex[:12]}{ext}")
     )
     if not saved_path.exists():
+        saved_path.parent.mkdir(parents=True, exist_ok=True)
         saved_path.write_bytes(raw_bytes)
 
     # 解析异构文件：识别有效业务字段、排除非业务列、构建自然语言总结与可执行规则DSL
@@ -196,6 +236,7 @@ async def _ingest_single_file(
     }
 
     def stage(record):
+        """把解析结果按记录类型暂存，最后按顺序统一写库。"""
         pending[type(record)].append(record)
 
     for item in items:
@@ -348,12 +389,13 @@ async def _ingest_single_file(
     }
 
 
-@router.post("/policy-files")
+@router.post("/policy-files", dependencies=[Depends(require_admin)])
 async def upload_policy_files(
     files: list[UploadFile] = File(...),
     max_rows_limit: int = Form(10000, ge=1, le=10000),
     db: AsyncSession = Depends(get_db),
 ):
+    """批量上传政策文件，逐个调用入库流程并返回每个文件的导入任务结果。"""
     results = []
     for f in files:
         raw_bytes = await f.read()
@@ -371,7 +413,7 @@ async def upload_policy_files(
     return {"jobs": results}
 
 
-@router.get("/workspace-sample-files")
+@router.get("/workspace-sample-files", dependencies=[Depends(require_admin)])
 async def list_workspace_sample_files():
     """
     列出工作区 `政策文件` 目录下的样本文件供用户在导入界面一键选取或核验。
@@ -391,12 +433,13 @@ async def list_workspace_sample_files():
     return {"sample_files": files_info}
 
 
-@router.post("/policy-files/import-workspace-sample")
+@router.post("/policy-files/import-workspace-sample", dependencies=[Depends(require_admin)])
 async def import_workspace_sample_file(
     file_name: str = Form(...),
     max_rows_limit: int = Form(10000, ge=1, le=10000),
     db: AsyncSession = Depends(get_db),
 ):
+    """导入项目内置的政策样本目录文件（仅限样本目录内，防止路径穿越）。"""
     sample_dir = settings.POLICY_SAMPLE_DIR
     target = (sample_dir / Path(file_name).name).resolve()
     if not target.exists() or not target.is_file():
@@ -414,7 +457,7 @@ async def import_workspace_sample_file(
     return {"job": res}
 
 
-@router.post("/policy-measures/{measure_id}/attachment")
+@router.post("/policy-measures/{measure_id}/attachment", dependencies=[Depends(require_admin)])
 async def upload_official_attachment(
     measure_id: str,
     file: UploadFile = File(...),
@@ -470,8 +513,9 @@ async def upload_official_attachment(
     }
 
 
-@router.get("/import-jobs")
+@router.get("/import-jobs", dependencies=[Depends(require_admin)])
 async def list_import_jobs(db: AsyncSession = Depends(get_db)):
+    """分页查询导入任务列表，返回任务状态与解析计数。"""
     stmt = (
         select(PolicyImportJob, PolicyFile)
         .join(PolicyFile, PolicyImportJob.file_id == PolicyFile.file_id)
@@ -497,7 +541,7 @@ async def list_import_jobs(db: AsyncSession = Depends(get_db)):
     return {"items": items}
 
 
-@router.get("/policy-measures")
+@router.get("/policy-measures", dependencies=[Depends(require_user)])
 async def list_policy_measures(
     q: str = Query(""),
     category: str = Query(""),
@@ -507,18 +551,36 @@ async def list_policy_measures(
     page_size: int = Query(30, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
 ):
-    stmt = (
-        select(PolicyMeasureVersion, PolicyMeasure, PolicyRuleVersion)
+    """分页查询政策措施列表，支持关键词、地区、分类与有效期过滤。"""
+    # SQL 侧直接分页计数与切片，避免每次请求把全库 9,400+ 条大对象全部加载进 Python 内存
+    base_stmt = (
+        select(
+            PolicyMeasureVersion.version_id,
+            PolicyMeasureVersion.measure_id,
+            PolicyMeasureVersion.region_text,
+            PolicyMeasureVersion.year,
+            PolicyMeasureVersion.target_groups_text,
+            PolicyMeasureVersion.conditions_text,
+            PolicyMeasureVersion.content_text,
+            PolicyMeasureVersion.amount_spec,
+            PolicyMeasureVersion.status,
+            PolicyMeasureVersion.created_at,
+            PolicyMeasure.canonical_name,
+            PolicyMeasure.category_1,
+            PolicyMeasure.category_2,
+            PolicyMeasure.category_3,
+            PolicyMeasure.policy_attribute,
+            PolicyRuleVersion.status.label("rule_status"),
+        )
         .join(PolicyMeasure, PolicyMeasureVersion.measure_id == PolicyMeasure.measure_id)
         .outerjoin(PolicyRuleVersion, PolicyRuleVersion.version_id == PolicyMeasureVersion.version_id)
+        .where(PolicyMeasureVersion.status != "SUPERSEDED")
     )
-
-    stmt = stmt.where(PolicyMeasureVersion.status != "SUPERSEDED")
     if status.strip() != "PENDING_REVIEW":
-        stmt = stmt.where(PolicyMeasureVersion.status != "DRAFT")
+        base_stmt = base_stmt.where(PolicyMeasureVersion.status != "DRAFT")
     if q.strip():
         kw = f"%{q.strip()}%"
-        stmt = stmt.where(
+        base_stmt = base_stmt.where(
             or_(
                 PolicyMeasure.canonical_name.ilike(kw),
                 PolicyMeasureVersion.region_text.ilike(kw),
@@ -527,18 +589,23 @@ async def list_policy_measures(
             )
         )
     if category.strip():
-        stmt = stmt.where(PolicyMeasure.category_1 == category.strip())
+        base_stmt = base_stmt.where(PolicyMeasure.category_1 == category.strip())
     if region.strip():
-        stmt = stmt.where(PolicyMeasureVersion.region_text.ilike(f"%{region.strip()}%"))
+        base_stmt = base_stmt.where(PolicyMeasureVersion.region_text.ilike(f"%{region.strip()}%"))
     if status.strip() == "PENDING_REVIEW":
-        stmt = stmt.where(PolicyRuleVersion.status.in_(("PENDING_REVIEW", "AUTO_ACTIVATED")))
+        base_stmt = base_stmt.where(PolicyRuleVersion.status.in_(("PENDING_REVIEW", "AUTO_ACTIVATED")))
     elif status.strip():
-        stmt = stmt.where(PolicyRuleVersion.status == status.strip())
+        base_stmt = base_stmt.where(PolicyRuleVersion.status == status.strip())
 
-    all_rows = (await db.execute(stmt.order_by(desc(PolicyMeasureVersion.created_at)))).all()
-    total = len(all_rows)
+    total = (await db.execute(select(func.count()).select_from(base_stmt.subquery()))).scalar() or 0
     start = (page - 1) * page_size
-    page_rows = all_rows[start : start + page_size]
+    page_rows = (
+        await db.execute(
+            base_stmt.order_by(desc(PolicyMeasureVersion.created_at), PolicyMeasureVersion.version_id)
+            .offset(start)
+            .limit(page_size)
+        )
+    ).all()
 
     # 统计指标
     total_measures_count = (await db.execute(select(func.count(PolicyMeasure.measure_id)))).scalar() or 0
@@ -562,30 +629,30 @@ async def list_policy_measures(
         )
     ).scalar() or 0
 
-    # 获取全部可用一级分类与热门地区供筛选器使用
+    # 获取全部可用一级分类供筛选器使用
     cats_res = (
         await db.execute(select(PolicyMeasure.category_1).distinct())
     ).scalars().all()
 
     items = []
-    for pmv, pm, prv in page_rows:
-        amt_display = (pmv.amount_spec or {}).get("display_text", "按政策规定核定")
+    for row in page_rows:
+        amt_display = (row.amount_spec or {}).get("display_text", "按政策规定核定")
         items.append(
             {
-                "measure_id": pm.measure_id,
-                "version_id": pmv.version_id,
-                "canonical_name": pm.canonical_name,
-                "category_1": pm.category_1,
-                "category_2": pm.category_2,
-                "category_3": pm.category_3,
-                "policy_attribute": pm.policy_attribute,
-                "region_text": pmv.region_text or "江西省",
-                "year": pmv.year or "2026",
-                "target_groups_text": pmv.target_groups_text or "",
-                "conditions_summary": (pmv.conditions_text or pmv.content_text or "")[:95],
+                "measure_id": row.measure_id,
+                "version_id": row.version_id,
+                "canonical_name": row.canonical_name,
+                "category_1": row.category_1,
+                "category_2": row.category_2,
+                "category_3": row.category_3,
+                "policy_attribute": row.policy_attribute,
+                "region_text": row.region_text or "江西省",
+                "year": row.year or "2026",
+                "target_groups_text": row.target_groups_text or "",
+                "conditions_summary": (row.conditions_text or row.content_text or "")[:95],
                 "amount_display": amt_display,
-                "status": pmv.status,
-                "rule_approval_state": prv.status if prv else "PENDING_REVIEW",
+                "status": row.status,
+                "rule_approval_state": row.rule_status or "PENDING_REVIEW",
             }
         )
 
@@ -604,8 +671,9 @@ async def list_policy_measures(
     }
 
 
-@router.get("/policy-files")
+@router.get("/policy-files", dependencies=[Depends(require_user)])
 async def list_policy_files(db: AsyncSession = Depends(get_db)):
+    """查询已上传的政策原文件列表（单次聚合统计解析条数，避免 N+1 查询）。"""
     files = (
         await db.execute(
             select(PolicyFile)
@@ -613,15 +681,19 @@ async def list_policy_files(db: AsyncSession = Depends(get_db)):
             .order_by(desc(PolicyFile.uploaded_at))
         )
     ).scalars().all()
+    file_ids = [pf.file_id for pf in files]
+    count_map: dict[str, int] = {}
+    if file_ids:
+        cnt_rows = (
+            await db.execute(
+                select(PolicySourceRef.file_id, func.count(PolicySourceRef.source_ref_id))
+                .where(PolicySourceRef.file_id.in_(file_ids))
+                .group_by(PolicySourceRef.file_id)
+            )
+        ).all()
+        count_map = {fid: int(cnt or 0) for fid, cnt in cnt_rows}
     items = []
     for pf in files:
-        cnt = (
-            await db.execute(
-                select(func.count(PolicySourceRef.source_ref_id)).where(
-                    PolicySourceRef.file_id == pf.file_id
-                )
-            )
-        ).scalar() or 0
         items.append(
             {
                 "file_id": pf.file_id,
@@ -631,15 +703,16 @@ async def list_policy_files(db: AsyncSession = Depends(get_db)):
                 "sha256": pf.sha256[:16] + "...",
                 "uploaded_at": pf.uploaded_at.strftime("%Y-%m-%d %H:%M:%S") if pf.uploaded_at else "",
                 "file_role": pf.file_role,
-                "measure_count": cnt,
+                "measure_count": count_map.get(pf.file_id, 0),
                 "schema_analysis": pf.schema_analysis_json,
             }
         )
     return {"items": items}
 
 
-@router.delete("/policy-files/{file_id}")
+@router.delete("/policy-files/{file_id}", dependencies=[Depends(require_admin)])
 async def delete_policy_file(file_id: str, db: AsyncSession = Depends(get_db)):
+    """删除政策原文件及其关联数据，不存在时返回 404。"""
     pf = (
         await db.execute(select(PolicyFile).where(PolicyFile.file_id == file_id))
     ).scalar_one_or_none()
@@ -683,8 +756,9 @@ async def delete_policy_file(file_id: str, db: AsyncSession = Depends(get_db)):
     return {"ok": True, "deleted_file_id": file_id}
 
 
-@router.get("/policy-measures/export")
+@router.get("/policy-measures/export", dependencies=[Depends(require_user)])
 async def download_policy_workbook(db: AsyncSession = Depends(get_db)):
+    """导出政策工作簿 Excel（可用政策、待核政策、执行条件与出处）。"""
     primary_source = (
         select(func.min(PolicyMeasureSource.id))
         .where(PolicyMeasureSource.version_id == PolicyMeasureVersion.version_id)
@@ -716,7 +790,9 @@ async def get_policy_measure_detail(
     family_ref_id: Optional[str] = Query(None),
     policy_version_id: Optional[str] = Query(None),
     db: AsyncSession = Depends(get_db),
+    current_principal: AuthPrincipal = Depends(require_policy_read_caller),
 ):
+    """查询单条政策措施详情，包含原文预览、规则与命中归因。"""
     stmt = (
         select(PolicyMeasureVersion, PolicyMeasure, PolicyRuleVersion)
         .join(PolicyMeasure, PolicyMeasureVersion.measure_id == PolicyMeasure.measure_id)
@@ -765,12 +841,21 @@ async def get_policy_measure_detail(
                     )
                 ).scalar_one_or_none()
 
-    # 若携带了 match_task_id，提取本次会话的匹配依据
+    # 若携带了 match_task_id，校验匹配任务所属会话归属当前用户，防止跨账号越权读取家庭匹配上下文
     match_context = None
     if match_task_id:
         mt = (
             await db.execute(select(MatchTask).where(MatchTask.task_id == match_task_id))
         ).scalar_one_or_none()
+        if mt and isinstance(current_principal, AuthPrincipal):
+            owner_conv = (
+                await db.execute(select(Conversation).where(Conversation.session_id == mt.session_id))
+            ).scalar_one_or_none()
+            if owner_conv is not None and current_principal.principal_type == "user":
+                if owner_conv.owner_user_id != current_principal.user_id:
+                    raise HTTPException(status_code=403, detail="无权查看其他账号的匹配依据上下文。")
+            elif current_principal.principal_type != "user":
+                mt = None
         if mt and mt.result_json:
             for fg in mt.result_json.get("family_groups", []):
                 if family_ref_id and fg.get("family_ref_id") != family_ref_id:
@@ -901,22 +986,70 @@ async def get_policy_measure_detail(
     }
 
 
-@router.get("/policy-files/{file_id}/download")
-async def download_policy_file(file_id: str, db: AsyncSession = Depends(get_db)):
+@router.get("/policy-files/{file_id}/download", dependencies=[Depends(require_user)])
+async def download_policy_file(
+    file_id: str,
+    inline: bool = Query(False),
+    db: AsyncSession = Depends(get_db),
+):
+    """下载或内联展示政策原文件字节流。"""
     pf = (
         await db.execute(select(PolicyFile).where(PolicyFile.file_id == file_id))
     ).scalar_one_or_none()
-    if not pf or not Path(pf.object_key).exists():
+    resolved = resolve_policy_file_path(pf.object_key, pf.file_role) if pf and pf.object_key else None
+    if not pf or not resolved or not resolved.exists():
         raise HTTPException(status_code=404, detail="原文件不存在")
-    return FileResponse(path=pf.object_key, filename=pf.name, media_type=pf.mime)
+    if inline:
+        return FileResponse(
+            path=str(resolved),
+            media_type=pf.mime,
+            content_disposition_type="inline",
+            headers={
+                "X-Frame-Options": "SAMEORIGIN",
+                "Content-Security-Policy": "default-src 'self'; object-src 'self'; frame-ancestors 'self'",
+            },
+        )
+    return FileResponse(path=str(resolved), filename=pf.name, media_type=pf.mime)
 
 
-@router.get("/review-queue")
+@router.get("/policy-files/{file_id}/preview", dependencies=[Depends(require_user)])
+async def preview_policy_file_endpoint(
+    file_id: str,
+    sheet: str = Query(""),
+    q: str = Query(""),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=10, le=200),
+    db: AsyncSession = Depends(get_db),
+):
+    """分页预览已上传政策原文件内容（支持 Excel 多工作表/搜索、CSV、DOCX、TXT、PDF）。"""
+    from app.domain.policy.file_preview import preview_policy_file
+
+    pf = (
+        await db.execute(select(PolicyFile).where(PolicyFile.file_id == file_id))
+    ).scalar_one_or_none()
+    resolved = resolve_policy_file_path(pf.object_key, pf.file_role) if pf and pf.object_key else None
+    if not pf or not resolved or not resolved.exists():
+        raise HTTPException(status_code=404, detail="原文件不存在或已移除")
+    return await asyncio.to_thread(
+        preview_policy_file,
+        file_id=pf.file_id,
+        file_name=pf.name,
+        file_size=int(pf.size or 0),
+        file_path=resolved,
+        sheet=sheet,
+        q=q,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get("/review-queue", dependencies=[Depends(require_admin)])
 async def list_review_queue(
     status: str = Query("PENDING_REVIEW"),
     limit: int = Query(50, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
 ):
+    """查询待校核规则队列，按状态与关键词筛选。"""
     stmt = (
         select(PolicyMeasureVersion, PolicyMeasure, PolicyRuleVersion)
         .join(PolicyMeasure, PolicyMeasureVersion.measure_id == PolicyMeasure.measure_id)
@@ -946,20 +1079,25 @@ async def list_review_queue(
         )
     ).scalar() or 0
 
+    # 批量关联原件引用，彻底消除逐行 N+1 查询
+    version_ids = [pmv.version_id for pmv, _, _ in rows]
+    src_ref_by_version: dict[str, PolicySourceRef] = {}
+    if version_ids:
+        src_rows = (
+            await db.execute(
+                select(PolicyMeasureSource.version_id, PolicySourceRef)
+                .join(PolicySourceRef, PolicySourceRef.source_ref_id == PolicyMeasureSource.source_ref_id)
+                .where(PolicyMeasureSource.version_id.in_(version_ids))
+                .order_by(PolicyMeasureSource.id.asc())
+            )
+        ).all()
+        for vid, sref in src_rows:
+            if vid not in src_ref_by_version:
+                src_ref_by_version[vid] = sref
+
     items = []
     for pmv, pm, prv in rows:
-        pms = (
-            await db.execute(
-                select(PolicyMeasureSource).where(PolicyMeasureSource.version_id == pmv.version_id)
-            )
-        ).scalars().first()
-        src_ref = None
-        if pms:
-            src_ref = (
-                await db.execute(
-                    select(PolicySourceRef).where(PolicySourceRef.source_ref_id == pms.source_ref_id)
-                )
-            ).scalar_one_or_none()
+        src_ref = src_ref_by_version.get(pmv.version_id)
 
         items.append(
             {
@@ -974,9 +1112,11 @@ async def list_review_queue(
                 "original_natural_summary": src_ref.natural_summary if src_ref else pmv.content_text,
                 "locator": src_ref.locator_json if src_ref else {},
                 "conditions_text": pmv.conditions_text or "",
+                "content_text": pmv.content_text or "",
                 "amount_display": (pmv.amount_spec or {}).get("display_text", ""),
                 "human_readable_rule": (prv.rule_json or {}).get("human_readable_summary", ""),
                 "source_issues": policy_quality_preview(pm, pmv, prv)["issues"],
+                "source_blockers": effective_matching_rule(prv.rule_json or {}, pm.canonical_name, pmv).get("source_blockers") or [],
                 "rule_json": prv.rule_json or {},
                 "review_note": prv.review_note or "",
             }
@@ -991,8 +1131,9 @@ async def list_review_queue(
     }
 
 
-@router.post("/review-queue/approve-all")
+@router.post("/review-queue/approve-all", dependencies=[Depends(require_admin)])
 async def approve_all_review_items(db: AsyncSession = Depends(get_db)):
+    """一键批量审批通过校核队列中全部可发布规则。"""
     rows = (
         await db.execute(
             select(PolicyRuleVersion, PolicyMeasureVersion, PolicyMeasure.canonical_name)
@@ -1016,6 +1157,8 @@ async def approve_all_review_items(db: AsyncSession = Depends(get_db)):
         prv.review_note = "一键确认审阅并签发正式规则版本"
         prv.rule_json = rule_obj
     await db.commit()
+    from app.domain.matching.retriever import HybridPolicyRetriever
+    HybridPolicyRetriever.invalidate_cache()
     logger.info("policy.reviewed_all approved_count=%d", len(rows))
     return {
         "ok": True,
@@ -1028,12 +1171,13 @@ async def approve_all_review_items(db: AsyncSession = Depends(get_db)):
     }
 
 
-@router.post("/review-queue/{version_id}")
+@router.post("/review-queue/{version_id}", dependencies=[Depends(require_admin)])
 async def update_review_item(
     version_id: str,
     body: ReviewUpdateRequest,
     db: AsyncSession = Depends(get_db),
 ):
+    """处理单条校核记录：支持修正措施名称/条件/正文/金额/区域、自动重编译规则并清除已解决的陈旧阻塞后签发。"""
     pmv = (
         await db.execute(
             select(PolicyMeasureVersion).where(PolicyMeasureVersion.version_id == version_id)
@@ -1049,10 +1193,19 @@ async def update_review_item(
     if prv.rule_version_id != body.rule_version_id:
         raise HTTPException(status_code=409, detail="规则版本已变更，请刷新后再提交")
 
+    measure = await db.get(PolicyMeasure, pmv.measure_id)
+    cleaned_title = body.title.strip() if body.title is not None else None
+    changed_title = bool(cleaned_title) and measure is not None and cleaned_title != measure.canonical_name
     changed_conditions = body.conditions_text is not None and body.conditions_text != pmv.conditions_text
+    changed_content = body.content_text is not None and body.content_text != pmv.content_text
     changed_region = body.region_text is not None and body.region_text != pmv.region_text
+
+    if changed_title and measure is not None:
+        measure.canonical_name = cleaned_title
     if changed_conditions:
         pmv.conditions_text = body.conditions_text
+    if changed_content:
+        pmv.content_text = body.content_text
     if changed_region:
         pmv.region_text = body.region_text
         pmv.applicable_regions = [body.region_text] if body.region_text else []
@@ -1065,8 +1218,15 @@ async def update_review_item(
         pmv.amount_spec = amt
 
     rule_obj = dict(prv.rule_json or {})
-    if changed_conditions or changed_region:
-        measure = await db.get(PolicyMeasure, pmv.measure_id)
+    # 若修正了名称/条件/正文/区域，或签发前规则仍残留陈旧阻塞项，则基于当前最新条款重新编译规则
+    should_recompile = (
+        changed_title
+        or changed_conditions
+        or changed_content
+        or changed_region
+        or (body.action == "APPROVE_PUBLISH" and bool(rule_obj.get("source_blockers")))
+    )
+    if should_recompile and measure is not None:
         issued_in = (await db.execute(
             select(PolicyDocument.issue_region)
             .join(PolicyMeasureSource, PolicyMeasureSource.document_id == PolicyDocument.document_id)
@@ -1083,8 +1243,7 @@ async def update_review_item(
     prv.schema_version = rule_obj.get("schema_version") or prv.schema_version
 
     if body.action == "APPROVE_PUBLISH":
-        measure = await db.get(PolicyMeasure, pmv.measure_id)
-        blockers = effective_matching_rule(rule_obj, measure.canonical_name, pmv).get("source_blockers")
+        blockers = effective_matching_rule(rule_obj, measure.canonical_name if measure else "", pmv).get("source_blockers")
         if blockers:
             raise HTTPException(422, " ".join(blockers))
         if pmv.status in {"DRAFT", "SUPERSEDED"}:
@@ -1101,11 +1260,30 @@ async def update_review_item(
         prv.approved_by = "POLICY_APPROVER"
         prv.approved_at = datetime.now(timezone.utc)
         rule_obj["approval_state"] = "APPROVED"
+        rule_obj.pop("source_review_required", None)
+        rule_obj.pop("source_blockers", None)
     else:
         prv.status = "PENDING_REVIEW"
         prv.approved_by = None
         prv.approved_at = None
         rule_obj["approval_state"] = "PENDING_REVIEW"
+
+    # 若名称或正文/条件有修正，同步刷新关联分块正文，确保检索结果即时反映最新口径
+    if (changed_title or changed_conditions or changed_content) and measure is not None:
+        chunks = (
+            await db.execute(select(PolicyChunk).where(PolicyChunk.version_id == pmv.version_id))
+        ).scalars().all()
+        for ch in chunks:
+            ch.content = (
+                f"政策名称：{measure.canonical_name}\n"
+                f"适用区域：{pmv.region_text or '江西省'}\n"
+                f"帮扶类别：{measure.category_1}"
+                f"{(' / ' + measure.category_2) if measure.category_2 else ''}"
+                f"{(' / ' + measure.category_3) if measure.category_3 else ''}\n"
+                f"适用对象：{pmv.target_groups_text or ''}\n"
+                f"适用条件：{pmv.conditions_text or ''}\n"
+                f"政策内容：{pmv.content_text or ''}"
+            )
 
     prv.rule_json = rule_obj
     if body.review_note is not None:
@@ -1124,9 +1302,42 @@ async def update_review_item(
 
 
 def _resolve_conv_mode(conv: Conversation) -> str:
+    """判定会话为智能体模式还是推荐模式（兼容历史 AGT_ 前缀与 AGENT_V1 画像）。"""
     if conv.session_id.startswith("AGT_") or conv.model_profile_version == "AGENT_V1":
         return "agent"
     return "recommend"
+
+
+def _format_local_dt(dt: Optional[datetime], fmt: str) -> str:
+    """把数据库时间戳统一转为本地时区字符串，避免界面显示 UTC 偏移时间。"""
+    if dt is None:
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone().strftime(fmt)
+
+
+def _make_conversation_title(raw_text: str) -> str:
+    """将首条用户输入清洗为单行会话标题，去除多余换行与空白。"""
+    compact = " ".join((raw_text or "").split())
+    return compact[:26] + ("..." if len(compact) > 26 else "")
+
+
+async def _get_owned_conversation(
+    db: AsyncSession,
+    session_id: str,
+    current_user: Optional[AuthPrincipal],
+) -> Conversation:
+    """加载指定会话并校验账号归属权：不存在返回 404，跨账号访问返回 403 实现严格会话隔离。"""
+    conv = (
+        await db.execute(select(Conversation).where(Conversation.session_id == session_id))
+    ).scalar_one_or_none()
+    if not conv:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    if isinstance(current_user, AuthPrincipal) and current_user.user_id:
+        if conv.owner_user_id != current_user.user_id:
+            raise HTTPException(status_code=403, detail="无权访问其他账号的会话记录。")
+    return conv
 
 
 @router.get("/conversations")
@@ -1134,14 +1345,32 @@ async def list_conversations(
     q: str = Query(""),
     mode: str = Query(""),
     db: AsyncSession = Depends(get_db),
+    current_user: AuthPrincipal = Depends(require_user),
 ):
+    """查询当前登录账号名下的会话列表，支持按标题/摘要关键词搜索并返回各会话消息条数。"""
     stmt = select(Conversation).order_by(desc(Conversation.updated_at))
+    if isinstance(current_user, AuthPrincipal) and current_user.user_id:
+        stmt = stmt.where(Conversation.owner_user_id == current_user.user_id)
     if q.strip():
         kw = f"%{q.strip()}%"
         stmt = stmt.where(
             or_(Conversation.title.ilike(kw), Conversation.summary_text.ilike(kw))
         )
     convs = (await db.execute(stmt)).scalars().all()
+    session_ids = [c.session_id for c in convs]
+    msg_count_map: dict[str, int] = {}
+    if session_ids:
+        count_rows = (
+            await db.execute(
+                select(
+                    ConversationMessage.session_id,
+                    func.count(ConversationMessage.message_id),
+                )
+                .where(ConversationMessage.session_id.in_(session_ids))
+                .group_by(ConversationMessage.session_id)
+            )
+        ).all()
+        msg_count_map = {sid: int(cnt or 0) for sid, cnt in count_rows}
     items = []
     for c in convs:
         conv_mode = _resolve_conv_mode(c)
@@ -1151,11 +1380,12 @@ async def list_conversations(
             {
                 "session_id": c.session_id,
                 "mode": conv_mode,
-                "title": c.title,
+                "title": " ".join((c.title or "").split()) or c.title,
                 "summary_text": c.summary_text or "家庭情况识别、政策匹配与条件核验",
                 "token_used": c.token_used,
                 "compress_count": c.compress_count,
-                "updated_at": c.updated_at.strftime("%Y-%m-%d %H:%M") if c.updated_at else "",
+                "message_count": msg_count_map.get(c.session_id, 0),
+                "updated_at": _format_local_dt(c.updated_at, "%Y-%m-%d %H:%M"),
             }
         )
     return {"items": items}
@@ -1165,12 +1395,15 @@ async def list_conversations(
 async def create_conversation(
     body: Optional[CreateConversationRequest] = None,
     db: AsyncSession = Depends(get_db),
+    current_user: AuthPrincipal = Depends(require_user),
 ):
+    """新建会话（推荐模式或智能体模式），绑定当前登录账号 owner_user_id 并生成带前缀的会话 ID。"""
     mode = body.mode if body else "recommend"
     is_agent = mode == "agent"
     session_id = f"{'AGT' if is_agent else 'SES'}_{uuid.uuid4().hex[:10].upper()}"
     conv = Conversation(
         session_id=session_id,
+        owner_user_id=current_user.user_id if isinstance(current_user, AuthPrincipal) else None,
         title="新建智能政策对话" if is_agent else "新建家庭帮扶政策咨询",
         summary_text=(
             "知策政策顾问智能体 · 支持全库政策检索、多轮追问、办事指南与家庭匹配"
@@ -1198,12 +1431,10 @@ async def create_conversation(
 async def get_conversation_detail(
     session_id: str,
     db: AsyncSession = Depends(get_db),
+    current_user: AuthPrincipal = Depends(require_user),
 ):
-    conv = (
-        await db.execute(select(Conversation).where(Conversation.session_id == session_id))
-    ).scalar_one_or_none()
-    if not conv:
-        raise HTTPException(status_code=404, detail="会话不存在")
+    """查询当前登录账号名下的会话详情：消息记录、家庭快照与结构化结果。"""
+    conv = await _get_owned_conversation(db, session_id, current_user)
 
     msgs = (
         await db.execute(
@@ -1230,8 +1461,9 @@ async def get_conversation_detail(
         "session_id": conv.session_id,
         "mode": conv_mode,
         "agent_identity": AGENT_IDENTITY if conv_mode == "agent" else None,
-        "title": conv.title,
+        "title": " ".join((conv.title or "").split()) or conv.title,
         "summary_text": conv.summary_text,
+        "message_count": len(msgs),
         "context_usage": ctx,
         "family_snapshots": [
             {
@@ -1250,7 +1482,7 @@ async def get_conversation_detail(
                 "message_type": m.message_type,
                 "text": m.text,
                 "structured_payload": m.structured_payload,
-                "created_at": m.created_at.strftime("%H:%M:%S") if m.created_at else "",
+                "created_at": _format_local_dt(m.created_at, "%H:%M:%S"),
             }
             for m in msgs
         ],
@@ -1258,27 +1490,37 @@ async def get_conversation_detail(
 
 
 @router.delete("/conversations/{session_id}")
-async def delete_conversation(session_id: str, db: AsyncSession = Depends(get_db)):
+async def delete_conversation(
+    session_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: AuthPrincipal = Depends(require_user),
+):
+    """删除当前登录账号名下的会话及其消息与家庭快照，跨账号删除返回 403。"""
     conv = (
         await db.execute(select(Conversation).where(Conversation.session_id == session_id))
     ).scalar_one_or_none()
     if conv:
+        if isinstance(current_user, AuthPrincipal) and current_user.user_id:
+            if conv.owner_user_id != current_user.user_id:
+                raise HTTPException(status_code=403, detail="无权删除其他账号的会话记录。")
         await db.delete(conv)
         await db.commit()
     return {"ok": True, "deleted_session_id": session_id}
 
 
 @router.post("/conversations/{session_id}/compress")
-async def manual_compress_conversation(session_id: str, db: AsyncSession = Depends(get_db)):
-    conv = (
-        await db.execute(select(Conversation).where(Conversation.session_id == session_id))
-    ).scalar_one_or_none()
-    if not conv:
-        raise HTTPException(status_code=404, detail="会话不存在")
+async def manual_compress_conversation(
+    session_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: AuthPrincipal = Depends(require_user),
+):
+    """手动触发当前登录账号名下会话的上下文压缩，释放上下文预算。"""
+    conv = await _get_owned_conversation(db, session_id, current_user)
 
     old_tokens = conv.token_used
     ctx = await ContextBudgetManager.compute_and_maybe_compress(db, conv, "", force=True)
-    evicted_sessions = await ContextBudgetManager.evict_stale_sessions(db)
+    # 手动整理仅清理当前会话上下文冗余，不静默删除其他历史对话
+    evicted_sessions = 0
     await db.commit()
     return {
         "ok": True,
@@ -1293,8 +1535,13 @@ async def manual_compress_conversation(session_id: str, db: AsyncSession = Depen
 
 @router.post("/conversations/{session_id}/messages")
 async def send_conversation_message(
-    session_id: str, body: SendMessageRequest, db: AsyncSession = Depends(get_db),
+    session_id: str,
+    body: SendMessageRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: AuthPrincipal = Depends(require_user),
 ):
+    """发送消息（非流式），校验会话归属权后复用推荐匹配主流程。"""
+    await _get_owned_conversation(db, session_id, current_user)
     return await match_conversation_message(session_id, body, db)
 
 
@@ -1307,6 +1554,7 @@ async def match_conversation_message(
     group_ready=None,
     emit_text=None,
 ):
+    """推荐模式单轮消息主流程：事实抽取、家庭拆分、召回、规则判定、核验归因并保存会话。"""
     started = perf_counter()
     conv = (
         await db.execute(select(Conversation).where(Conversation.session_id == session_id))
@@ -1329,13 +1577,14 @@ async def match_conversation_message(
             message_type="TEXT",
             text=text,
             request_id=body.request_id,
+            created_at=datetime.now(timezone.utc),
         )
     )
     publish_sse(session_id, "message.accepted", {"message_id": user_msg_id, "session_id": session_id})
 
-    # 更新会话标题（首次提问时自动提取摘要标题）
+    # 更新会话标题（首次提问时自动提取单行摘要标题）
     if conv.title in ("新建家庭帮扶政策咨询", "默认帮扶咨询会话"):
-        conv.title = text[:26] + ("..." if len(text) > 26 else "")
+        conv.title = _make_conversation_title(text)
 
     # 检查政策库是否已有上传的政策措施
     total_measures = (
@@ -1570,14 +1819,11 @@ async def match_conversation_message(
             eligibility_facts["pension_insurance_enrolled"] = updated_facts["pension_insurance_enrolled"]
         if updated_facts.get("confirmed_out_of_province_work") is not None and eligibility_facts.get("confirmed_out_of_province_work") is None:
             eligibility_facts["confirmed_out_of_province_work"] = updated_facts["confirmed_out_of_province_work"]
+        from app.domain.matching.recommender_service import _derive_categories_from_facts
+
         derived_needs = list(dict.fromkeys([
             *updated_facts["need_categories"],
-            *(["健康帮扶"] if eligibility_facts.get("has_medical_need") or "因病" in (eligibility_facts.get("poverty_causes") or []) else []),
-            *(["住房安全保障"] if eligibility_facts.get("has_housing_need") else []),
-            *(["产业帮扶"] if eligibility_facts.get("has_industry_need") else []),
-            *(["义务教育保障", "其他教育帮扶"] if eligibility_facts.get("has_student") or "因学" in (eligibility_facts.get("poverty_causes") or []) else []),
-            *(["就业帮扶"] if eligibility_facts.get("confirmed_out_of_province_work") is True else []),
-            *(["综合保障"] if eligibility_facts.get("identities") or "因残" in (eligibility_facts.get("poverty_causes") or []) else []),
+            *_derive_categories_from_facts(eligibility_facts),
         ]))
         updated_facts["need_categories"] = derived_needs
         updated_facts["qualification_facts"] = eligibility_facts
@@ -1599,9 +1845,21 @@ async def match_conversation_message(
                     FACT_EXTRACTION_REVISION, len(eligibility_facts.get("members") or updated_facts["members"]),
                     len(eligibility_facts.get("identities") or updated_facts["identities"]), len(updated_facts["need_categories"]),
                     extract_trace.get("chat_extract_status"))
+        from app.domain.matching.recommendations import (
+            assess_household_difficulty,
+            is_explicitly_excluded_from_aid,
+        )
+
+        _, _sf_normal = assess_household_difficulty(eligibility_facts, seg["raw_segment"])
+        _sf_is_aid = not _sf_normal and not is_explicitly_excluded_from_aid(seg["raw_segment"])
+        _sf_identities = list(dict.fromkeys([
+            *(eligibility_facts.get("identities") or []),
+            *(("监测对象(防止返贫致贫对象)",) if _sf_is_aid else ()),
+        ]))
         search_facts = {
             **updated_facts,
             **eligibility_facts,
+            "identities": _sf_identities,
             "need_categories": updated_facts["need_categories"],
             "summary_text": updated_facts["summary_text"],
         }
@@ -1654,6 +1912,7 @@ async def match_conversation_message(
                 "items": eval_out["items"],
                 "policy_leads": eval_out["policy_leads"],
                 "pending_questions": eval_out["pending_questions"],
+                "coverage_gaps": eval_out.get("coverage_gaps") or [],
                 "pipeline_trace": eval_trace,
             }
         )
@@ -1668,6 +1927,7 @@ async def match_conversation_message(
     )
 
     def _record_attr_trace(group: dict[str, Any], status: str, latency_ms: float) -> None:
+        """把单户归因阶段状态与所用模型记录进管线轨迹，便于排查耗时与降级。"""
         trace = group.setdefault("pipeline_trace", {})
         trace["chat_attribution_status"] = status
         models_used = trace.setdefault("models_used", {})
@@ -1768,7 +2028,7 @@ async def match_conversation_message(
     conv.token_used += ContextBudgetManager.estimate_tokens(text + lead_text) + 180
     conv.updated_at = datetime.now(timezone.utc)
     ctx = await ContextBudgetManager.compute_and_maybe_compress(db, conv, "")
-    await ContextBudgetManager.evict_stale_sessions(db)
+    # 历史会话默认持久化保存，不再在每次提问后按 TTL 自动删除旧会话
     await db.commit()
 
     publish_sse(
@@ -1804,25 +2064,30 @@ async def match_conversation_message(
 
 
 def _stream_ndjson(handler):
+    """构造 SSE 流式响应：在独立数据库会话中执行处理函数，逐事件推送并处理客户端断开。"""
     from app.infrastructure.db.session import AsyncSessionLocal
 
     async def events():
+        """SSE 生成器：消费队列事件并转为 event/data 文本帧，心跳保持连接。"""
         queue = asyncio.Queue()
         connected = True
 
         def emit(kind, data):
+            """向 SSE 队列投递事件（客户端断开后静默忽略）。"""
             if connected:
                 queue.put_nowait({"type": kind, "data": data})
 
         emitted_text = False
 
         def emit_text(chunk):
+            """流式输出文本增量并记录是否已输出过正文。"""
             nonlocal emitted_text
             if chunk:
                 emitted_text = True
                 emit("text", chunk)
 
         async def run():
+            """流式处理主体：执行处理函数，异常时输出错误事件并关闭会话。"""
             try:
                 async with AsyncSessionLocal() as db:
                     result = await handler(
@@ -1869,7 +2134,15 @@ def _stream_ndjson(handler):
 
 
 @router.post("/conversations/{session_id}/messages/stream")
-async def stream_conversation_message(session_id: str, body: SendMessageRequest):
+async def stream_conversation_message(
+    session_id: str,
+    body: SendMessageRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: AuthPrincipal = Depends(require_user),
+):
+    """流式发送推荐消息（SSE），先校验会话归属权再启动异步匹配流。"""
+    if isinstance(current_user, AuthPrincipal):
+        await _get_owned_conversation(db, session_id, current_user)
     return _stream_ndjson(
         lambda db, progress, group_ready, emit_text: match_conversation_message(
             session_id, body, db, progress=progress, group_ready=group_ready,
@@ -1878,11 +2151,16 @@ async def stream_conversation_message(session_id: str, body: SendMessageRequest)
     )
 
 
-@router.post("/recommendations/batch", response_model=BatchRecommendationResponse)
+@router.post(
+    "/recommendations/batch",
+    response_model=BatchRecommendationResponse,
+    dependencies=[Depends(require_batch_caller)],
+)
 async def batch_recommendations_endpoint(
     body: BatchRecommendationRequest,
     db: AsyncSession = Depends(get_db),
 ):
+    """批量推荐接口：需已登录用户令牌或局域网外部子系统 HMAC-SHA256 签名，返回逐户推荐结果与表格行。"""
     return await run_batch_recommendations(
         db,
         body,
@@ -1893,23 +2171,30 @@ async def batch_recommendations_endpoint(
     )
 
 
-@router.post("/recommendations/batch/stream")
+@router.post(
+    "/recommendations/batch/stream",
+    dependencies=[Depends(require_batch_caller)],
+)
 async def batch_recommendations_stream_endpoint(body: BatchRecommendationRequest):
     """按户实时流式推送批量匹配结果与进度（NDJSON），每完成一户即推送 `family` 事件。"""
     from app.infrastructure.db.session import AsyncSessionLocal
 
     async def events():
+        """批量推荐 SSE 生成器：消费队列事件并转换为文本帧。"""
         queue: asyncio.Queue = asyncio.Queue()
         connected = True
 
         def emit(kind: str, data: Any) -> None:
+            """向批量推荐 SSE 队列投递事件。"""
             if connected:
                 queue.put_nowait({"type": kind, "data": data})
 
         async def run() -> None:
+            """批量推荐流式处理主体：执行批量推荐，逐户推送进度与结果。"""
             try:
                 async with AsyncSessionLocal() as db:
                     async def _on_family(res_obj, done: int, total: int) -> None:
+                        """单户完成回调：推送该户的结果与进度。"""
                         emit("family", {
                             "done": done,
                             "total": total,
@@ -1969,6 +2254,7 @@ async def _run_agent_turn(
     group_ready=None,
     emit_text=None,
 ):
+    """智能体单轮处理：加载会话、调用 PolicyAdvisorAgent 并保存回答与结构化引用。"""
     conv = (
         await db.execute(select(Conversation).where(Conversation.session_id == session_id))
     ).scalar_one_or_none()
@@ -1995,12 +2281,23 @@ async def send_agent_message(
     session_id: str,
     body: SendMessageRequest,
     db: AsyncSession = Depends(get_db),
+    current_user: AuthPrincipal = Depends(require_user),
 ):
+    """智能体非流式消息接口，校验会话归属当前账号后执行多轮问答。"""
+    await _get_owned_conversation(db, session_id, current_user)
     return await _run_agent_turn(session_id, body, db)
 
 
 @router.post("/agent/conversations/{session_id}/messages/stream")
-async def stream_agent_message(session_id: str, body: SendMessageRequest):
+async def stream_agent_message(
+    session_id: str,
+    body: SendMessageRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: AuthPrincipal = Depends(require_user),
+):
+    """智能体流式消息接口（SSE），先校验会话归属权再推送流式回复。"""
+    if isinstance(current_user, AuthPrincipal):
+        await _get_owned_conversation(db, session_id, current_user)
     return _stream_ndjson(
         lambda db, progress, group_ready, emit_text: _run_agent_turn(
             session_id, body, db, progress=progress, group_ready=group_ready,
@@ -2010,11 +2307,18 @@ async def stream_agent_message(session_id: str, body: SendMessageRequest):
 
 
 @router.get("/conversations/{session_id}/events")
-async def stream_conversation_events(session_id: str):
+async def stream_conversation_events(
+    session_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: AuthPrincipal = Depends(require_user),
+):
+    """会话事件订阅接口（SSE），仅允许会话归属账号订阅实时匹配进度。"""
+    await _get_owned_conversation(db, session_id, current_user)
     q: asyncio.Queue = asyncio.Queue()
     SSE_QUEUES.setdefault(session_id, []).append(q)
 
     async def event_generator():
+        """会话事件生成器：先发送 connected 事件，再持续推送队列事件。"""
         try:
             yield f"event: connected\ndata: {json.dumps({'session_id': session_id})}\n\n"
             while True:
@@ -2030,11 +2334,13 @@ async def stream_conversation_events(session_id: str):
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 
-@router.get("/models")
+@router.get("/models", dependencies=[Depends(require_admin)])
 async def list_model_profiles(db: AsyncSession = Depends(get_db)):
+    """查询模型配置列表，返回各角色的可用配置与当前启用项（隐藏内部字段）。"""
     profiles = await ModelGateway.get_profiles(db)
     rows = (await db.execute(select(ModelProfile).order_by(ModelProfile.profile_id))).scalars().all()
     def public(p):
+        """把模型配置转为对外结构，过滤以下划线开头的内部能力字段。"""
         capabilities = {k: v for k, v in (p.capability_json or {}).items() if not k.startswith("_")}
         return {
             "profile_id": p.profile_id,
@@ -2059,8 +2365,9 @@ async def list_model_profiles(db: AsyncSession = Depends(get_db)):
             "embedding_index": {"total": total_chunks, "indexed": indexed}}
 
 
-@router.post("/models/profiles")
+@router.post("/models/profiles", dependencies=[Depends(require_admin)])
 async def save_model_option(body: ModelProfileUpdateRequest, db: AsyncSession = Depends(get_db)):
+    """新增或更新单个模型配置项，校验地址与协议合法性。"""
     from urllib.parse import urlsplit
 
     if body.role not in ("chat", "embedding", "reranker"):
@@ -2126,8 +2433,9 @@ async def save_model_option(body: ModelProfileUpdateRequest, db: AsyncSession = 
         return {"profile_id": p.profile_id}
 
 
-@router.put("/models/profiles/{profile_id}/active")
+@router.put("/models/profiles/{profile_id}/active", dependencies=[Depends(require_admin)])
 async def activate_model_option(profile_id: str, db: AsyncSession = Depends(get_db)):
+    """启用指定模型配置项（同角色内互斥）。"""
     ensure_model_config_available()
     async with MODEL_CONFIG_LOCK:
         ensure_model_config_available()
@@ -2164,13 +2472,15 @@ async def activate_model_option(profile_id: str, db: AsyncSession = Depends(get_
 
 
 async def select_active_model(db: AsyncSession, profile: ModelProfile) -> None:
+    """把指定角色的启用标记切换到目标配置项。"""
     rows = (await db.execute(select(ModelProfile).where(ModelProfile.role == profile.role))).scalars()
     for row in rows:
         row.capability_json = {**(row.capability_json or {}), "active": row.profile_id == profile.profile_id}
 
 
-@router.delete("/models/profiles/{profile_id}")
+@router.delete("/models/profiles/{profile_id}", dependencies=[Depends(require_admin)])
 async def delete_model_option(profile_id: str, db: AsyncSession = Depends(get_db)):
+    """删除模型配置项（不具备启用能力的配置可直接删除）。"""
     ensure_model_config_available()
     async with MODEL_CONFIG_LOCK:
         ensure_model_config_available()
@@ -2185,70 +2495,120 @@ async def delete_model_option(profile_id: str, db: AsyncSession = Depends(get_db
 
 
 async def run_embedding_rebuild(profile_id: str):
+    """后台分批重建政策向量索引：先探活校验，再按小批写入并逐批提交，防止大事务卡死。"""
+    from sqlalchemy import insert
+    from app.domain.matching.retriever import HybridPolicyRetriever
     from app.infrastructure.db.session import AsyncSessionLocal
 
     try:
-        async with MODEL_CONFIG_LOCK, POLICY_IMPORT_LOCK, AsyncSessionLocal() as db:
-            profile = await db.get(ModelProfile, profile_id)
-            if not profile or profile.role != "embedding":
-                raise ValueError("embedding profile not found")
-            key = embedding_index_key(profile)
-            total = (await db.execute(select(func.count()).select_from(PolicyChunk))).scalar_one()
-            if total <= 0:
-                raise ValueError("empty policy catalog")
-            embedding_rebuild_status.update(total=total)
-            await db.execute(delete(PolicySearchVector))
-            completed = 0
-            while completed < total:
-                rows = (await db.execute(select(PolicyChunk.chunk_id, PolicyChunk.content)
-                        .order_by(PolicyChunk.chunk_id).offset(completed).limit(32))).all()
-                if not rows:
-                    raise RuntimeError("policy catalog changed during indexing")
-                vectors = await ModelGateway.embed_candidates(
-                    db, [row.content[:180] for row in rows], profile
+        async with MODEL_CONFIG_LOCK, POLICY_IMPORT_LOCK:
+            # 1. 读取配置与全量文本块，并在清空旧索引前先执行一次探活校验
+            async with AsyncSessionLocal() as db:
+                profile = await db.get(ModelProfile, profile_id)
+                if not profile or profile.role != "embedding":
+                    raise ValueError("embedding profile not found")
+                key = embedding_index_key(profile)
+                chunk_rows = (
+                    await db.execute(
+                        select(PolicyChunk.chunk_id, PolicyChunk.content)
+                        .order_by(PolicyChunk.chunk_id)
+                    )
+                ).all()
+                total = len(chunk_rows)
+                if total <= 0:
+                    raise ValueError("empty policy catalog")
+                embedding_rebuild_status.update(total=total, completed=0)
+
+                probe_vecs = await asyncio.wait_for(
+                    ModelGateway.embed_candidates(db, ["医疗救助 帮扶政策"], profile),
+                    timeout=30.0,
                 )
-                if vectors is None:
+                if not probe_vecs or not probe_vecs[0] or sum(abs(v) for v in probe_vecs[0]) <= 1e-6:
+                    raise ValueError("embedding probe verification failed")
+
+                # 探活通过后再清空旧向量并独立提交，避免长事务锁表
+                await db.execute(delete(PolicySearchVector))
+                await db.commit()
+
+            # 2. 按 32 条调用嵌入模型，按 8 条小批写入并每 32 条独立 commit，避免 asyncpg 单次超大载荷阻塞
+            completed = 0
+            embed_batch_size = 32
+            db_sub_batch = 8
+            for start in range(0, total, embed_batch_size):
+                batch = chunk_rows[start : start + embed_batch_size]
+                texts = [str(row.content or "")[:180] for row in batch]
+                vectors = await asyncio.wait_for(
+                    ModelGateway.embed_candidates(None, texts, profile),
+                    timeout=45.0,
+                )
+                if vectors is None or len(vectors) != len(batch):
                     raise ValueError("embedding unavailable")
-                for row, vector in zip(rows, vectors):
-                    db.add(PolicySearchVector(chunk_id=row.chunk_id, index_key=key, embedding=vector))
-                await db.flush()
-                completed += len(rows)
+
+                payload_rows = [
+                    {
+                        "chunk_id": row.chunk_id,
+                        "index_key": key,
+                        # 保留 6 位小数可减少约 60% JSON 写入体积，余弦相似度误差 < 1e-6
+                        "embedding": [round(float(v), 6) for v in vector],
+                    }
+                    for row, vector in zip(batch, vectors)
+                ]
+                async with AsyncSessionLocal() as write_db:
+                    for sub_start in range(0, len(payload_rows), db_sub_batch):
+                        sub_rows = payload_rows[sub_start : sub_start + db_sub_batch]
+                        await asyncio.wait_for(
+                            write_db.execute(insert(PolicySearchVector).values(sub_rows)),
+                            timeout=30.0,
+                        )
+                    await asyncio.wait_for(write_db.commit(), timeout=30.0)
+
+                completed += len(batch)
                 embedding_rebuild_status.update(completed=completed)
 
-            # Verify query embedding sanity & index completeness before committing & switching active model
-            probe_vecs = await ModelGateway.embed_candidates(db, ["医疗救助 帮扶政策"], profile)
-            if not probe_vecs or not probe_vecs[0] or sum(abs(v) for v in probe_vecs[0]) <= 1e-6:
-                raise ValueError("embedding probe verification failed")
-            indexed_count = (
-                await db.execute(
-                    select(func.count()).select_from(PolicySearchVector).where(
-                        PolicySearchVector.index_key == key
+            # 3. 终验覆盖率并切换启用模型，同时刷新检索内存快照缓存
+            async with AsyncSessionLocal() as final_db:
+                indexed_count = (
+                    await final_db.execute(
+                        select(func.count()).select_from(PolicySearchVector).where(
+                            PolicySearchVector.index_key == key
+                        )
                     )
-                )
-            ).scalar_one()
-            if indexed_count < total:
-                raise RuntimeError("embedding index coverage incomplete")
+                ).scalar_one()
+                if indexed_count < total:
+                    raise RuntimeError("embedding index coverage incomplete")
+                active_prof = await final_db.get(ModelProfile, profile_id)
+                if active_prof is not None:
+                    active_prof.model_name = profile.model_name
+                    active_prof.status = "READY"
+                    await select_active_model(final_db, active_prof)
+                await final_db.commit()
 
-            await select_active_model(db, profile)
-            await db.commit()
+            HybridPolicyRetriever.invalidate_cache()
         embedding_rebuild_status.update(state="completed", verified=True)
+        logger.info("embedding.reindex_completed total=%d profile_id=%s", total, profile_id)
     except Exception as exc:
-        logger.warning("embedding.reindex_failed error_type=%s", type(exc).__name__)
-        embedding_rebuild_status.update(state="failed", verified=False, message="重建或索引自检失败，原模型保持不变，请检查服务地址与维数后重试。")
+        logger.warning("embedding.reindex_failed error_type=%s detail=%s", type(exc).__name__, str(exc)[:160])
+        embedding_rebuild_status.update(
+            state="failed",
+            verified=False,
+            message="重建或索引自检失败，原模型保持不变，请检查服务地址与维数后重试。",
+        )
 
 
-@router.get("/models/embedding/reindex")
+@router.get("/models/embedding/reindex", dependencies=[Depends(require_admin)])
 async def get_embedding_rebuild_status():
+    """查询政策向量重建任务状态。"""
     return dict(embedding_rebuild_status)
 
 
-@router.post("/models/embedding/reindex", status_code=202)
+@router.post("/models/embedding/reindex", status_code=202, dependencies=[Depends(require_admin)])
 async def start_embedding_rebuild(
     profile_id: str = Form(...),
     confirmed: bool = Form(False),
     force: bool = Form(False),
     db: AsyncSession = Depends(get_db),
 ):
+    """启动政策向量重建任务（需显式确认，已在运行时不重复启动）。"""
     global embedding_rebuild_task
     if not confirmed:
         raise HTTPException(422, "请确认重建政策向量。")
@@ -2284,11 +2644,12 @@ async def start_embedding_rebuild(
     return dict(embedding_rebuild_status)
 
 
-@router.put("/models")
+@router.put("/models", dependencies=[Depends(require_admin)])
 async def update_model_profile(
     body: ModelProfileUpdateRequest,
     db: AsyncSession = Depends(get_db),
 ):
+    """更新模型配置（兼容旧接口，仅允许 memory 角色走此入口）。"""
     if body.role != "memory":
         raise HTTPException(422, "请通过模型配置列表更新模型。")
     profiles = await ModelGateway.get_profiles(db)
@@ -2337,16 +2698,53 @@ async def update_model_profile(
     }
 
 
-@router.post("/models/test")
+@router.post("/models/test", dependencies=[Depends(require_admin)])
 async def test_model_connectivity(
     role: str = Form("chat"),
     profile_id: Optional[str] = Form(None),
     db: AsyncSession = Depends(get_db),
 ):
+    """测试指定模型角色的连通性，返回在线/降级状态与耗时。"""
     ensure_model_config_available()
     profile = await db.get(ModelProfile, profile_id) if profile_id else None
     if profile_id and (not profile or profile.role != role):
         raise HTTPException(404, "模型配置不存在")
     res = await ModelGateway.test_profile_connection(db, role, profile)
     return res
+
+
+# ---------------------------------------------------------------------------
+# 外部数据源接入预留接口（只读，无副作用；本次不导入任何数据）
+# ---------------------------------------------------------------------------
+
+@router.get("/integrations/sources", dependencies=[Depends(require_user)])
+async def list_integration_sources():
+    """列出已注册的外部数据源及其字段模型摘要（不读取数据）。"""
+    from app.infrastructure.adapters.registry import get_all_sources
+
+    return {"sources": get_all_sources()}
+
+
+@router.get("/integrations/households/schema", dependencies=[Depends(require_user)])
+async def get_household_schema():
+    """返回户表/成员表字段模型，供对接方自检。"""
+    from app.infrastructure.adapters.hainan_csv_adapter import HainanCsvAdapter
+
+    probe = HainanCsvAdapter().probe()
+    return {
+        "source_id": probe["source_id"],
+        "status": probe["status"],
+        "household_fields": probe["household_fields"],
+        "member_fields": probe["member_fields"],
+    }
+
+
+@router.get("/integrations/medical/schema", dependencies=[Depends(require_user)])
+async def get_medical_schema():
+    """返回医院调查表字段模型（数据源尚未接入）。"""
+    from app.infrastructure.adapters.hospital_adapter import HospitalAdapter
+
+    probe = HospitalAdapter().probe()
+    return {"source_id": probe["source_id"], "status": probe["status"], "fields": probe["fields"]}
+
 

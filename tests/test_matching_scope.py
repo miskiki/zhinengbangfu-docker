@@ -237,4 +237,17 @@ def test_normal_non_disabled_family_never_triggers_disability_or_poverty_pending
     assert has_diff_unl is True and is_norm_unl is False
 
 
+def test_category_match_is_exact_after_normalization():
+    """分类匹配必须走归一后精确匹配，不能靠子串模糊命中。"""
+    import inspect
+    from app.domain.matching import retriever
+
+    src = inspect.getsource(retriever)
+    assert "any(c in pm.category_1 for c in inferred_categories)" not in src, \
+        "仍存在子串模糊匹配"
+    assert "normalize_category(pm.category_1) in inferred_categories" in src or \
+           "normalize_category(version[\"pm\"].category_1) in inferred_categories" in src
+
+
+
 

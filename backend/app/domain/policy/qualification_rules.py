@@ -1,4 +1,8 @@
-"""Compile high-risk source clauses into explicit eligibility conditions."""
+"""Compile high-risk source clauses into explicit eligibility conditions.
+
+中文说明：把高风险政策条款（新生儿筛查、残疾鉴定、务工时长等）编译为显式的硬性资格条件，
+避免仅靠模型语义判断；编译结果仍进入人工校核，不直接生效。
+"""
 
 import re
 from app.domain.policy.source_quality import source_issues
@@ -10,6 +14,7 @@ from app.domain.matching.policy_taxonomy import extract_policy_education_stages,
 
 
 def _condition(key, op="EQ", value=True, *, label=None, scope="person", **limits):
+    """构造一条硬性资格条件节点：统一补齐字段名、算子、取值与中文标签，供规则编译复用。"""
     return {
         "field": f"{scope}.{key}",
         "op": op,
@@ -21,6 +26,7 @@ def _condition(key, op="EQ", value=True, *, label=None, scope="person", **limits
 
 
 def compile_specific_requirements(title, target, conditions, content):
+    """把高风险政策条款编译为显式资格条件分支，返回可直接执行的规则片段集合。"""
     source = f"{title} {target} {conditions} {content}"
     compact = re.sub(r"\s+", "", source)
     if "新生儿" in compact and ("听力" in compact or ("双耳" in compact and "复筛" in compact)):
@@ -137,13 +143,15 @@ def compile_specific_requirements(title, target, conditions, content):
 
 
 def effective_matching_rule(rule, title, version):
-    """Apply supported source constraints to legacy rules without writing approvals."""
+    """Apply supported source constraints to legacy rules without writing approvals.
+    取政策实际生效的匹配规则：历史规则按当前版本信息升级，避免旧口径继续生效。"""
     target, conditions, content = (version.target_groups_text or "", version.conditions_text or "", version.content_text or "")
     rule = _upgrade_legacy_rule(rule, title, version)
     return apply_member_requirements(rule, title, target, conditions, content)
 
 
 def apply_member_requirements(rule, title, target, conditions, content):
+    """把成员级硬性要求并入规则，保证个人级政策按每位成员独立核验。"""
     if not rule:
         return rule
     source = f"{target} {conditions} {content}"
@@ -188,7 +196,10 @@ def apply_member_requirements(rule, title, target, conditions, content):
             return {**rule, "source_blockers": ["请核对代缴政策的年龄、在校、户籍和职工养老保险条件。"]}
         requirements.extend([
             {"any": audience, "label": "符合代缴对象之一"},
-            _condition("age", "GTE", min=int(minimum[1]), label="达到原文规定参保年龄"),
+            # 年龄：地方经办口径普遍限定 16-59 周岁（余干县/修水县/三清山/抚州高新区/横峰县）。
+            # 省级明白纸只写“年满16周岁”未写上限，但制度上 60 周岁为待遇领取起点，
+            # 故代缴（缴费端）统一按“未满60周岁”封顶（闭区间故取 max=59）；60 岁及以上应走“待遇”。
+            _condition("age", "BETWEEN", min=max(int(minimum[1]), 16), max=59, label="年满16周岁且未满60周岁（缴费阶段）"),
             _condition("is_student", "NOT_EQ", True, label="非在校学生"),
             _condition("jiangxi_hukou", label="本人具有江西户籍"),
             _condition("employee_pension_enrolled", value=False, label="未参加职工基本养老保险"),
@@ -222,7 +233,8 @@ def apply_member_requirements(rule, title, target, conditions, content):
             replace.add("person.pension_insurance_enrolled")
             requirements.append(_condition("pension_contribution_phase", label="处于城乡居民养老保险缴费阶段"))
             if re.search(r"年满\s*(?:16|十六)\s*周?岁|16\s*[-~至]\s*59\s*周?岁", f"{conditions} {content}"):
-                requirements.append(_condition("age", "GTE", min=16, label="年满16周岁"))
+                # 纯代缴（无“支付终身”等领待条款）同属缴费端，按“未满60周岁”封顶（闭区间取 59）。
+                requirements.append(_condition("age", "BETWEEN", min=16, max=59, label="年满16周岁且未满60周岁（缴费阶段）"))
             if re.search(r"不含在校|非在校|不包含在校", f"{conditions} {content}"):
                 requirements.append(_condition("is_student", "NOT_EQ", True, label="非在校学生"))
             if re.search(r"未参加.{0,10}职工.{0,6}养老保险|没有参加职工养老保险", f"{conditions} {content}"):
@@ -324,6 +336,7 @@ def apply_member_requirements(rule, title, target, conditions, content):
 
 
 def _upgrade_legacy_rule(rule, title, version):
+    """升级旧版规则结构，补齐新版字段与条件节点，保持向前兼容。"""
     if not rule or rule.get("schema_version") == "1.2":
         return rule
     target = version.target_groups_text or ""
@@ -341,6 +354,7 @@ def _upgrade_legacy_rule(rule, title, version):
         omitted.add("family.has_housing_need")
     preserved = [condition for condition in eligibility.get("all", []) if condition.get("field") not in omitted]
     def uses_person(node):
+        """判断规则是否包含个人级条件，用于决定按成员维度还是按家庭维度评估。"""
         return node.get("field", "").startswith("person.") or any(
             uses_person(child) for group in ("all", "any") for child in node.get(group, [])
         )

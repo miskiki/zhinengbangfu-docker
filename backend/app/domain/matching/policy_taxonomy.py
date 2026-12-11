@@ -1,5 +1,14 @@
 """Shared domain taxonomy for policy role, narrow audiences, education stages,
 industry crops, benefit family deduplication, and mutual-exclusion resolution.
+
+中文说明：政策匹配共用的领域分类词典，统一负责——
+1. 政策可执行性角色判定（可办理 / 参考性 / 用人单位侧 / 非实质性行政动作）；
+2. 窄受众特殊标签识别（新生儿、孕产妇、孤儿、残疾儿童等硬性守卫，防误报）；
+3. 学段识别与家庭成员学段推断；
+4. 种养品种识别；
+5. 待遇族归并键（用于省市县同名政策折叠去重）；
+6. 互斥档位识别；
+7. 务农事实研判与意愿驱动类政策门槛识别。
 """
 
 from __future__ import annotations
@@ -29,7 +38,13 @@ def classify_policy_role(
     target_groups: str = "",
     content_text: str = "",
 ) -> str:
-    """Classify whether a policy row is directly actionable for a household."""
+    """Classify whether a policy row is directly actionable for a household.
+
+    中文说明：按标题优先级判定政策角色，返回四种取值之一——
+    REFERENCE_POLICY（母文件/管理办法等参考性文件）、EMPLOYER_SIDE（补用人单位而非农户）、
+    NON_SUBSTANTIVE_ADMIN（摸排/宣传等非实质性动作）、ACTIONABLE_HOUSEHOLD（农户可直接办理）。
+    标题命中不到时才回落到目标群体文本判断。
+    """
     t = (title or "").strip()
     if _REFERENCE_TITLE_RE.search(t):
         return "REFERENCE_POLICY"
@@ -69,7 +84,12 @@ def extract_policy_special_tags(
     conditions: str = "",
     content_text: str = "",
 ) -> list[str]:
-    """Extract narrow special-audience tags that MUST be satisfied by the household/member."""
+    """Extract narrow special-audience tags that MUST be satisfied by the household/member.
+
+    中文说明：这些标签是“硬守卫”——政策若只面向某窄受众（如新生儿、孕产妇、水库移民），
+    家庭不具备该标签时不得推送。识别顺序：标题 → 目标群体 → 条件文本，越靠前越可信。
+    返回空列表表示该政策没有窄受众限制。
+    """
     t = title or ""
     cnd = conditions or ""
     cnt = content_text or ""
@@ -110,7 +130,11 @@ def extract_policy_special_tags(
 
 
 def extract_member_special_tags(text: str, health_tags: Optional[list[str]] = None) -> list[str]:
-    """Extract narrow special-audience tags present in household/member facts."""
+    """Extract narrow special-audience tags present in household/member facts.
+
+    中文说明：从家庭/成员描述中抽取其已具备的窄受众标签，用于与政策要求的标签做交集比对。
+    带否定前缀（不是/并非/无/没有）的表述会被跳过，避免“非孕妇”被误判为孕产妇。
+    """
     tags: list[str] = []
     src = text or ""
     h_str = " ".join(health_tags or [])
@@ -154,7 +178,11 @@ def extract_policy_education_stages(
     category_1: str = "",
     content_text: str = "",
 ) -> list[str]:
-    """Extract applicable education stages for an education policy."""
+    """Extract applicable education stages for an education policy.
+
+    中文说明：仅对教育类政策生效；识别顺序为标题 → 目标群体+条件 → 正文，
+    标题最准确故优先。义务教育保障类政策若未写明学段，默认限定为小学/初中。
+    """
     if "教育" not in (category_1 or "") and not re.search(
         r"学前|幼儿园|义务教育|寄宿生|非寄宿生|寄宿制|高中|中职|高职|雨露计划|助学金|助学贷款|免学费|免学杂费|课后服务|高考入学|研究生|本专科",
         f"{title or ''} {conditions or ''}",
@@ -188,7 +216,11 @@ def infer_member_education_stages(
     age: Optional[int] = None,
     is_student: Optional[bool] = None,
 ) -> list[str]:
-    """Infer education stage(s) of a student member from text and/or age."""
+    """Infer education stage(s) of a student member from text and/or age.
+
+    中文说明：先按文本关键词识别（出现非义务教育关键词时，不再把“一二三年级”当作小学，
+    避免“高一”被误判为小学一年级）；文本无线索时再按年龄区间兜底推断。
+    """
     stages: list[str] = []
     src = text or ""
     has_non_compulsory = bool(
@@ -259,7 +291,11 @@ def extract_industry_crops(
     category_3: str = "",
     conditions: str = "",
 ) -> list[str]:
-    """Extract specific crop/livestock tags from a policy or household text."""
+    """Extract specific crop/livestock tags from a policy or household text.
+
+    中文说明：优先在“标题+三级分类”中匹配（噪音少、精度高），只有匹配不到时才回落到条件文本，
+    避免通用模板句里的“产业”字样把无关品种带进来。
+    """
     # Check title + category_3 first to avoid noisy boilerplate matches
     primary = f"{title or ''} {category_3 or ''}"
     crops: list[str] = []
@@ -322,7 +358,11 @@ _GENERIC_SUFFIX_RE = re.compile(r"(?:政策标准|补贴标准|补助标准|保�
 
 
 def normalize_policy_title(title: str) -> str:
-    """Normalize a policy title by stripping region prefixes, years, doc codes, and generic suffixes."""
+    """Normalize a policy title by stripping region prefixes, years, doc codes, and generic suffixes.
+
+    中文说明：依次剥离年份、省市县区前缀、括号内口径/文号、通用后缀（“标准/政策”等），
+    使“江西省农村低保标准”与“农村低保”归并为同一键；全部剥空时回退到原文，防止生成空键。
+    """
     t = unicodedata.normalize("NFKC", title or "").strip()
     t = re.sub(r"\s+", "", t)
     t = _YEAR_PREFIX_RE.sub("", t)
@@ -338,7 +378,12 @@ def compute_benefit_family_key(
     category_3: Optional[str],
     title: str,
 ) -> tuple[str, str]:
-    """Return a semantic (group_type, canonical_family_key) for folding provincial/county & duplicate rows."""
+    """Return a semantic (group_type, canonical_family_key) for folding provincial/county & duplicate rows.
+
+    中文说明：先按待遇族规则表匹配（如“低保标准”“雨露计划”），命中即返回 BENEFIT_FAMILY；
+    产业帮扶下若带明确品种分类，则按品种独立成键（INDUSTRY_CROP），避免不同种养品种被误折叠；
+    其余情况退回“分类+规范化标题”键。
+    """
     t = unicodedata.normalize("NFKC", title or "").strip()
     for fam_name, pat in _BENEFIT_FAMILY_RULES:
         if pat.search(t):
@@ -357,7 +402,12 @@ def compute_benefit_family_key(
 # 6. Mutual-exclusion tier detection
 # ---------------------------------------------------------------------------
 def detect_mutex_group(title: str) -> Optional[tuple[str, str]]:
-    """Detect mutually exclusive tier group and sub-tier for a measure."""
+    """Detect mutually exclusive tier group and sub-tier for a measure.
+
+    中文说明：同一待遇族内存在区域档/自理失能档/寄宿档等互斥档位时，
+    返回 (档位组, 具体档位)，上层据此只保留匹配到的那一档，避免同族多档重复推荐。
+    无互斥关系时返回 None。
+    """
     t = title or ""
     if "特困人员照料护理补贴" in t:
         for tier in ("一类区域", "二类区域", "三类区域"):
@@ -391,7 +441,11 @@ def assess_household_farming_facts(
     raw_text: str = "",
     survey_profile: Optional[dict[str, Any]] = None,
 ) -> bool:
-    """Return True if the household has actual farming/farmland/agri-forestry facts or farming willingness."""
+    """Return True if the household has actual farming/farmland/agri-forestry facts or farming willingness.
+
+    中文说明：产业类政策只在家庭确有务农事实或调研表达出种植/养殖意愿时才推送；
+    文本命中“无耕地/不务农”等否定表述时不算务农，避免给纯务工家庭误推农业补贴。
+    """
     if facts.get("has_industry_need") or (facts.get("industry_crops") or []):
         return True
     if isinstance(survey_profile, dict) and survey_profile.get("has_survey"):
@@ -411,6 +465,9 @@ def classify_policy_intent_gate(
 ) -> Optional[str]:
     """Identify policies that require specific household activity or subjective willingness
     (rather than being unconditional safety-net entitlements).
+
+    中文说明：返回意愿/行为门槛类型（如 FINANCE_LOAN、SKILL_TRAINING、MIGRANT_TRANSPORT），
+    上层据此要求家庭具备相应事实或意愿才推送；无门槛（普惠兜底类）返回 None。
     """
     t = (title or "").strip()
     c1 = (category_1 or "").strip()

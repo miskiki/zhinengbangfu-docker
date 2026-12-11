@@ -1,3 +1,4 @@
+"""家庭事实规则抽取器：从自然语言档案与对话中解析属地、身份、健康、成员和帮扶需求等结构化事实。"""
 import re
 from typing import Any, Optional
 
@@ -27,6 +28,7 @@ FACT_EXTRACTION_REVISION = 8
 
 
 def stated(clause: str, pattern: re.Pattern) -> bool:
+    """判断分句是否明确陈述了某事实：命中模式且不含否定、计划或咨询语气。"""
     return bool(pattern.search(clause) and not NEGATED_OR_PLANNED.search(clause))
 
 
@@ -35,7 +37,9 @@ class HouseholdFactExtractor:
 
     @staticmethod
     def retrieval_text(text: str) -> str:
+        """提取用于政策检索的正文：剥离问卷部分并过滤无信息量的模板句。"""
         archive_text, _ = SurveyInterpreter.split_archive_and_survey(text)
+        # 有档案正文时优先使用档案部分，避免问卷题干干扰政策检索
         target = archive_text if archive_text else text
         fragments = re.split(r"[。；;！!\n]+", target)
         return "。".join(
@@ -50,6 +54,7 @@ class HouseholdFactExtractor:
     def classify_intent_and_split(
         cls, text: str, has_existing_families: bool
     ) -> dict[str, Any]:
+        """判断输入意图（多户/政策咨询/假设/补充更正/单户）并按户切分原文片段。"""
         clean = text.strip()
 
         # 1. 检查是否为多户文本
@@ -59,6 +64,7 @@ class HouseholdFactExtractor:
                 clean,
             )
         )
+        # 至少出现两个“家庭一/第二户”式标记才判定为多户，避免单个称谓误切分
         if len(multi_matches) >= 2:
             segments = []
             for i, m in enumerate(multi_matches):
@@ -98,6 +104,7 @@ class HouseholdFactExtractor:
             }
 
         # 4. 检查是否为对已有家庭的补充/更正
+        # 已有家庭时，短句通常是对当前家庭的补充说明，直接归为更新意图
         if has_existing_families and (
             any(
                 kw in clean
@@ -131,6 +138,7 @@ class HouseholdFactExtractor:
 
     @classmethod
     def _detect_target_family_ref(cls, text: str) -> Optional[str]:
+        """从“第二户/家庭三”等指代中解析目标家庭编号（F01 起），无法识别时返回 None。"""
         cn_map = dict(zip("一二三四五六七八九十", range(1, 11)))
         number = r"(\d+|[一二三四五六七八九十])"
         m = re.search(rf"(?:第\s*{number}\s*户|(?:家庭|户)\s*{number})", text)
@@ -152,7 +160,11 @@ class HouseholdFactExtractor:
         """
         从单户自然语言描述中提取结构化临时事实（支持在 base_facts 基础上增量 Patch 更新）。
         同时支持剥离并解析农户发展意愿调研问卷（结构化或问答文本）。
+
+        输入 raw_text 为单户原文，base_facts 为已有事实（为空则新建事实字典）；
+        返回包含 members、identities、need_categories、summary_text 等键的事实字典。
         """
+        # base_facts 存在时逐字段复制为新字典，避免原地修改上游快照
         facts: dict[str, Any] = (
             {
                 "region": base_facts.get("region"),
@@ -252,9 +264,6 @@ class HouseholdFactExtractor:
                 facts["identities"].remove(label)
         medical = any(stated(clause, MEDICAL_FACT) for clause in clauses)
         # 3. 区分已陈述的情况与栏目、否定描述和咨询关键词。
-        if any(stated(clause, re.compile("因病")) for clause in clauses):
-            if "因病" not in facts["poverty_causes"]:
-                facts["poverty_causes"].append("因病")
         if medical:
             if any(stated(clause, SERIOUS_ILLNESS) for clause in clauses) and "患有大病" not in facts["health_tags"]:
                 facts["health_tags"].append("患有大病")
@@ -265,28 +274,20 @@ class HouseholdFactExtractor:
                 facts["need_categories"].append("健康帮扶")
 
         if any(stated(clause, re.compile(r"有残疾|重度残疾|[一二三四1234]级.{0,4}残疾|持.{0,3}残疾证")) for clause in clauses):
-            if "因残" in text_for_archive and "因残" not in facts["poverty_causes"]:
-                facts["poverty_causes"].append("因残")
             if "残疾" not in facts["health_tags"]:
                 facts["health_tags"].append("残疾")
             if "综合保障" not in facts["need_categories"]:
                 facts["need_categories"].append("综合保障")
 
         if any(stated(clause, ENROLLED_STUDENT) for clause in clauses):
-            if "因学" in text_for_archive and "因学" not in facts["poverty_causes"]:
-                facts["poverty_causes"].append("因学")
             facts["has_student"] = True
             if "义务教育保障" not in facts["need_categories"]:
                 facts["need_categories"].append("义务教育保障")
             if "其他教育帮扶" not in facts["need_categories"]:
                 facts["need_categories"].append("其他教育帮扶")
 
-        if any(w in text_for_archive for w in ("丧失劳动", "无劳动", "无劳力", "重度残疾", "卧床", "不能干活")):
-            facts["labor_capacity"] = "丧失劳动力,无劳动力"
-        elif any(w in text_for_archive for w in ("弱劳动", "半劳动", "弱劳", "半劳", "体弱")):
-            facts["labor_capacity"] = "弱劳动力或半劳动力"
-        elif any(stated(clause, re.compile("有劳动能力|普通劳动力")) for clause in clauses):
-            facts["labor_capacity"] = "普通劳动力"
+        # 家庭级劳动能力由成员级聚合（见成员抽取之后），此处暂不基于整段文本判定，
+        # 避免单个无劳动力成员污染整户（历史缺陷修复，见 Task 0.3）。
 
         # 4. 识别专项状态（养老参保、外出务工、住房、产业、金融）
         if re.search(r"(未参加|没有参加|没交)\s*(?:城乡)?居民(?:基本)?养老保险", text_for_archive):
@@ -346,6 +347,24 @@ class HouseholdFactExtractor:
                     existing_by_role[em["role_name"]] = em
             facts["members"] = list(existing_by_role.values())
 
+        # 家庭级劳动能力按成员级聚合：取家庭中最强的劳动能力，避免单个无劳动力成员污染整户
+        member_labors = [str(m.get("labor_capacity") or "") for m in facts.get("members") or []]
+        if member_labors:
+            if any(any(k in lab for k in ("普通劳动", "技能劳动")) for lab in member_labors):
+                facts["labor_capacity"] = "普通劳动力"
+            elif any(any(k in lab for k in ("弱劳动", "半劳动")) for lab in member_labors):
+                facts["labor_capacity"] = "弱劳动力或半劳动力"
+            else:
+                facts["labor_capacity"] = "丧失劳动力,无劳动力"
+        else:
+            # 无成员信息时退回文本判断（保持原有兜底行为）
+            if any(w in text_for_archive for w in ("丧失劳动", "无劳动", "无劳力", "重度残疾", "卧床", "不能干活")):
+                facts["labor_capacity"] = "丧失劳动力,无劳动力"
+            elif any(w in text_for_archive for w in ("弱劳动", "半劳动", "弱劳", "半劳", "体弱")):
+                facts["labor_capacity"] = "弱劳动力或半劳动力"
+            elif any(stated(clause, re.compile("有劳动能力|普通劳动力")) for clause in clauses):
+                facts["labor_capacity"] = "普通劳动力"
+
         # 汇总家庭级特殊标签、学段与种养品种
         for st in extract_member_special_tags(text_for_archive, facts.get("health_tags")):
             if st not in facts["special_tags"]:
@@ -390,12 +409,37 @@ class HouseholdFactExtractor:
                     if "金融帮扶" not in facts["need_categories"]:
                         facts["need_categories"].append("金融帮扶")
 
+        # 致贫原因统一从原文识别并归一（覆盖官方 10 项，含此前的漏抽项）
+        # 注意："其他"只从「突出困难/致贫原因/主要风险/纳入原因」子句中抽取，避免被"其他转移性收入"等无关文本误命中
+        from app.domain.matching.poverty_causes import POVERTY_CAUSES, normalize_poverty_cause_list
+
+        _found_causes: list[str] = []
+        _cause_clause_re = re.compile(
+            r"(?:致贫原因|突出困难|主要风险|纳入原因)(?:为|是|[：:])?\s*([^，,。；;\n]+)"
+        )
+        _all_cause_literals = POVERTY_CAUSES + ("因缺劳力", "缺劳动力", "缺劳力", "因灾", "因产业项目失败")
+        for _cm in _cause_clause_re.finditer(text_for_archive):
+            _clause_body = _cm.group(1)
+            for _lit in _all_cause_literals:
+                if _lit in _clause_body:
+                    _found_causes.append(_lit)
+        # 其余 9 项具体致贫原因（不含"其他"）允许从全文显式出现中兜底补抽
+        _specific_literals = tuple(c for c in _all_cause_literals if c != "其他")
+        for _lit in _specific_literals:
+            if _lit in text_for_archive:
+                _found_causes.append(_lit)
+        if _found_causes:
+            facts["poverty_causes"] = normalize_poverty_cause_list(
+                [*facts.get("poverty_causes", []), *_found_causes]
+            )
+
         facts["summary_text"] = cls.format_facts_summary(facts)
         facts["extraction_revision"] = FACT_EXTRACTION_REVISION
         return facts
 
     @classmethod
     def _extract_members(cls, text: str) -> list[dict[str, Any]]:
+        """按“姓名,称谓,年龄,属性”解析家庭成员列表，并把属性严格归属到对应成员。"""
         # 优先处理以 "姓名,称谓，XX岁..." 开头的多语句段落（避免逗号切分后把同一人的多段属性丢掉，或同名角色被覆盖）
         m_named = NAME_WITH_ROLE_PREFIX.match(text)
         if m_named and "\n" not in text.strip():
@@ -403,8 +447,16 @@ class HouseholdFactExtractor:
             role_name = f"{person_name}（{raw_role}）"
             rest = text[m_named.end():]
             if re.search(r"(?:^|[，,。；;\s])(?:已)?死亡(?:[，,。；;\s]|$)", rest):
+                # 已故人员不计入在册家庭成员，直接跳过
                 return []
-            mem: dict[str, Any] = {"role_name": role_name, "base_role": raw_role, "person_name": person_name, "health_tags": []}
+            mem: dict[str, Any] = {
+                "role_name": role_name,
+                "base_role": raw_role,
+                "person_name": person_name,
+                "health_tags": [],
+                "employment_status": "UNKNOWN",
+                "employment_stability": "UNKNOWN",
+            }
             age_m = re.search(r"(\d{1,3})\s*岁", rest)
             if age_m and int(age_m.group(1)) <= 120:
                 mem["age"] = int(age_m.group(1))
@@ -419,6 +471,7 @@ class HouseholdFactExtractor:
             if mem.get("disability_level") in (3, 4):
                 mem["special_tags"] = [tag for tag in mem.get("special_tags", []) if tag != "重度残疾"]
             cls._finalize_member_student_status(mem)
+            cls._finalize_member_employment_status(mem)
             if mem.get("is_student") is not False and mem.get("boarding") is None and mem.get("boarding_fee") == 0:
                 mem["boarding"] = False
             return [mem]
@@ -428,6 +481,7 @@ class HouseholdFactExtractor:
         for fragment in re.split(r"([。；;！!\n])|[，,]", text):
             clause = (fragment or "").strip()
             if fragment == "\n":
+                # 换行视为成员段落边界，防止上一段成员属性串到下一段
                 current_member = None
             if not clause:
                 continue
@@ -435,6 +489,7 @@ class HouseholdFactExtractor:
                 current_member = None
                 continue
             role_matches = list(MEMBER_ROLE.finditer(clause))
+            # 同句出现多个称谓或带否定/计划语气时，无法确定属性归属，放弃该分句
             if len(role_matches) > 1 or (role_matches and NEGATED_OR_PLANNED.search(clause)
                                         and role_matches[0].start() > 0):
                 current_member = None
@@ -443,7 +498,15 @@ class HouseholdFactExtractor:
             age_m = re.search(r"(\d{1,3})\s*岁", clause)
             if matched_role or (age_m and not current_member and re.match(r"^\d+\s*岁", clause)):
                 role_name = matched_role or f"成员{len(members) + 1}"
-                current_member = members.setdefault(role_name, {"role_name": role_name, "health_tags": []})
+                current_member = members.setdefault(
+                    role_name,
+                    {
+                        "role_name": role_name,
+                        "health_tags": [],
+                        "employment_status": "UNKNOWN",
+                        "employment_stability": "UNKNOWN",
+                    },
+                )
             mem = current_member
             if mem is not None and age_m and (matched_role or re.fullmatch(r"\d+\s*岁", clause)):
                 age = int(age_m.group(1))
@@ -459,12 +522,21 @@ class HouseholdFactExtractor:
             if member.get("disability_level") in (3, 4):
                 member["special_tags"] = [tag for tag in member.get("special_tags", []) if tag != "重度残疾"]
             cls._finalize_member_student_status(member)
+            cls._finalize_member_employment_status(member)
             if member.get("is_student") is not False and member.get("boarding") is None and member.get("boarding_fee") == 0:
                 member["boarding"] = False
         return list(members.values())
 
     @classmethod
+    def _finalize_member_employment_status(cls, mem: dict[str, Any]) -> None:
+        """结合劳动能力收口成员就业状态：无/丧失劳动力统一标为 NO_LABOR。"""
+        labor_txt = str(mem.get("labor_capacity") or "")
+        if "无劳动" in labor_txt or "丧失劳动" in labor_txt:
+            mem["employment_status"] = "NO_LABOR"
+
+    @classmethod
     def _finalize_member_student_status(cls, mem: dict[str, Any]) -> None:
+        """在无明确在校/毕业表述时，依据年龄、角色和务工状态推断成员是否为学生。"""
         if mem.get("is_student") is not None:
             return
         if mem.get("education_stages"):
@@ -493,6 +565,8 @@ class HouseholdFactExtractor:
 
     @classmethod
     def _populate_member_from_clause(cls, mem: dict[str, Any], clause: str) -> None:
+        """把单个分句中的年龄、健康、劳动能力、学段、参保等信息合并进成员字典。"""
+        # 含计划/假设语气的分句不作为已确认事实，避免把意愿写成现状
         if not re.search(r"计划|打算|准备|能否|是否|可能|如果|假设", clause):
             mem.update(extract_policy_member_facts(clause))
         if re.search(r"(?:^|[，,；;\s])健康(?:$|[，,；;\s])", clause) and not re.search(r"不健康|非健康", clause):
@@ -522,6 +596,7 @@ class HouseholdFactExtractor:
                 if st not in mem["education_stages"]:
                     mem["education_stages"].append(st)
             if set(mem["education_stages"]) & {"高中", "中职", "高职", "本专科", "研究生", "学前"} and not re.search(r"小学|初中|[七八九]年级", clause):
+                # 已出现更高学段时剔除低学段，避免同一成员被同时标成小学与高中
                 mem["education_stages"] = [s for s in mem["education_stages"] if s not in ("小学", "初中")]
             if set(mem["education_stages"]) <= {"小学", "学前"} and mem.get("boarding") is None:
                 mem["boarding"] = False
@@ -539,9 +614,20 @@ class HouseholdFactExtractor:
             mem["pension_insurance_enrolled"] = True
         if re.search(r"(?:已经在|正在|目前在|已在)省外(?:务工|打工|就业)|务工就业地点为省外|务工地点[：:]\s*省外", clause) and not NEGATED_OR_PLANNED.search(clause):
             mem["confirmed_out_of_province_work"] = True
+        # 就业状态与稳定性：供规则 2「有劳动力未务工/就业不稳」使用
+        if re.search(r"未就业|未务工|无业|待业", clause):
+            mem["employment_status"] = "UNEMPLOYED"
+        elif re.search(r"已就业|务工|打工|在职", clause) and not NEGATED_OR_PLANNED.search(clause):
+            if mem.get("employment_status") != "UNEMPLOYED":
+                mem["employment_status"] = "EMPLOYED"
+        if re.search(r"工作不稳定|打零工|灵活就业|自由择业|临时工", clause):
+            mem["employment_stability"] = "UNSTABLE"
+        elif re.search(r"连续务工\s*\d+\s*个月|连续务工3个月以上|正式员工|单位就业", clause):
+            mem["employment_stability"] = "STABLE"
 
     @classmethod
     def format_facts_summary(cls, facts: dict[str, Any]) -> str:
+        """把事实字典拼装成供提示词与界面展示的单行中文摘要。"""
         parts = []
         reg_disp = facts.get("region") or "未明确县区"
         if facts.get("town") and facts["town"] not in reg_disp:

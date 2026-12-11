@@ -1,4 +1,7 @@
-"""Survey parser, member linker, and willingness scoring/directive analyzer."""
+"""Survey parser, member linker, and willingness scoring/directive analyzer.
+
+农户发展意愿问卷解析模块：把结构化问卷、问答对或原始文本解析为成员意愿记录，计算意愿分并生成检索干预指令。
+"""
 
 import logging
 import re
@@ -55,6 +58,7 @@ _RESOURCE_PATTERNS: list[tuple[str, re.Pattern]] = [
 
 
 def _willingness_level(score: float) -> str:
+    """把 0~11 分的个人/整户意愿分映射为高意愿（≥8）、中意愿（≥5）、低意愿三档中文标签。"""
     if score >= 8.0:
         return "高意愿"
     if score >= 5.0:
@@ -63,9 +67,11 @@ def _willingness_level(score: float) -> str:
 
 
 def _expand_plant_terms(items: list[str]) -> list[str]:
+    """把用户填写的种植品类扩展为同义词集合（去重保序），用于放宽政策文本匹配范围。"""
     expanded: list[str] = []
     for raw in items:
         clean = raw.strip()
+        # 空值直接跳过，避免把空串混入检索词表
         if not clean:
             continue
         expanded.append(clean)
@@ -73,10 +79,12 @@ def _expand_plant_terms(items: list[str]) -> list[str]:
             if clean in syns or any(s in clean for s in syns):
                 expanded.append(canonical)
                 expanded.extend(syns)
+    # dict.fromkeys 去重同时保留首次出现的顺序
     return list(dict.fromkeys(expanded))
 
 
 def _expand_breed_terms(items: list[str]) -> list[str]:
+    """把用户填写的养殖品类扩展为同义词集合（去重保序），与种植品类扩展逻辑对称。"""
     expanded: list[str] = []
     for raw in items:
         clean = raw.strip()
@@ -109,6 +117,7 @@ class SurveyInterpreter:
 
         text = raw_text.strip()
         m_header = _SURVEY_HEADER_RE.search(text)
+        # 命中问卷标题则一刀切分：标题前视为家庭档案，标题起视为问卷正文
         if m_header:
             idx = m_header.start()
             archive_part = text[:idx].strip()
@@ -127,6 +136,7 @@ class SurveyInterpreter:
                 continue
             if cls._is_survey_line(s):
                 survey_lines.append(line)
+                # 进入问答块后，紧随其后的“答：”行即使不含问卷特征也要归入问卷
                 if re.match(r"^(?:问|Q\d*)\s*[：:\s]", s):
                     in_survey_qa = True
                 continue
@@ -134,6 +144,7 @@ class SurveyInterpreter:
                 survey_lines.append(line)
                 in_survey_qa = False
                 continue
+            # 一旦出现非问卷行，问答块即视为结束，防止把后续档案内容误收进问卷
             in_survey_qa = False
             archive_lines.append(line)
 
@@ -143,6 +154,7 @@ class SurveyInterpreter:
 
     @staticmethod
     def _is_survey_line(line: str) -> bool:
+        """判断单行文本是否属于问卷内容：匹配成员标题、资源面积行或典型问卷句式。"""
         if re.match(
             r"^(?:问|答)\s*[：:\s]|"
             r"^[-—⊞⊟□■*]*\s*\*[A-Za-z0-9\u4e00-\u9fa5]{1,8}\s*[-—]*$|"
@@ -196,6 +208,7 @@ class SurveyInterpreter:
 
     @staticmethod
     def empty_profile() -> dict[str, Any]:
+        """返回空的调研画像骨架：无调研、无资源、无成员意愿，作为解析失败或未提供问卷时的兜底结构。"""
         return {
             "has_survey": False,
             "family_resources": {},
@@ -231,6 +244,7 @@ class SurveyInterpreter:
         structured_resources: Optional[Any],
         household_members: list[dict[str, Any]],
     ) -> dict[str, Any]:
+        """解析问卷文本与结构化问卷，合并家庭成员意愿，产出画像、指令与检索关键词等完整结果。"""
         family_resources: dict[str, Any] = {}
         other_willingness = ""
         member_records: list[dict[str, Any]] = []
@@ -335,6 +349,7 @@ class SurveyInterpreter:
     def _parse_structured_member_survey(
         cls, raw: dict[str, Any], idx: int
     ) -> Optional[dict[str, Any]]:
+        """解析单个结构化成员问卷行，映射为内部成员意愿记录；无有效内容时返回 None。"""
         name = str(
             raw.get("member_name")
             or raw.get("name")
@@ -464,6 +479,7 @@ class SurveyInterpreter:
 
     @staticmethod
     def _new_member_record(name: str) -> dict[str, Any]:
+        """创建新的成员意愿记录骨架，统一各字段默认值。"""
         return {
             "member_name": name,
             "matched_member_ref_id": None,
@@ -483,6 +499,7 @@ class SurveyInterpreter:
 
     @classmethod
     def _merge_member_survey(cls, target: dict[str, Any], source: dict[str, Any]) -> None:
+        """把同名成员的另一份问卷合并进已有记录，标量取先出现者、列表做并集去重。"""
         for scalar_key in (
             "q1_income_way",
             "q5_loan_intent",
@@ -529,6 +546,7 @@ class SurveyInterpreter:
         last_question = ""
 
         def get_current_member(name: Optional[str] = None) -> dict[str, Any]:
+            """读取/切换当前正在解析的成员姓名，供问答段落与成员记录关联使用。"""
             nonlocal current_name
             if name:
                 current_name = name
@@ -601,6 +619,7 @@ class SurveyInterpreter:
 
     @staticmethod
     def _extract_inline_member_name(line: str) -> Optional[str]:
+        """从文本行首识别“针对种植/养殖需求，某某希望……”这类内联成员姓名。"""
         patterns = (
             r"^(?:针对(?:种植|养殖)需求，)?【?(\*[\u4e00-\u9fa5]{1,6}|[\u4e00-\u9fa5]{2,4})】?更(?:希望通过|倾向于开展)",
             r"^针对(?:种植|养殖)需求，【?(\*[\u4e00-\u9fa5]{1,6}|[\u4e00-\u9fa5]{2,4})】?计划具体(?:种植|养殖)",
@@ -622,6 +641,7 @@ class SurveyInterpreter:
     def _apply_qa_or_sentence(
         cls, mem: dict[str, Any], *, question: str, answer: str
     ) -> None:
+        """把问答对或自然语句写入成员意愿字段，统一识别收入方式、贷款意愿、种养品种等维度。"""
         q = question.strip()
         a = answer.strip()
         combined = f"{q} {a}"
@@ -733,6 +753,7 @@ class SurveyInterpreter:
 
     @staticmethod
     def _add_subtypes(target_list: list[str], raw_val: str) -> None:
+        """把“粮油作物（水稻、油菜）”这类带子类的选项拆分为具体品类追加到目标列表。"""
         cleaned = re.sub(r"对应县级帮扶工具箱.*?选项内容|项目|补助|补贴", "", raw_val)
         for part in re.split(r"[、，,/;；\s]+", cleaned):
             item = part.strip("【】（）()。 ")
@@ -745,6 +766,7 @@ class SurveyInterpreter:
         household_members: list[dict[str, Any]],
         idx: int,
     ) -> tuple[Optional[str], Optional[str]]:
+        """把问卷成员与家庭档案成员按姓名/序号对齐，返回匹配到的成员引用与姓名。"""
         if not household_members:
             return None, None
         clean = survey_member_name.lstrip("*").strip()
@@ -761,6 +783,7 @@ class SurveyInterpreter:
 
     @staticmethod
     def _has_meaningful_answers(mem: dict[str, Any]) -> bool:
+        """判断该成员是否填写了任意有效意愿答案，用于过滤空白问卷。"""
         return any(
             [
                 mem.get("q1_income_way") is not None,
@@ -818,6 +841,7 @@ class SurveyInterpreter:
 
     @staticmethod
     def _build_directives(members: list[dict[str, Any]]) -> dict[str, Any]:
+        """根据成员意愿汇总生成匹配指令：是否补充种植/养殖、是否非农就业或创业等。"""
         has_planting = False
         has_breeding = False
         has_non_farming_work_or_biz = False
@@ -894,6 +918,7 @@ class SurveyInterpreter:
         household_level: str,
         family_resources: dict[str, Any],
     ) -> str:
+        """生成调研画像的中文摘要标签，供前端与匹配归因展示。"""
         m_descs: list[str] = []
         q1_labels = {
             "FARMING": "务农",
@@ -935,6 +960,7 @@ class SurveyInterpreter:
     def _build_retrieval_keywords(
         directives: dict[str, Any], other_willingness: str
     ) -> list[str]:
+        """把匹配指令转换为检索关键词，用于政策召回时按意愿增补。"""
         kws: list[str] = []
         if directives["supplement_planting"]:
             kws.extend(["产业帮扶", "种植业", "种植补助", "产业奖补"])

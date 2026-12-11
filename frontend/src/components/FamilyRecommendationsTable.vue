@@ -37,6 +37,11 @@
           </tr>
         </tbody>
       </table>
+      <div v-if="coverageGaps?.length" class="coverage-gap-box">
+        <div v-for="(gap, gi) in coverageGaps" :key="gi">
+          {{ gap.message || `该户「${gap.cause || '相关困难'}」对应政策暂无可匹配` }}
+        </div>
+      </div>
     </div>
   </div>
 
@@ -133,7 +138,7 @@
                 <div
                   v-if="item.eligibility_status === 'PENDING_FACTS' && item.missing_fields?.length"
                   class="policy-desc"
-                  style="color: #7c6744; font-size: 12px"
+                  style="color: #9f3a3f; font-size: 12px"
                 >
                   待核验：{{ formatPendingSentence(item.missing_fields, item.beneficiaries) }}
                 </div>
@@ -153,6 +158,11 @@
           </template>
         </tbody>
       </table>
+      <div v-if="(fg.coverage_gaps?.length || coverageGaps?.length)" class="coverage-gap-box">
+        <div v-for="(gap, gi) in (fg.coverage_gaps?.length ? fg.coverage_gaps : coverageGaps)" :key="gi">
+          {{ gap.message || `该户「${gap.cause || '相关困难'}」对应政策暂无可匹配` }}
+        </div>
+      </div>
     </div>
 
     <div v-if="!compact" class="answer-end">
@@ -167,6 +177,7 @@
 <script setup lang="ts">
 defineProps<{
   familyGroups?: any[]
+  coverageGaps?: any[]
   matchTaskId?: string
   invalidResultCode?: number
   invalidMessage?: string
@@ -301,16 +312,31 @@ function compactSummarySegments(item: any): Array<{ kind: 'text' | 'boost' | 'de
   return splitSummarySegments(parts.join(' · '))
 }
 
+// 与后端 POLICY_CATEGORIES 保持完全一致的 15 类固定展示顺序
+const POLICY_CATEGORY_ORDER: readonly string[] = [
+  '综合保障', '产业帮扶', '健康帮扶', '就业帮扶', '其他教育帮扶',
+  '因灾救助', '义务教育保障', '公益岗位帮扶', '住房安全保障', '金融帮扶',
+  '生产生活条件改善', '饮水安全保障', '社会帮扶', '基础设施建设', '搬迁',
+]
+
+function categoryOrderIndex(cat: string): number {
+  const idx = POLICY_CATEGORY_ORDER.indexOf(cat)
+  return idx >= 0 ? idx : POLICY_CATEGORY_ORDER.length
+}
+
 function groupItemsByCategory(items: any[]) {
   const groups = new Map<string, any[]>()
   for (const item of items) {
-    const category = item.category_primary?.trim() || '未分类'
+    const category = item.category_primary?.trim() || '待补分类'
     const group = groups.get(category)
     if (group) group.push(item)
     else groups.set(category, [item])
   }
+  const orderedEntries = Array.from(groups.entries()).sort(
+    ([a], [b]) => categoryOrderIndex(a) - categoryOrderIndex(b),
+  )
   let seq = 1
-  return Array.from(groups, ([cat, group]) => ({
+  return orderedEntries.map(([cat, group]) => ({
     cat,
     items: group.map(item => ({ ...item, _seq: seq++ })),
   }))

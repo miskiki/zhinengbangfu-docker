@@ -1,8 +1,12 @@
+"""接口层数据传输对象（DTO）：定义前后端交互的请求体与响应体结构，均由 Pydantic 校验。"""
+
 from typing import Any, Optional, Literal
 from pydantic import BaseModel, Field
 
 
 class ErrorBody(BaseModel):
+    """统一错误体：承载错误码、提示文案、请求编号与是否可重试等排查信息。"""
+
     code: str
     message: str
     request_id: str
@@ -11,10 +15,14 @@ class ErrorBody(BaseModel):
 
 
 class UnifiedErrorResponse(BaseModel):
+    """统一错误响应外壳，所有失败接口都以 error 字段包裹 ErrorBody 返回。"""
+
     error: ErrorBody
 
 
 class FieldMappingAnalysis(BaseModel):
+    """政策表格导入的字段映射分析结果，说明识别到的业务列与被忽略的非业务列。"""
+
     total_columns: int
     recognized_business_count: int
     ignored_non_business_count: int
@@ -24,6 +32,8 @@ class FieldMappingAnalysis(BaseModel):
 
 
 class ImportJobDTO(BaseModel):
+    """政策导入任务状态快照，供前端轮询展示导入进度与字段映射报告。"""
+
     job_id: str
     file_id: str
     file_name: str
@@ -38,6 +48,8 @@ class ImportJobDTO(BaseModel):
 
 
 class PolicyMeasureSummaryDTO(BaseModel):
+    """政策举措列表项摘要，用于政策库列表页展示核心字段而无需加载全文。"""
+
     measure_id: str
     version_id: str
     canonical_name: str
@@ -58,6 +70,8 @@ class PolicyMeasureSummaryDTO(BaseModel):
 
 
 class PolicyFileSummaryDTO(BaseModel):
+    """已上传政策文件摘要，包含文件元信息、角色与解析出的政策条数。"""
+
     file_id: str
     name: str
     mime: str
@@ -70,6 +84,8 @@ class PolicyFileSummaryDTO(BaseModel):
 
 
 class PolicyDetailDTO(BaseModel):
+    """政策举措详情，聚合正文、适用条件、金额规格、规则 JSON 与来源文档等完整信息。"""
+
     measure_id: str
     version_id: str
     canonical_name: str
@@ -100,8 +116,12 @@ class PolicyDetailDTO(BaseModel):
 
 
 class ReviewUpdateRequest(BaseModel):
+    """人工复核提交请求：可修改措施名称、条件、正文、金额、区域与规则 JSON，并选择存草稿或审核发布。"""
+
     rule_version_id: str
+    title: Optional[str] = None
     conditions_text: Optional[str] = None
+    content_text: Optional[str] = None
     amount_display: Optional[str] = None
     region_text: Optional[str] = None
     rule_json: Optional[dict[str, Any]] = None
@@ -110,12 +130,15 @@ class ReviewUpdateRequest(BaseModel):
 
 
 class RecommendationItemDTO(BaseModel):
+    """单条政策推荐结果，包含资格判定状态、缺失事实、匹配理由与来源依据。"""
+
     measure_id: str
     policy_version_id: str
     rule_version_id: Optional[str] = None
     beneficiaries: list[dict[str, Optional[str]]] = Field(default_factory=list)
     category_primary: str
     category_secondary: Optional[str] = None
+    category_tertiary: Optional[str] = None
     measure_title: str
     short_summary: str
     policy_attribute: str
@@ -141,9 +164,14 @@ class RecommendationItemDTO(BaseModel):
     retrieval_sources: list[str] = Field(default_factory=list)
     recommended_action: str = "点击查看详情与核验条件"
     implement_department: str = ""
+    # 语义对症判断结果（由在线对症判断写入，供归因与前端展示）
+    semantic_reason: Optional[str] = None
+    fit_note: Optional[str] = None
 
 
 class FamilyRecommendationGroupDTO(BaseModel):
+    """按家庭聚合的推荐结果分组，汇总该户已匹配政策、线索与待补充问题。"""
+
     family_ref_id: str
     family_display_name: str
     extracted_facts_summary: str
@@ -151,10 +179,13 @@ class FamilyRecommendationGroupDTO(BaseModel):
     items: list[RecommendationItemDTO]
     policy_leads: list[RecommendationItemDTO] = Field(default_factory=list)
     pending_questions: list[str] = Field(default_factory=list)
+    coverage_gaps: list[dict[str, Any]] = Field(default_factory=list)
     pipeline_trace: Optional[dict[str, Any]] = None
 
 
 class ChatMessageResponseDTO(BaseModel):
+    """对话消息响应，按 message_type 区分纯文本、单户推荐、多户推荐与补全事实请求。"""
+
     message_id: str
     session_id: str
     role: str
@@ -176,10 +207,14 @@ class ChatMessageResponseDTO(BaseModel):
 
 
 class CreateConversationRequest(BaseModel):
+    """创建会话请求，mode 决定进入推荐模式还是智能体模式。"""
+
     mode: Literal["recommend", "agent"] = "recommend"
 
 
 class SendMessageRequest(BaseModel):
+    """发送消息请求，可携带聚焦政策、随消息提交的调研问卷与家庭资源信息。"""
+
     text: str
     request_id: Optional[str] = None
     focus_measure_id: Optional[str] = None
@@ -188,11 +223,15 @@ class SendMessageRequest(BaseModel):
 
 
 class SurveyQAItemDTO(BaseModel):
+    """问卷中的单个问答对，question 为题干、answer 为农户回答原文。"""
+
     question: str = ""
     answer: str = ""
 
 
 class FamilyResourceInputDTO(BaseModel):
+    """家庭资源禀赋输入，记录各类土地/水域面积及无资源、其他意愿等补充信息。"""
+
     cultivated_land_mu: Optional[float] = None
     forest_land_mu: Optional[float] = None
     retired_land_mu: Optional[float] = None
@@ -204,6 +243,8 @@ class FamilyResourceInputDTO(BaseModel):
 
 
 class MemberSurveyInputDTO(BaseModel):
+    """单个家庭成员的农户发展意愿问卷输入，覆盖收入来源、种养类型、贷款与务工意向等题目。"""
+
     member_name: str = "家庭成员"
     q1_income_way: Optional[str] = None  # FARMING / MIGRANT_WORK / ENTREPRENEURSHIP / NONE or 中文
     q2_farming_type: Optional[str] = None  # PLANTING / BREEDING / BOTH or 中文
@@ -219,10 +260,15 @@ class MemberSurveyInputDTO(BaseModel):
 
 
 class BatchMemberInput(BaseModel):
+    """批量匹配中的家庭成员输入，包含年龄、健康、劳动能力、参保与教育等结构化事实字段。"""
+
     role_name: str = "家庭成员"
     age: Optional[int] = Field(default=None, ge=0, le=150)
     health_tags: list[str] = Field(default_factory=list)
     labor_capacity: Optional[str] = None
+    # 就业状态与稳定性：供规则 2 判定"有劳动力但未务工/就业不稳"
+    employment_status: Optional[Literal["EMPLOYED", "UNEMPLOYED", "NO_LABOR", "UNKNOWN"]] = None
+    employment_stability: Optional[Literal["STABLE", "UNSTABLE", "UNKNOWN"]] = None
     is_student: Optional[bool] = None
     medicare_enrolled: Optional[bool] = None
     resident_medicare: Optional[bool] = None
@@ -258,6 +304,8 @@ class BatchMemberInput(BaseModel):
 
 
 class BatchFamilyInput(BaseModel):
+    """批量匹配中的单个家庭输入，聚合户籍、收入、住房、成员与问卷等全部档案事实。"""
+
     household_jiangxi_hukou: Optional[bool] = None
     same_household_register: Optional[bool] = None
     family_id: Optional[str] = Field(default=None, max_length=128)
@@ -271,6 +319,11 @@ class BatchFamilyInput(BaseModel):
     annual_household_income: Optional[float] = None
     annual_per_capita_income: Optional[float] = None
     rigid_expenses: Optional[float] = None
+    # 收入分项：供规则 2/3 判定"工资性收入是否为 0"
+    wage_income: Optional[float] = None
+    business_income: Optional[float] = None
+    transfer_income: Optional[float] = None
+    property_income: Optional[float] = None
     pension_insurance_enrolled: Optional[bool] = None
     confirmed_out_of_province_work: Optional[bool] = None
     has_student: Optional[bool] = None
@@ -292,6 +345,8 @@ class BatchFamilyInput(BaseModel):
 
 
 class BatchRecommendationRequest(BaseModel):
+    """批量政策匹配请求，支持分片提交、单项能力开关与多户家庭清单。"""
+
     request_id: Optional[str] = None
     batch_task_id: Optional[str] = None
     batch_chunk_index: Optional[int] = Field(default=None, ge=1)
@@ -310,6 +365,8 @@ class BatchRecommendationRequest(BaseModel):
 
 
 class BatchRecommendationTableRow(BaseModel):
+    """批量匹配结果表格中的一行，对应某户的某条政策推荐，便于导出为 Excel。"""
+
     seq: int
     family_id: str
     category: str
@@ -329,6 +386,8 @@ class BatchRecommendationTableRow(BaseModel):
 
 
 class BatchFamilyRecommendationResult(BaseModel):
+    """单户批量匹配结果，含状态码、匹配到的政策条目、表格行与待补充问题。"""
+
     family_id: str
     family_display_name: str
     status_code: int
@@ -341,10 +400,15 @@ class BatchFamilyRecommendationResult(BaseModel):
     policy_leads: list[RecommendationItemDTO] = Field(default_factory=list)
     recommendation_table: list[BatchRecommendationTableRow] = Field(default_factory=list)
     pending_questions: list[str] = Field(default_factory=list)
+    # 仅提示：养老险种「疑似职工养老」等人工留意事项，不参与任何资格判定
+    advisories: list[dict[str, Any]] = Field(default_factory=list)
+    coverage_gaps: list[dict[str, Any]] = Field(default_factory=list)
     pipeline_trace: Optional[dict[str, Any]] = None
 
 
 class BatchRecommendationResponse(BaseModel):
+    """批量匹配整体响应，汇总总户数、匹配户数、无效户数与逐户结果列表。"""
+
     code: int
     status_label: str
     message: str
@@ -360,6 +424,8 @@ class BatchRecommendationResponse(BaseModel):
 
 
 class ModelProfileUpdateRequest(BaseModel):
+    """模型配置更新请求，按角色（对话/向量/重排/记忆）指定模型名称、地址与密钥。"""
+
     role: Literal["chat", "embedding", "reranker", "memory"]
     model_name: str
     profile_id: Optional[str] = None

@@ -1,11 +1,21 @@
+"""确定性政策资格规则引擎。
+
+中文说明：基于白名单算子解释政策条件，输出 TRUE/FALSE/UNKNOWN 三值资格结论，不执行任意代码。
+"""
+
 from typing import Any
 
 from app.domain.matching.policy_conditions import evaluate_policy_fact
+from app.domain.matching.poverty_causes import normalize_poverty_cause_list
 from app.domain.matching.recommendations import DEFAULT_AID_IDENTITIES
 from app.domain.matching.regions import is_town_scope, region_verdict
 
 
 def _is_disability_condition(node):
+    """判断单个条件节点是否与“残疾”相关。
+
+    输入为条件字典；当字段属于残疾专项字段，或取值全部包含“残疾”字样时返回 True。
+    """
     field = node["field"]
     if field in {"person.disability_certified", "person.disability_level", "person.disability_type"}:
         return True
@@ -18,8 +28,13 @@ def _is_disability_condition(node):
 
 
 def _has_disability_evidence(subject):
+    """判断主体（成员或家庭）是否存在残疾证据。
+
+    综合残疾证、残疾等级/类型以及健康、特殊、身份标签判断；以“无/未/非/不”开头的否定标签不计入。
+    """
     tags = [*(subject.get("health_tags") or []), *(subject.get("special_tags") or []),
             *(subject.get("identities") or [])]
+    # 以“无/未/非/不”开头的标签表示明确否定，不能作为残疾证据，否则会把无残疾家庭误判为待核实
     return bool(
         subject.get("disability_certified") is True or subject.get("disability_level")
         or subject.get("disability_type") or any("残疾" in tag and not tag.startswith(("无", "未", "非", "不")) for tag in tags)
@@ -58,6 +73,13 @@ class DeterministicRuleEngine:
         family_facts: dict[str, Any],
         ask_unrelated_disability: bool = True,
     ) -> dict[str, Any]:
+        """评估某条措施对家庭的资格结论。
+
+        输入规则 JSON、审批状态、家庭事实及是否追问无关残疾；返回含 verdict、
+        eligibility_status、eligibility_label、missing_fields、matched_reasons 的字典。
+        规则未审批/有来源阻塞时返回 POLICY_UNVERIFIED；结构非法时返回“规则需人工复核”。
+        """
+        # 未审批或来源存在阻塞项的规则不能作为资格依据，只能标记为待校核，避免误判为不符合
         if not rule_json or approval_state != "APPROVED" or rule_json.get("source_blockers"):
             return {
                 "verdict": "UNKNOWN",
@@ -88,6 +110,7 @@ class DeterministicRuleEngine:
                 {**member, "member_ref_id": member.get("member_ref_id") or f"P{offset:02d}"}
                 for offset, member in enumerate(family_facts.get("members") or [], 1)
             ]
+            # 无成员明细时：个人级条件多于一个字段才用空成员占位，让评估能逐项产出待核验字段；否则按家庭级兜底（member=None）评估
             subjects = members or ([{}] if len(person_fields) > 1 else [None])
             if not person_fields:
                 subjects = [None]
@@ -98,6 +121,7 @@ class DeterministicRuleEngine:
                 result = cls._evaluate_group(eligibility, family_facts, member, ask_disability)
                 if any(exclusions.values()):
                     excluded = cls._evaluate_group(exclusions, family_facts, member, ask_disability)
+                    # 排除条件命中意味着“不符合”，因此对排除组结果取反后再与资格条件合并
                     reversed_truth = {"TRUE": "FALSE", "FALSE": "TRUE", "UNKNOWN": "UNKNOWN"}
                     result = cls._combine(
                         [result, (reversed_truth[excluded[0]], [], excluded[2])], all_required=True,
@@ -122,6 +146,7 @@ class DeterministicRuleEngine:
                     ]
                 return verdict
             if pending:
+                # 优先选择带有明确缺失字段的分支（避免无字段可问的 UNKNOWN 被直接判为不符），再取缺失项最少者；同分时保留匹配理由更多的分支
                 best_key = lambda pair: (not pair[1], len(pair[1]), -len(pair[0]))
                 reasons, missing, pending_member = min(pending, key=best_key)
                 if not missing:
@@ -144,10 +169,15 @@ class DeterministicRuleEngine:
                 return verdict
             return cls._summarize_verdict(True, [], [], approval_state)
         except (KeyError, TypeError, ValueError, RecursionError):
+            # 规则结构异常（字段缺失、类型不符、嵌套过深等）统一降级为“需人工复核”，避免单条脏规则中断整批匹配
             return invalid
 
     @classmethod
     def _condition_fields(cls, node: dict[str, Any]) -> set[str]:
+        """收集条件树中引用的全部字段名。
+
+        同时校验节点结构：只允许白名单算子与 all/any/not/label 组合；结构非法时抛 ValueError。
+        """
         if not isinstance(node, dict):
             raise ValueError("Invalid policy condition node")
         if "field" in node or "op" in node:
@@ -168,6 +198,10 @@ class DeterministicRuleEngine:
 
     @classmethod
     def _evaluate_group(cls, node, facts, member, ask_disability):
+        """递归评估条件组，返回 (三值结论, 命中理由列表, 缺失字段列表)。
+
+        node 为单个条件或 all/any/not 组合节点；ask_disability 控制无残疾证据时是否追问残疾相关字段。
+        """
         if "field" in node:
             truth, reason, missing = cls._eval_single_condition(node, facts, member)
             ask = truth == "UNKNOWN" and (ask_disability or not _is_disability_condition(node))
@@ -184,6 +218,10 @@ class DeterministicRuleEngine:
 
     @staticmethod
     def _combine(results, *, all_required):
+        """按 AND（all_required=True）或 OR（False）合并多个三值结果。
+
+        返回 (合并结论, 去重后的理由, 待核验字段)；AND 遇 FALSE 即 FALSE，OR 遇 TRUE 即 TRUE。
+        """
         terminal = "FALSE" if all_required else "TRUE"
         if any(truth == terminal for truth, _, _ in results):
             truth = terminal
@@ -201,6 +239,11 @@ class DeterministicRuleEngine:
 
     @staticmethod
     def _missing_conditions(results, all_required):
+        """汇总待核验字段，供前端提示用户补充信息。
+
+        AND 场景合并所有缺失项；OR 场景仅一个分支时直接返回其字段，多分支时合并为“满足任一条件”的选项文案。
+        AND 场景下若某个未知分支没有可追问字段，则整体返回空列表（无法靠补充字段消除未知）。
+        """
         branches = [list(dict.fromkeys(missing)) for state, _, missing in results if state == "UNKNOWN"]
         if all_required and any(not branch for branch in branches):
             return []
@@ -217,6 +260,11 @@ class DeterministicRuleEngine:
         family_facts: dict[str, Any],
         member: dict[str, Any] | None,
     ) -> tuple[str, str, str]:
+        """评估单个叶子条件，返回 (TRUE/FALSE/UNKNOWN, 命中理由, 缺失字段)。
+
+        cond 为含 field/op/label/value 的条件；family_facts 为家庭事实，member 为当前评估成员（家庭级条件可为 None）。
+        命中理由用于展示，缺失字段仅在 UNKNOWN 且有追问必要时返回。
+        """
         op = cond.get("op", "")
         field = cond.get("field", "")
         label = cond.get("label", field)
@@ -280,6 +328,11 @@ class DeterministicRuleEngine:
                 if not (i == "低保对象" and family_facts.get("household_dibao_absent") is True)
                 and not (i == "特困人员" and family_facts.get("household_tek_absent") is True)
                 and not (i == "监测对象(防止返贫致贫对象)" and family_facts.get("_is_excluded_from_monitoring") is True)
+                and not (
+                    family_facts.get("_is_aid_target_household") is True
+                    and not family_facts.get("_is_confirmed_normal")
+                    and i in DEFAULT_AID_IDENTITIES
+                )
             ]
             amb_hits = [i for i in ambiguous_ids if i in allowed_ids]
             if amb_hits:
@@ -301,6 +354,7 @@ class DeterministicRuleEngine:
             age_val = member.get("age") if member is not None else None
             if age_val is None and member is None:
                 ages = [m.get("age") for m in (family_facts.get("members") or []) if m.get("age") is not None]
+                # 家庭级条件只有在成员年龄唯一可确定时才采用；多人年龄不同无法代表全家，按待核验处理
                 age_val = ages[0] if len(ages) == 1 else None
             if age_val is None:
                 return "UNKNOWN", "", label
@@ -353,6 +407,7 @@ class DeterministicRuleEngine:
                     member.get("is_student") is True
                     or (member.get("age") is not None and member["age"] < 16)
                 ):
+                    # 在校学生和未满 16 周岁成员通常不具备劳动能力，直接判不符，避免误触发就业/创业类政策
                     return "FALSE", "", ""
                 return "UNKNOWN", "", "成员劳动能力认定情况"
             labor_set = {x.strip() for x in str(labor).split(",") if x.strip()}
@@ -390,15 +445,17 @@ class DeterministicRuleEngine:
                 return "TRUE", f"特定受众符合（{hit[0]}）", ""
             return "FALSE", "", ""
 
-        # 6. 致贫/返贫风险类型
+        # 6. 致贫/返贫风险类型（双方先归一到官方 10 项，再做集合精确比较）
         if field == "family.poverty_causes":
-            causes = family_facts.get("poverty_causes") or []
-            allowed = expected if isinstance(expected, list) else [str(expected)]
+            causes = normalize_poverty_cause_list(family_facts.get("poverty_causes") or [])
+            allowed = normalize_poverty_cause_list(
+                expected if isinstance(expected, list) else [str(expected)]
+            )
             if not causes:
                 if cls._is_complete_profile(family_facts):
                     return "FALSE", "", ""
                 return "UNKNOWN", "", label
-            if any(any(c in a or a in c for a in allowed) for c in causes):
+            if set(causes) & set(allowed):
                 return "TRUE", f"风险类型契合（{'/'.join(causes)}）", ""
             if cls._is_complete_profile(family_facts):
                 return "FALSE", "", ""
@@ -415,6 +472,14 @@ class DeterministicRuleEngine:
                 return "TRUE", "已参加城乡居民基本养老保险", ""
             if val is False:
                 return "FALSE", "", ""
+            # 已按月领取养老金 ⇒ 必然已参加城乡居民基本养老保险。
+            # 这是制度前提（未参保无法产生待遇发放），不是推断，故不再回问“参保状态”。
+            receiving = (
+                member.get("receives_pension") if member is not None
+                else family_facts.get("receives_pension")
+            )
+            if receiving is True:
+                return "TRUE", "已按月领取城乡居民基本养老保险待遇（参保状态已明确）", ""
             if member is not None and (
                 member.get("is_student") is True
                 or (member.get("age") is not None and member["age"] < 16)
@@ -525,6 +590,7 @@ class DeterministicRuleEngine:
             return "UNKNOWN", "", "饮水安全及取水现状核验"
 
         if field == "family.has_disaster_need":
+            # 灾害类需求只要出现任一受灾迹象即视为有需求；无任何迹象时直接判无，不进入待核验以免反复追问
             if (
                 family_facts.get("has_disaster_need")
                 or family_facts.get("disaster_housing_damage")
@@ -543,6 +609,11 @@ class DeterministicRuleEngine:
         missing_fields: list[str],
         approval_state: str,
     ) -> dict[str, Any]:
+        """把三值结论包装为统一的资格结果字典。
+
+        has_false 表示存在明确不符；无缺失字段且有命中理由时为 TRUE/MATCHED_CONDITIONS，
+        否则为 UNKNOWN/PENDING_FACTS，并携带待核验字段与命中理由。
+        """
         if has_false:
             return {
                 "verdict": "FALSE",

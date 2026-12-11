@@ -10,6 +10,9 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-aid_admin}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aid_secret_2026}
       TZ: Asia/Shanghai
+    ports:
+      # 方案 A：仅暴露给宿主机回环地址，供本机 FastAPI 后端直连
+      - "${POSTGRES_BIND_HOST:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ../migrations/init_pgvector.sql:/docker-entrypoint-initdb.d/01_init_pgvector.sql:ro
@@ -21,7 +24,11 @@ services:
     networks:
       - internal
 
+  # 以下三个服务归入可选 docker-app profile：
+  # Windows 本机默认仅运行 postgres 容器底座，前后端直接在本机源码热重载运行；
+  # 如需整包容器化部署（如 Linux deploy.sh），通过 --profile docker-app 启用。
   redis:
+    profiles: ["docker-app"]
     image: registry-1.docker.io/library/redis:7.4-alpine
     container_name: aid_match_redis
     restart: "no"
@@ -37,6 +44,7 @@ services:
       - internal
 
   api:
+    profiles: ["docker-app"]
     build:
       context: ../backend
       dockerfile: Dockerfile
@@ -80,6 +88,7 @@ services:
       - egress
 
   frontend:
+    profiles: ["docker-app"]
     build: ../frontend
     restart: "no"
     ports:
@@ -106,4 +115,3 @@ networks:
     internal: false
   egress:
     driver: bridge
-

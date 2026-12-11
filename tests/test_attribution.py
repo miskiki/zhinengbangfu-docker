@@ -68,9 +68,9 @@ def test_deterministic_attribution_explains_grounded_reasons_not_consultation():
     # 必须逐条给出政策依据（为什么用得上）
     assert "慢性病医疗救助" in text and "低保" in text
     assert "雨露计划" in text and ("在读" in text or "子女" in text)
-    assert "依据" in text
-    assert "建议优先考虑" in text and "政策适用条件" in text
-    assert "建议进一步核实" in text and "匹配" not in text
+    assert "【健康帮扶】" in text and "匹配" in text
+    assert "\n\n" not in text
+    assert "建议核实" in text
 
 
 def test_deterministic_attribution_uses_plain_language_for_rule_reasons():
@@ -80,7 +80,7 @@ def test_deterministic_attribution_uses_plain_language_for_rule_reasons():
     }
     text = a.build_deterministic_attribution(group)
     assert "健康状况符合" in text
-    assert all(word not in text for word in ("匹配", "命中"))
+    assert all(word not in text for word in ("命中", "召回", "筛中"))
 
 
 def test_stream_attribution_falls_back_to_deterministic_when_model_offline():
@@ -114,8 +114,8 @@ def test_stream_attribution_streams_model_chunks_verbatim():
 def test_stream_attribution_falls_back_when_technical_word_spans_chunks():
     async def scenario():
         async def online(db, *, messages, **kwargs):
-            yield "根据该户实际情况，建议优先关注医疗支出。已匹"
-            yield "配到医疗救助政策。"
+            yield "根据该户实际情况，建议优先关注医疗支出。已命"
+            yield "中医疗救助政策。"
 
         with patch.object(a.ModelGateway, "chat_messages_stream", new=online):
             parts = [p async for p in a.stream_attribution(None, FG)]
@@ -161,7 +161,7 @@ def test_stream_attribution_records_trace_out_statuses():
         assert isinstance(trace_ok["latency_ms"], float)
 
         async def online_guard(db, *, messages, **kwargs):
-            yield "已匹配医疗救助，建议核实。"
+            yield "已命中医疗救助，建议核实。"
 
         trace_guard: dict = {}
         with patch.object(a.ModelGateway, "chat_messages_stream", new=online_guard):
@@ -206,13 +206,16 @@ def test_attribution_includes_financial_burden_ratio_amount_beneficiaries_and_th
     assert "人均收入：25000元" in user_msg
     assert "30.0%" in user_msg
     assert "对象：户主" in user_msg
-    assert "合规费用分段按65%报销" in user_msg
+    # 归因仅保留简洁政策名称，不再向模型注入冗长的具体帮扶标准/福利细则
+    assert "合规费用分段按65%报销" not in user_msg
     assert "已享待遇（注意去重）：城乡居民基本医疗保险" in user_msg
 
     det = a.build_deterministic_attribution(rich_group)
-    assert "【户情与风险诊断】" not in det
-    assert "- 健康帮扶：" not in det
-    assert "慢性病医疗救助" in det and "建议优先考虑" in det
-    assert "30.0%" in det and "户主" in det and "65%报销" in det
+    assert "【户情与风险诊断】" not in det  # 旧式三段标题必须移除
+    # v2.1 起归因按大类分段，健康帮扶必须出现且不含繁杂标准括号
+    assert "健康帮扶" in det
+    assert "慢性病医疗救助" in det
+    assert "合规费用分段按65%报销" not in det
+    assert "30.0%" in det and "户主" in det
 
 

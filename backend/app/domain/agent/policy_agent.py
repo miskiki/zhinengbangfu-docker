@@ -1,4 +1,8 @@
-"""Policy & Aid Advisory Agent for full-database intelligent conversation."""
+"""Policy & Aid Advisory Agent for full-database intelligent conversation.
+
+中文说明：智能体对外只读政策库与家庭匹配能力——先做指代/家庭上下文识别，再规划工具调用，
+模型不可用时回落到离线检索拼装的回答，保证任何情况下都有可追溯答案。
+"""
 
 import json
 import logging
@@ -51,7 +55,7 @@ AGENT_IDENTITY = {
 
 AGENT_SYSTEM_PROMPT = """你是江西省智能帮扶系统的政策与帮扶研判助手。
 工作要求：
-1. **严禁每次回复都做自我介绍或寒暄开场**（严禁以“您好，我是知策政策顾问智能体…”“作为您的政策顾问…”等开头；仅当用户明确询问“你是谁/你能做什么”时才简要说明职责），每轮直接切入正题作答。
+1. **严禁每次回复都做自我介绍或寒暄开场**（严禁以“您好，我是知策政策顾问智能体…”“作为您的政策顾问…”等开头；仅当用户明确询问“你是谁/介绍你自己/你能做什么”时才简要说明职责），每轮直接切入正题作答。
 2. 必须严格依据本次提供的 <database_evidence> 中的真实数据库记录作答，严禁编造任何政策名称、文号、补贴金额、经办部门、电话号码或办理时限。
 3. 回答应当务实、自然、直击重点：
    - 查询政策时，标明政策名称、适用区域、标准与核心条件；
@@ -72,6 +76,7 @@ CN_ORDINAL_MAP = {
 
 
 def _clean_search_keywords(text: str) -> list[str]:
+    """清洗用户问句为检索关键词：去掉寒暄、疑问词与停用词，保留政策/事项实体词。"""
     stop = {
         "请问", "一下", "帮我", "查询", "查一下", "看看", "有哪些", "有什么", "是什么",
         "怎么", "如何", "需要", "什么", "材料", "流程", "申请", "办理", "政策", "帮扶",
@@ -95,6 +100,7 @@ def _serialize_policy_card(
     doc: Optional[PolicyDocument] = None,
     src_ref: Optional[PolicySourceRef] = None,
 ) -> dict[str, Any]:
+    """把政策版本及其规则、原文、来源序列化为智能体引用的政策卡片结构。"""
     wf = pmv.workflow_spec or {}
     amt = pmv.amount_spec or {}
     amt_display = str(amt.get("display_text") or amt.get("standard_value") or "按政策规定核定")
@@ -128,6 +134,7 @@ async def _hydrate_policy_cards(
     db: AsyncSession,
     rows: list[tuple[PolicyMeasureVersion, PolicyMeasure, Optional[PolicyRuleVersion]]],
 ) -> list[dict[str, Any]]:
+    """批量补全政策卡片所需的来源与原文信息（避免逐条查询造成 N+1）。"""
     if not rows:
         return []
     ver_ids = [pmv.version_id for pmv, _, _ in rows]
@@ -165,13 +172,15 @@ async def _hydrate_policy_cards(
 
 
 class PolicyKnowledgeTools:
-    """Deterministic database tools used by the PolicyAdvisorAgent."""
+    """Deterministic database tools used by the PolicyAdvisorAgent.
+    智能体使用的确定性数据库工具集：政策总览、全文检索、详情查询，全部只读。"""
 
     @staticmethod
     async def get_catalog_overview(
         db: AsyncSession,
         region_hint: Optional[str] = None,
     ) -> dict[str, Any]:
+        """统计政策库总量、分类与地区覆盖，返回给智能体做总览式回答。"""
         total_measures = (
             await db.execute(select(func.count(PolicyMeasure.measure_id)))
         ).scalar() or 0
@@ -255,6 +264,7 @@ class PolicyKnowledgeTools:
         category: Optional[str] = None,
         limit: int = 8,
     ) -> list[dict[str, Any]]:
+        """按关键词/地区/分类检索政策，返回带来源与规则摘要的政策卡片列表。"""
         keywords = _clean_search_keywords(query)
         matched_rows: list[tuple[PolicyMeasureVersion, PolicyMeasure, Optional[PolicyRuleVersion]]] = []
         seen_versions: set[str] = set()
@@ -381,6 +391,7 @@ class PolicyKnowledgeTools:
         measure_id: Optional[str] = None,
         title_text: Optional[str] = None,
     ) -> dict[str, Any]:
+        """按 measure_id 或标题文本定位单条政策详情，找不到时返回空结构。"""
         target_row = None
         if measure_id:
             target_row = (
@@ -437,6 +448,7 @@ class PolicyAdvisorAgent:
 
     @staticmethod
     def _resolve_ordinal_reference(text: str, recent_cited: list[dict[str, Any]]) -> Optional[str]:
+        """解析“第2条/刚才那条”等序数指代，映射到上一轮引用过的政策。"""
         if not recent_cited:
             return None
         m = re.search(r"(?:第\s*([1-8一二三四五六七八])\s*(?:条|项|个)|(?:刚刚|刚才|上面|上一条)(?:说的|提到的|那个|这项)?)", text)
@@ -452,11 +464,10 @@ class PolicyAdvisorAgent:
 
     @staticmethod
     def _detect_category_hint(text: str) -> Optional[str]:
-        categories = (
-            "健康帮扶", "就业帮扶", "义务教育保障", "其他教育帮扶",
-            "综合保障", "产业帮扶", "金融帮扶", "住房安全保障",
-            "饮水安全保障", "公益岗位帮扶", "因灾救助", "社会帮扶",
-        )
+        """从问句中识别用户关心的帮扶政策类别（健康、就业、教育等）。"""
+        from app.domain.matching.policy_categories import POLICY_CATEGORIES
+
+        categories = POLICY_CATEGORIES
         for cat in categories:
             if cat in text:
                 return cat
@@ -465,39 +476,163 @@ class PolicyAdvisorAgent:
                 return cat
         return None
 
-    # 仅当用户描述的是“自己/某户具体家庭”的情况时才允许触发帮扶计划推荐。
-    # 单纯提及“低保/特困/脱贫户”等政策类别词（如“什么是低保”“低保怎么申请”）
-    # 属于政策咨询，不应被误判为家庭匹配请求而渲染「智能帮扶计划推荐表」。
-    _PERSONAL_HOUSEHOLD_ANCHOR = re.compile(
-        r"我家|我们家|我们户|我今年|我是|本人|户主|家里|家中|家庭成员|"
-        r"这户|该户|一户|老人|孩子|儿子|女儿|之子|之女|配偶|妻子|丈夫|我妈|我爸|我父亲|我母亲|"
-        r"户内|整户|全家|一、家庭基本情况|三保障|家庭年收入|家庭人均收入|刚性支出"
+    # 仅当用户明确要求为具体家庭做帮扶匹配/推荐，或粘贴了真实待研判家庭情况时才生成「智能帮扶计划推荐表」。
+    # 日常寒暄、自我介绍、元问题以及纯政策咨询（即使提及县区、低保、老人、孩子、户主等词）一律不推送推荐表。
+    _SELF_INTRO_OR_META = re.compile(
+        r"你是谁|介绍(?:一下)?你(?:自己)?|自我介绍|你叫什么|你能做什么|你有什么(?:功能|能力|作用)|你的职责"
+    )
+    _CASUAL_OR_META_CHAT = re.compile(
+        r"^(?:你好|您好|hi|hello|hey|在吗|早上好|下午好|晚上好|谢谢|多谢|感谢|辛苦了|"
+        r"好的|好滴|明白了|知道了|懂了|收到|嗯+|哦+|再见|拜拜)[，,。！!？?～~\s]*$|"
+        r"^(?:这(?:个|项|些)?是(?:什么|啥)(?:东西|意思)?|什么意思|"
+        r"(?:帮我)?(?:总结|概括|精简|翻译|解释)(?:一下)?(?:上面|刚才|刚刚)?.*)[。！!？?\s]*$",
+        re.IGNORECASE,
+    )
+    _STRICT_HOUSEHOLD_ANCHOR = re.compile(
+        r"我家|我们家|我们户|家在|家住|家里有|家中(?:有|有人)|家里有人|"
+        r"这户|该户|本户|一、家庭基本情况|"
+        r"村民\s*[，,]\s*\d+\s*人|"
+        r"[\u4e00-\u9fa5]{2,4}\s*[,，]\s*户主\s*[,，]?\s*\d+\s*岁|"
+        r"户主[\u4e00-\u9fa5]{1,4}\s*\d+\s*岁"
     )
     _EXPLICIT_RECOMMEND_INTENT = re.compile(
-        r"帮我匹配|帮我推荐|能享受(?:什么|哪些|哪些政策)?|可以申请什么|推荐帮扶|帮扶建议|"
-        r"符合什么(?:政策|条件|帮扶)|适合(?:申请|办理|享受)|推荐(?:哪些|什么)?(?:政策|帮扶|措施)"
+        r"帮(?:我|我们|这户|该户|他家|她家)?(?:匹配|推荐|算一下|评估|研判)|"
+        r"(?:能|可以)(?:享受|申请|领|申领)(?:到)?(?:什么|哪些)(?:帮扶|政策|补贴|补助|措施|待遇)?|"
+        r"(?:能推荐|推荐)(?:什么|哪些)?(?:帮扶|政策|补贴|措施)|推荐帮扶|帮扶建议|"
+        r"(?:有什么|给点|给出)(?:帮扶)?(?:政策)?建议|"
+        r"符合(?:什么|哪些)(?:政策|条件|帮扶|补贴|措施)|适合(?:申请|办理|享受)(?:什么|哪些)"
+    )
+    _POLICY_CONSULT_QUESTION = re.compile(
+        r"什么是|啥是|有什么区别|怎么区分|如何界定|怎么界定|如何认定|认定标准|"
+        r"怎么申请|如何申请|申请方式|申请条件|办理流程|所需材料|需要什么材料|找哪个部门|去哪(?:里|个部门)?办|联系方式|电话多少|"
+        r"补助标准是多少|补贴标准是多少|标准是多少|补多少钱|发多少钱|报销比例|"
+        r"有哪些(?:帮扶)?政策|有什么(?:帮扶)?政策|政策有哪些|包括哪些(?:内容|政策)?"
+    )
+    _CONTINUATION_PATCH_CUE = re.compile(
+        r"补充|更正|其实|漏说了|假如|假设|要是没有|如果(?:这户|该户|我家|家里|他|她|没有|不)|"
+        r"重新匹配|重新评估|还能(?:享受|申请|领)(?:什么|哪些)"
+    )
+    _PREV_HOUSEHOLD_REF = re.compile(
+        r"这户|该户|本户|刚才那户|上一户|我家|我们家|家里|户主|他家|她家"
     )
 
     @classmethod
+    def _has_substantive_aid_facts(
+        cls,
+        extracted_facts: dict[str, Any],
+        eligibility_facts: dict[str, Any],
+    ) -> bool:
+        """检查是否包含实质性家庭帮扶/困难事实（排除仅命中孤立角色词如'老人/孩子'或泛化分类词的情况）。"""
+        for source in (extracted_facts or {}, eligibility_facts or {}):
+            if source.get("identities") or source.get("poverty_causes") or source.get("health_tags"):
+                return True
+            if source.get("labor_capacity"):
+                return True
+            if isinstance(source.get("survey_profile"), dict) and source["survey_profile"].get("has_survey"):
+                return True
+            for bool_key in ("has_medical_need", "has_housing_need", "has_industry_need", "has_student"):
+                if source.get(bool_key) is True:
+                    return True
+            for tri_key in ("pension_insurance_enrolled", "confirmed_out_of_province_work", "migrant_worker"):
+                if source.get(tri_key) is not None:
+                    return True
+            for scalar_key in (
+                "household_size",
+                "annual_household_income",
+                "annual_per_capita_income",
+                "rigid_expenses",
+            ):
+                if source.get(scalar_key) is not None:
+                    return True
+            for mem in source.get("members") or []:
+                if not isinstance(mem, dict):
+                    continue
+                if (
+                    mem.get("age") is not None
+                    or mem.get("disability_level")
+                    or mem.get("disability_type")
+                    or (mem.get("health_status") and mem.get("health_status") not in ("健康",))
+                    or mem.get("illness")
+                    or mem.get("education_stage")
+                    or mem.get("is_student")
+                    or mem.get("employment_status")
+                    or mem.get("work_location")
+                    or mem.get("out_of_province_work_months")
+                    or mem.get("identities")
+                    or mem.get("special_tags")
+                ):
+                    return True
+        return False
+
+    @classmethod
     def _has_personal_household_context(cls, text: str) -> bool:
-        """Whether the query describes a concrete household rather than just
-        naming a policy topic. Prevents generic policy questions from falsely
-        generating a household recommendation table."""
+        """Whether the query describes a concrete household case rather than a general topic.
+        判断问句是否在描述具体家庭个案（而非泛化政策咨询）。"""
         clean = (text or "").strip()
         if not clean:
             return False
-        if cls._EXPLICIT_RECOMMEND_INTENT.search(clean):
+        if cls._SELF_INTRO_OR_META.search(clean) or cls._CASUAL_OR_META_CHAT.search(clean):
+            return False
+        return bool(cls._STRICT_HOUSEHOLD_ANCHOR.search(clean))
+
+    @classmethod
+    def _is_new_standalone_household(cls, text: str, prev_snap: Optional[SessionFamilyState]) -> bool:
+        """判断本条输入是否为一户全新的独立家庭描述（需要重建家庭快照）。"""
+        clean = (text or "").strip()
+        if re.search(r"一、家庭基本情况|[\u4e00-\u9fa5]{2,4}\s*[,，]\s*户主\s*[,，]?\s*\d+\s*岁|村民\s*[，,]\s*\d+\s*人", clean):
             return True
-        if cls._PERSONAL_HOUSEHOLD_ANCHOR.search(clean):
+        if prev_snap and prev_snap.facts_json:
+            old_reg = prev_snap.facts_json.get("region")
+            new_reg = extract_region(clean)
+            if old_reg and new_reg and old_reg != new_reg and not re.search(r"搬到|迁入|迁到|务工", clean):
+                return True
+        return False
+
+    @classmethod
+    def _is_household_continuation(
+        cls,
+        *,
+        user_text: str,
+        focus_measure_id: Optional[str],
+        recent_cited: list[dict[str, Any]],
+        prev_snap: Optional[SessionFamilyState],
+        turn_extracted: dict[str, Any],
+        turn_admitted: dict[str, Any],
+    ) -> bool:
+        """严格判定当前轮次是否是对上一轮已研判家庭的事实补充/更正/假设重评，杜绝短句误触发。"""
+        if prev_snap is None:
+            return False
+        clean = (user_text or "").strip()
+        if not clean:
+            return False
+        if cls._SELF_INTRO_OR_META.search(clean) or cls._CASUAL_OR_META_CHAT.search(clean):
+            return False
+        if cls._is_new_standalone_household(clean, prev_snap):
+            return False
+
+        ref_measure_id = focus_measure_id or cls._resolve_ordinal_reference(clean, recent_cited)
+        explicit_rematch = bool(cls._EXPLICIT_RECOMMEND_INTENT.search(clean))
+        has_patch_cue = bool(cls._CONTINUATION_PATCH_CUE.search(clean))
+
+        if ref_measure_id and not (has_patch_cue or explicit_rematch):
+            return False
+        if cls._POLICY_CONSULT_QUESTION.search(clean) and not (has_patch_cue or explicit_rematch):
+            return False
+
+        turn_has_aid_facts = cls._has_substantive_aid_facts(turn_extracted, turn_admitted)
+        if has_patch_cue and (turn_has_aid_facts or explicit_rematch or cls._PREV_HOUSEHOLD_REF.search(clean)):
             return True
-        # 具体地区 + 身份/成员事实，例如“上犹县脱贫户，户主72岁…”。
-        if extract_region(clean) and re.search(
-            r"脱贫户|脱贫人口|监测对象|监测户|低保户|低保对象|特困|残疾|"
-            r"\d+\s*岁|在读|在校|患病|患大病|住院|透析",
-            clean,
-        ):
+        if turn_has_aid_facts and (explicit_rematch or cls._PREV_HOUSEHOLD_REF.search(clean)):
             return True
         return False
+
+    @classmethod
+    def _references_prev_household(cls, text: str) -> bool:
+        """判断问句是否指代上一轮已描述过的家庭（补充信息而非新家庭）。"""
+        clean = (text or "").strip()
+        if not clean or cls._SELF_INTRO_OR_META.search(clean) or cls._CASUAL_OR_META_CHAT.search(clean):
+            return False
+        return bool(cls._PREV_HOUSEHOLD_REF.search(clean))
 
     @classmethod
     def _plan_actions(
@@ -510,49 +645,59 @@ class PolicyAdvisorAgent:
         extracted_facts: dict[str, Any],
         eligibility_facts: dict[str, Any],
     ) -> dict[str, Any]:
+        """规划本轮智能体动作：查总览/查详情/检索政策/家庭评估及是否需要追问。"""
         clean = user_text.strip()
         region_hint = extract_region(clean)
         category_hint = cls._detect_category_hint(clean)
         ref_measure_id = focus_measure_id or cls._resolve_ordinal_reference(clean, recent_cited)
 
+        is_self_intro = bool(cls._SELF_INTRO_OR_META.search(clean))
+        asks_chitchat = bool(not is_self_intro and cls._CASUAL_OR_META_CHAT.search(clean))
+
         asks_overview = bool(
-            re.search(
-                r"多少(?:条|项|份)|一共有|总共有|全部政策|全库|哪些分类|哪几类|覆盖哪些|数据库.*?(?:有|存了|包括)|导入了哪些|你能做什么|你是谁",
+            is_self_intro
+            or re.search(
+                r"多少(?:条|项|份)|一共有|总共有|全部政策|全库|哪些分类|哪几类|覆盖哪些|数据库.*?(?:有|存了|包括)|导入了哪些",
                 clean,
             )
         )
         asks_detail = bool(
-            ref_measure_id
-            or re.search(r"怎么申请|如何申请|申请方式|办理流程|所需材料|找哪个部门|联系方式|电话|怎么领|详细说说|具体标准|资格条件", clean)
+            not is_self_intro
+            and not asks_chitchat
+            and (
+                ref_measure_id
+                or re.search(r"怎么申请|如何申请|申请方式|办理流程|所需材料|找哪个部门|联系方式|电话|怎么领|详细说说|具体标准|资格条件", clean)
+            )
         )
         asks_search = bool(
-            re.search(
+            not is_self_intro
+            and not asks_chitchat
+            and re.search(
                 r"查(?:一)?下|查询|搜索|有哪些|有什么|包括哪些|政策|补贴|补助|标准|文号|待遇|救助|贷款|雨露计划|低保|特困",
                 clean,
             )
         )
-        has_household_signal = _has_substantive_household_signal(extracted_facts, eligibility_facts)
-        has_personal_context = cls._has_personal_household_context(clean)
-        asks_recommend = bool(
-            has_household_signal
-            and (
-                has_personal_context
-                or len(extracted_facts.get("members") or []) > 0
-                or (len(extracted_facts.get("identities") or []) > 0 and bool(region_hint or has_prev_household))
-            )
-        )
-        if has_prev_household and (
-            has_household_signal
-            or re.search(r"补充|更正|如果|假设|那我家|我妈|我爸|孩子|儿子|女儿|配偶|还在|另外", clean)
-        ):
-            asks_recommend = True
+
+        has_aid_facts = cls._has_substantive_aid_facts(extracted_facts, eligibility_facts)
+        has_strict_anchor = cls._has_personal_household_context(clean)
+        explicit_recommend = bool(cls._EXPLICIT_RECOMMEND_INTENT.search(clean))
+        is_pure_policy_consult = bool(cls._POLICY_CONSULT_QUESTION.search(clean) and not explicit_recommend)
+
+        asks_recommend = False
+        if not is_self_intro and not asks_chitchat and not (ref_measure_id and not explicit_recommend):
+            if has_prev_household:
+                asks_recommend = True
+            elif explicit_recommend and has_aid_facts:
+                asks_recommend = True
+            elif has_strict_anchor and has_aid_facts and not is_pure_policy_consult:
+                asks_recommend = True
 
         # 当已触发家庭推荐时，不再同时做泛化关键词检索，避免无关政策结果干扰统一推荐策略
         if asks_recommend and not asks_detail and not asks_overview:
             asks_search = False
 
-        # 若未触发任何特定分支，默认做全库政策检索以尽量回答用户
-        if not (asks_overview or asks_detail or asks_search or asks_recommend):
+        # 若非闲聊/元对话，且未触发任何特定分支，默认做全库政策检索以回答政策问题
+        if not asks_chitchat and not (asks_overview or asks_detail or asks_search or asks_recommend):
             asks_search = True
 
         return {
@@ -560,6 +705,7 @@ class PolicyAdvisorAgent:
             "asks_detail": asks_detail,
             "asks_search": asks_search,
             "asks_recommend": asks_recommend,
+            "asks_chitchat": asks_chitchat,
             "region_hint": region_hint,
             "category_hint": category_hint,
             "ref_measure_id": ref_measure_id,
@@ -575,6 +721,7 @@ class PolicyAdvisorAgent:
         family_groups: list[dict[str, Any]],
         plan: dict[str, Any],
     ) -> str:
+        """模型不可用时的离线兜底回答：基于库内检索结果拼装可追溯的中文说明。"""
         sections: list[str] = []
 
         if overview and plan["asks_overview"]:
@@ -648,6 +795,7 @@ class PolicyAdvisorAgent:
         progress: Optional[Callable[[str], None]] = None,
         emit_text: Optional[Callable[[str], None]] = None,
     ) -> dict[str, Any]:
+        """智能体单轮主流程：解析指代与家庭上下文、规划动作、调用工具/模型，产出回答与结构化引用。"""
         started = perf_counter()
         session_id = conv.session_id
         clean = user_text.strip()
@@ -665,12 +813,15 @@ class PolicyAdvisorAgent:
                 message_type="TEXT",
                 text=clean,
                 request_id=request_id,
+                created_at=datetime.now(timezone.utc),
             )
         )
         await db.flush()
 
-        if conv.title in ("新建智能对话咨询", "新建家庭帮扶政策咨询"):
-            conv.title = clean[:26] + ("..." if len(clean) > 26 else "")
+        # 覆盖新建会话的默认占位标题（含“新建智能政策对话”），确保历史列表清晰可辨
+        if conv.title in ("新建智能政策对话", "新建智能对话咨询", "新建家庭帮扶政策咨询"):
+            compact_title = " ".join(clean.split())
+            conv.title = compact_title[:26] + ("..." if len(compact_title) > 26 else "")
 
         # 2. 读取历史摘要、近期对话窗口与前序引用政策
         summary_digest, history_turns, recent_cited = await ContextBudgetManager.get_prompt_history(
@@ -688,17 +839,28 @@ class PolicyAdvisorAgent:
             )
         ).scalars().first()
 
-        # 3. 先做意图路由与新旧家庭边界切分（若用户粘贴了新家庭档案，绝不混用上一轮旧家庭快照）
-        routing = HouseholdFactExtractor.classify_intent_and_split(
-            clean, has_existing_families=bool(prev_snap)
+        # 3. 先单独抽取当前轮次事实，再严格判定是否为上一轮已研判家庭的补充/假设续接（严禁把短句寒暄或政策咨询误并入旧家庭快照）
+        turn_extracted = HouseholdFactExtractor.extract_facts_from_segment(
+            clean, base_facts=None
         )
-        route_intent = routing["intent"]
-        is_continuation = route_intent in ("UPDATE_FACTS", "HYPOTHETICAL") and prev_snap is not None
-        temp_base = prev_snap.facts_json if is_continuation else None
-        temp_extracted = HouseholdFactExtractor.extract_facts_from_segment(
-            clean, base_facts=temp_base
+        turn_admitted, _, _ = admit_household_facts(turn_extracted["raw_history"])
+        is_continuation = cls._is_household_continuation(
+            user_text=clean,
+            focus_measure_id=focus_measure_id,
+            recent_cited=recent_cited,
+            prev_snap=prev_snap,
+            turn_extracted=turn_extracted,
+            turn_admitted=turn_admitted,
         )
-        temp_admitted, _, _ = admit_household_facts(temp_extracted["raw_history"])
+        if is_continuation and prev_snap is not None:
+            temp_extracted = HouseholdFactExtractor.extract_facts_from_segment(
+                clean, base_facts=prev_snap.facts_json
+            )
+            temp_admitted, _, _ = admit_household_facts(temp_extracted["raw_history"])
+        else:
+            temp_extracted = turn_extracted
+            temp_admitted = turn_admitted
+
         plan = cls._plan_actions(
             user_text=clean,
             focus_measure_id=focus_measure_id,
@@ -717,6 +879,7 @@ class PolicyAdvisorAgent:
         detail_bundle: Optional[dict[str, Any]] = None
         cited_policies: list[dict[str, Any]] = []
         family_groups: list[dict[str, Any]] = []
+        evaluated_group: Optional[dict[str, Any]] = None
         tools_used: list[str] = []
         reranker_mode_used = "HYBRID_RRF_FALLBACK"
         match_task_id: Optional[str] = None
@@ -748,7 +911,7 @@ class PolicyAdvisorAgent:
             if plan["asks_recommend"]:
                 if progress:
                     progress("结合家庭情况匹配政策与核验资格")
-                is_hypothetical = route_intent == "HYPOTHETICAL" or any(kw in clean for kw in ("假设", "如果", "假如", "要是没有"))
+                is_hypothetical = any(kw in clean for kw in ("假设", "如果", "假如", "要是没有"))
                 base_facts = None
                 if is_continuation and prev_snap:
                     base_facts = prev_snap.facts_json
@@ -771,14 +934,11 @@ class PolicyAdvisorAgent:
                     eligibility_facts["pension_insurance_enrolled"] = updated_facts["pension_insurance_enrolled"]
                 if updated_facts.get("confirmed_out_of_province_work") is not None and eligibility_facts.get("confirmed_out_of_province_work") is None:
                     eligibility_facts["confirmed_out_of_province_work"] = updated_facts["confirmed_out_of_province_work"]
+                from app.domain.matching.recommender_service import _derive_categories_from_facts
+
                 updated_facts["need_categories"] = list(dict.fromkeys([
                     *updated_facts["need_categories"],
-                    *(["健康帮扶"] if eligibility_facts.get("has_medical_need") or "因病" in (eligibility_facts.get("poverty_causes") or []) else []),
-                    *(["住房安全保障"] if eligibility_facts.get("has_housing_need") else []),
-                    *(["产业帮扶"] if eligibility_facts.get("has_industry_need") else []),
-                    *(["义务教育保障", "其他教育帮扶"] if eligibility_facts.get("has_student") or "因学" in (eligibility_facts.get("poverty_causes") or []) else []),
-                    *(["就业帮扶"] if eligibility_facts.get("confirmed_out_of_province_work") is True else []),
-                    *(["综合保障"] if eligibility_facts.get("identities") or "因残" in (eligibility_facts.get("poverty_causes") or []) else []),
+                    *_derive_categories_from_facts(eligibility_facts),
                 ]))
                 updated_facts["qualification_facts"] = eligibility_facts
                 updated_facts["qualification_evidence"] = fact_evidence
@@ -837,36 +997,38 @@ class PolicyAdvisorAgent:
                 eval_trace = eval_out.get("pipeline_trace") or {}
                 eval_trace["chat_extract_status"] = extract_trace.get("chat_extract_status")
                 tools_used.append("evaluate_household_aid")
-                family_groups.append(
-                    {
-                        "family_ref_id": "F01",
-                        "family_display_name": "当前咨询家庭",
-                        "extracted_facts_summary": updated_facts.get("summary_text", ""),
-                        "household_facts": search_facts if not is_hypothetical else updated_facts,
-                        "policy_count": len(eval_out["items"]),
-                        "items": eval_out["items"],
-                        "policy_leads": eval_out["policy_leads"],
-                        "pending_questions": eval_out["pending_questions"],
-                        "pipeline_trace": eval_trace,
-                    }
-                )
-                match_task_id = f"MATCH_{uuid.uuid4().hex[:10].upper()}"
-                db.add(
-                    MatchTask(
-                        task_id=match_task_id,
-                        session_id=session_id,
-                        request_id=request_id,
-                        assessment_date=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-                        catalog_revision=1,
-                        reranker_mode=reranker_mode_used,
-                        state="COMPLETED",
-                        result_json={
-                            "match_task_id": match_task_id,
-                            "reranker_mode": reranker_mode_used,
-                            "family_groups": family_groups,
-                        },
+                evaluated_group = {
+                    "family_ref_id": "F01",
+                    "family_display_name": "当前咨询家庭",
+                    "extracted_facts_summary": updated_facts.get("summary_text", ""),
+                    "household_facts": search_facts if not is_hypothetical else updated_facts,
+                    "policy_count": len(eval_out["items"]),
+                    "items": eval_out["items"],
+                    "policy_leads": eval_out["policy_leads"],
+                    "pending_questions": eval_out["pending_questions"],
+                    "coverage_gaps": eval_out.get("coverage_gaps") or [],
+                    "pipeline_trace": eval_trace,
+                }
+                # 仅当存在实际命中的推荐项或待核实线索时才在智能对话末尾渲染「智能帮扶计划推荐表」，避免附带 0 项空表
+                if eval_out["items"] or eval_out["policy_leads"]:
+                    family_groups.append(evaluated_group)
+                    match_task_id = f"MATCH_{uuid.uuid4().hex[:10].upper()}"
+                    db.add(
+                        MatchTask(
+                            task_id=match_task_id,
+                            session_id=session_id,
+                            request_id=request_id,
+                            assessment_date=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                            catalog_revision=1,
+                            reranker_mode=reranker_mode_used,
+                            state="COMPLETED",
+                            result_json={
+                                "match_task_id": match_task_id,
+                                "reranker_mode": reranker_mode_used,
+                                "family_groups": family_groups,
+                            },
+                        )
                     )
-                )
 
                 # 将推荐结果前几项也纳入引用政策，以便下轮追问“第一条怎么申请”
                 combined_rec = [*eval_out["items"], *eval_out["policy_leads"]][:6]
@@ -885,7 +1047,9 @@ class PolicyAdvisorAgent:
                         if mid in cards_by_id and all(c["measure_id"] != mid for c in cited_policies):
                             cited_policies.append(cards_by_id[mid])
 
-            if plan["asks_search"] or (not detail_bundle and not family_groups and not overview):
+            if plan["asks_search"] or (
+                not plan.get("asks_chitchat") and not detail_bundle and not evaluated_group and not overview
+            ):
                 if progress:
                     progress("检索政策全库与原件知识")
                 search_results = await PolicyKnowledgeTools.search_all_policies(
@@ -931,8 +1095,8 @@ class PolicyAdvisorAgent:
                 }
                 for idx, c in enumerate(cited_policies[:6], start=1)
             ]
-        if family_groups:
-            fg = family_groups[0]
+        if evaluated_group:
+            fg = evaluated_group
             evidence_bundle["household_evaluation"] = {
                 "facts_summary": fg["extracted_facts_summary"],
                 "matched_items": [
@@ -957,7 +1121,7 @@ class PolicyAdvisorAgent:
                 ],
                 "pending_questions": fg["pending_questions"],
             }
-        if prev_snap and not family_groups:
+        if prev_snap and not evaluated_group and cls._references_prev_household(clean):
             evidence_bundle["session_household_memory"] = (prev_snap.facts_json or {}).get("summary_text", "")
 
         system_msg = AGENT_SYSTEM_PROMPT
@@ -974,16 +1138,15 @@ class PolicyAdvisorAgent:
         llm_messages: list[dict[str, str]] = [{"role": "system", "content": system_msg}]
         if not (plan["asks_recommend"] and not is_continuation):
             llm_messages.extend(prior_turns[-6:])
-        llm_messages.append(
-            {
-                "role": "user",
-                "content": (
-                    f"用户问题：{clean}\n\n"
-                    f"<database_evidence>\n{evidence_json}\n</database_evidence>\n\n"
-                    "请严格基于以上数据库证据作答，简明列出核心要点与实用建议。"
-                ),
-            }
-        )
+        if plan.get("asks_chitchat") and not evidence_bundle:
+            user_prompt_content = clean
+        else:
+            user_prompt_content = (
+                f"用户问题：{clean}\n\n"
+                f"<database_evidence>\n{evidence_json}\n</database_evidence>\n\n"
+                "请严格基于以上数据库证据作答，简明列出核心要点与实用建议。"
+            )
+        llm_messages.append({"role": "user", "content": user_prompt_content})
 
         if emit_text:
             # 真流式：模型每生成一个片段就推送到页面，同时缓存用于落库。

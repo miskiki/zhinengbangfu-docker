@@ -38,9 +38,8 @@
      npm --prefix frontend run build
      ```
 
-## 三、容器部署同步
+## 三、运行架构与服务同步（方案 A：数据库容器底座 + 本机前后端代码直跑）
 
-- 若工作区改动涉及已通过 Docker Compose（`deploy/docker-compose.yml`）运行的 `api` 或 `frontend` 服务，在全部测试通过并完成 Git 提交后，应同步重建并验证容器健康状态：
-  ```powershell
-  docker compose -f deploy/docker-compose.yml up -d --build --wait api frontend
-  ```
+- 本项目默认采用 **PostgreSQL 容器底座（`aid_match_postgres`，映射 `127.0.0.1:5432`）+ 本机直接运行 `backend`（`uvicorn --reload`）与 `frontend`（`npm run dev`）** 的运行模式，不依赖 `redis`、`api`、`frontend` 容器。
+- 日常修改前后端代码保存后即自动热重载/热更新，**无需每次重建 `api` 或 `frontend` Docker 镜像**。
+- 仅当修改了 `migrations/` 或 `deploy/docker-compose.yml` 中的 `postgres` 配置时，才需核验 `docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --wait postgres` 健康状态。

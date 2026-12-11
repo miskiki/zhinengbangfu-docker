@@ -1,8 +1,16 @@
+"""集中维护政策业务字段注册表，并提供表头/样本值识别与行级自然语言摘要生成。
+
+中文说明：字段注册表是解析、规则编译、导出共用的唯一事实来源；新增业务字段时只改这里，
+其余模块通过规范化键读取，避免各处硬编码表头造成口径漂移。
+"""
 import re
 from typing import Any, Optional
 from unicodedata import normalize
 
+from app.domain.matching.policy_categories import POLICY_CATEGORIES
+
 # 31项标准业务字段注册表（支持异构表头同义词、简称与值特征自动识别）
+# 说明：exact 为表头精确同义词，keywords 为包含式模糊匹配词，两者共同参与列映射打分。
 CANONICAL_BUSINESS_REGISTRY: dict[str, dict[str, Any]] = {
     "year": {
         "label": "年份",
@@ -161,6 +169,7 @@ CANONICAL_BUSINESS_REGISTRY: dict[str, dict[str, Any]] = {
     },
 }
 
+# 说明：命中的列会被标记为忽略并给出原因，避免序号、哈希、备注等辅助列被误当成业务条件。
 # 明确排除的非业务/辅助/溯源元数据列特征
 NON_BUSINESS_PATTERNS: list[tuple[str, str]] = [
     (r"^【补充】", "补充溯源/合表元数据列（仅用于原件出处追溯，不参与业务资格映射）"),
@@ -173,17 +182,21 @@ NON_BUSINESS_PATTERNS: list[tuple[str, str]] = [
 
 class SmartFieldRecognizer:
     """按列标题及样本内容识别政策表业务字段。"""
+    # 说明：本类只做“识别与描述”，不改写原始数据；无法确定的列会降级为扩展业务字段。
 
     @staticmethod
     def _normalize_header(header: str) -> str:
+        """把表头做 NFKC 归一化并去除空白、转小写，消除全角/半角与空格差异。"""
         return re.sub(r"\s+", "", normalize("NFKC", header)).lower()
 
     @classmethod
     def header_candidates(cls, header: str) -> tuple[Optional[str], Optional[str]]:
+        """返回 (精确匹配键, 关键词匹配键)；命中非业务列模式时两者均为 None。"""
         if cls._check_non_business(header):
             return None, None
         normalized = cls._normalize_header(header)
         for key, spec in CANONICAL_BUSINESS_REGISTRY.items():
+            # 精确同义词优先匹配，确保“政策名称”等标准表头不会被模糊规则抢占。
             if any(normalized == cls._normalize_header(alias) for alias in spec["exact"]):
                 return key, None
 
@@ -195,12 +208,14 @@ class SmartFieldRecognizer:
         ]
         best_length = max((length for length, _ in matches), default=0)
         best_keys = {key for length, key in matches if length == best_length}
+        # 多个关键词命中时取最长者；若最长关键词对应多个字段则视为歧义，不返回结果。
         return None, next(iter(best_keys)) if len(best_keys) == 1 else None
 
     @classmethod
     def analyze_columns(
         cls, headers: list[Optional[str]], sample_rows: list[list[Any]]
     ) -> dict[str, Any]:
+        """分析全部列，返回业务列、忽略列及列索引到标准字段的映射，供解析器组装数据。"""
         business_columns: list[dict[str, Any]] = []
         ignored_columns: list[dict[str, Any]] = []
         col_index_to_canonical: dict[int, str] = {}
@@ -221,16 +236,19 @@ class SmartFieldRecognizer:
             if not header or any(candidates[idx]) or cls._check_non_business(header):
                 continue
             values = cls._sample_values(sample_rows, idx)
+            # 对既无表头线索也未被排除的列，尝试用样本值特征推断字段类型。
             key = cls._infer_from_values(values)
             if key and key not in used_canonicals:
                 inferred_columns.setdefault(key, []).append(idx)
         for key, indexes in inferred_columns.items():
+            # 仅当该字段只对应唯一一列时才采用值推断结果，多列同型时无法确定归属。
             if len(indexes) == 1:
                 col_index_to_canonical[indexes[0]] = key
 
         for idx, header in enumerate(clean_headers):
             reason = cls._check_non_business(header) if header else "表头为空白"
             key = col_index_to_canonical.get(idx)
+            # 未映射且整列无样本数据的空白列，同样归入忽略列并注明原因。
             if not reason and not key and not cls._sample_values(sample_rows, idx):
                 reason = "未映射字段且样本数据为空"
             if reason:
@@ -241,6 +259,7 @@ class SmartFieldRecognizer:
             if key:
                 label = CANONICAL_BUSINESS_REGISTRY[key]["label"]
             else:
+                # 无法映射但有数据的列保留为扩展业务字段，避免丢失可能的业务信息。
                 key = f"ext_business_{idx + 1}"
                 label = f"扩展业务字段({header})"
                 col_index_to_canonical[idx] = key
@@ -260,6 +279,7 @@ class SmartFieldRecognizer:
 
     @staticmethod
     def _sample_values(rows: list[list[Any]], index: int) -> list[str]:
+        """抽取某列在样本行中的非空文本值，用于值特征推断与空列判断。"""
         return [
             str(row[index]).strip()
             for row in rows
@@ -268,6 +288,7 @@ class SmartFieldRecognizer:
 
     @classmethod
     def _check_non_business(cls, header: str) -> Optional[str]:
+        """命中非业务列模式时返回忽略原因，否则返回 None。"""
         h_lower = header.lower()
         for pattern, reason in NON_BUSINESS_PATTERNS:
             if re.search(pattern, h_lower):
@@ -276,11 +297,12 @@ class SmartFieldRecognizer:
 
     @staticmethod
     def _infer_from_values(values: list[str]) -> Optional[str]:
+        """依据样本值特征推断字段：要求所有有效样本都符合同一模式，避免误判。"""
         if not values:
             return None
         patterns = {
             "policy_attribute": r"普惠(?:政策)?|倾斜(?:政策)?",
-            "category_1": r"产业帮扶|就业帮扶|健康帮扶|教育帮扶|综合保障|金融帮扶|住房安全|饮水安全",
+            "category_1": "|".join(POLICY_CATEGORIES),
             "target_group": r"(?:防止返贫监测对象|监测对象|脱贫人口|脱贫户|低保对象|低保户|特困人员|残疾人|一般农户)(?:[、，,/ ]+(?:防止返贫监测对象|监测对象|脱贫人口|脱贫户|低保对象|低保户|特困人员|残疾人|一般农户))*",
             "subsidy_standard": r"\d+(?:\.\d+)?\s*元(?:[/／](?:人|户|亩|年|月|次))*",
         }
@@ -290,6 +312,7 @@ class SmartFieldRecognizer:
                 "labor_capacity_type": r"普通劳动力|技能劳动力|弱劳动力(?:或半劳动力)?|半劳动力|丧失劳动力|无劳动力",
                 "poverty_cause_type": r"因(?:病|残|灾|学)致贫|因(?:病|残|灾|学)返贫",
             })
+        # “不限/无限制/全部”这类占位值不参与推断，否则会把自由文本列误判成受枚举约束的字段。
         informative = [value for value in values if value not in ("不限", "无限制", "全部")]
         for key, pattern in patterns.items():
             if informative and all(re.fullmatch(pattern, value) for value in informative):
@@ -311,6 +334,7 @@ class SmartFieldRecognizer:
         """
         将Excel的Sheet + 行号 + 全部原始列（如39列）用清晰的自然语言总结展示，
         解决暂时未挂接第33列外部Word/PDF母文件时的原文溯源可读性问题。
+        补充：把上述要素串成行级自然语言摘要，供复核人员快速了解该行政策的对象、条件与标准。
         """
         policy_name = business_data.get("policy_name") or "未命名政策措施"
         region = (
@@ -329,7 +353,7 @@ class SmartFieldRecognizer:
             ]
             if x
         ]
-        cat_str = " / ".join(cat_parts) if cat_parts else "综合帮扶"
+        cat_str = " / ".join(cat_parts) if cat_parts else ""
         attr = business_data.get("policy_attribute") or "普惠/常规帮扶"
         target = business_data.get("target_group") or "符合条件的帮扶对象"
         cond = business_data.get("eligibility_condition") or "按政策文件规定核验"
@@ -379,6 +403,7 @@ class SmartFieldRecognizer:
             1 for v in raw_all_fields.values() if v is not None and str(v).strip() != ""
         )
 
+        # 摘要固定按“定位—核心政策—对象条件—内容标准”四段输出，便于人工快速核对。
         summary_lines = [
             f"【原件定位】本条目溯源自上传文件《{file_name}》的工作表「{sheet_name}」第 {row_number} 行（原始表共 {total_columns} 列，该行非空单元格 {non_empty_count} 项；系统已自动提取有效业务字段并过滤 {len(ignored_headers)} 项非业务辅助列）。",
             f"【核心政策】该措施为 {year} 年度面向「{region}」实施的《{policy_name}》，归属分类为「{cat_str}」（政策属性：{attr}），依据文件/文号为：{doc_no}。",

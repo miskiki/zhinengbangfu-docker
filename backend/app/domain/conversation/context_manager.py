@@ -1,3 +1,5 @@
+"""会话上下文预算管理：Token 估算、历史压缩淘汰、过期会话清理与提示词历史组装。"""
+
 from datetime import datetime, timedelta, timezone
 import json
 import uuid
@@ -33,6 +35,7 @@ class ContextBudgetManager:
 
     @staticmethod
     def estimate_tokens(text: str) -> int:
+        """粗略估算文本 Token 数：按字符数乘系数并加固定开销，空串返回 0。"""
         if not text:
             return 0
         return int(len(text) * 1.15) + 16
@@ -44,6 +47,7 @@ class ContextBudgetManager:
         evicted_messages: list[ConversationMessage],
         previous_summary: str = "",
     ) -> str:
+        """把旧摘要与最近被淘汰的几条消息压缩成一条短摘要，长度受 MAX_SUMMARY_CHARS 限制。"""
         snippets: list[str] = []
         if previous_summary:
             snippets.append(previous_summary[:220])
@@ -64,6 +68,7 @@ class ContextBudgetManager:
         session_id: str,
         latest_summary_text: str = "",
     ) -> int:
+        """重新统计会话当前占用的 Token：含摘要、消息正文、结构化引用与当前家庭快照。"""
         msgs = (
             await db.execute(
                 select(ConversationMessage).where(ConversationMessage.session_id == session_id)
@@ -104,6 +109,7 @@ class ContextBudgetManager:
         *,
         force: bool = False,
     ) -> dict[str, Any]:
+        """计算上下文占用，达到阈值或强制整理时执行压缩淘汰，返回预算与压缩结果字典。"""
         # 读取当前配置的上下文窗口参数
         res = await db.execute(select(ModelProfile).where(ModelProfile.role == "memory"))
         mem_profile = res.scalar_one_or_none()
@@ -123,6 +129,7 @@ class ContextBudgetManager:
 
         should_prune = force or projected_used >= int(limit * (threshold_pct / 100.0))
         if should_prune:
+            # 强制整理时保留更少消息，尽量释放空间
             retain_msgs = cls.RETAIN_RECENT_ON_FORCE if force else cls.RETAIN_RECENT_MESSAGES
             messages = (
                 await db.execute(
@@ -145,6 +152,7 @@ class ContextBudgetManager:
 
             evict_msgs: list[ConversationMessage] = []
             if len(messages) > retain_msgs:
+                # 只淘汰超出保留窗口的旧消息，保留最近若干轮保证对话连贯
                 evict_msgs = messages[:-retain_msgs]
                 evict_ids = [m.message_id for m in evict_msgs]
                 await db.execute(
@@ -180,6 +188,7 @@ class ContextBudgetManager:
                 )
             ).scalars().all()
             if len(task_ids) > cls.RETAIN_MAX_MATCH_TASKS:
+                # 仅保留最近若干次匹配任务，其余按创建时间倒序截断后物理删除
                 drop_task_ids = task_ids[cls.RETAIN_MAX_MATCH_TASKS :]
                 await db.execute(
                     delete(MatchTask).where(MatchTask.task_id.in_(drop_task_ids))
@@ -234,6 +243,7 @@ class ContextBudgetManager:
                 db, conversation.session_id, digest
             )
             conversation.compress_count = new_version
+            # 压缩后按重算值与压缩前占用的一定比例取较小值，避免估算偏高导致持续触发压缩
             conversation.token_used = min(recalculated, max(420, int(projected_used * 0.52)))
             projected_used = conversation.token_used
             summary_status = "COMPRESSED"
@@ -280,9 +290,11 @@ class ContextBudgetManager:
         stale_ids: list[str] = []
         for idx, conv in enumerate(all_convs):
             if exclude_session_id and conv.session_id == exclude_session_id:
+                # 当前活跃会话不参与清理，防止正在使用的上下文被删除
                 continue
             updated = conv.updated_at
             if updated and updated.tzinfo is None:
+                # 数据库可能返回不带时区的时间，统一按 UTC 补齐后再比较，避免时区错误
                 updated = updated.replace(tzinfo=timezone.utc)
             expires = conv.expires_at
             if expires and expires.tzinfo is None:
@@ -340,6 +352,7 @@ class ContextBudgetManager:
         for m in msgs:
             t = cls.estimate_tokens(m.text or "")
             if used + t > max_tokens and history_turns:
+                # 超出预算即停止向前追溯，但至少保留一条消息保证上下文非空
                 break
             used += t
             history_turns.append({

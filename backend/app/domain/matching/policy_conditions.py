@@ -1,4 +1,7 @@
-"""Qualification fields shared by policy compilation and matching."""
+"""Qualification fields shared by policy compilation and matching.
+
+政策编译与匹配共用的资格条件字段定义，以及从原文中抽取家庭/成员事实的规则函数。
+"""
 
 import re
 
@@ -80,7 +83,11 @@ ADDITIONAL_PERSON_FACTS = {
 
 
 def is_non_employee_insurance_member(member: dict | None, family_facts: dict | None = None) -> bool:
-    """Return True when a member's labor/employment profile rules out unit employee insurance absent explicit evidence."""
+    """Return True when a member's labor/employment profile rules out unit employee insurance absent explicit evidence.
+
+    中文说明：当成员缺乏职工医保/职工养老的明确证据，且其劳动能力、就业状态或年龄明显不符合
+    单位职工特征时返回 True，用于把“职工医保/职工养老”类条件判为不成立而非未知。
+    """
     if not member:
         return False
     if (
@@ -90,7 +97,10 @@ def is_non_employee_insurance_member(member: dict | None, family_facts: dict | N
         or member.get("receiving_unemployment_benefit") is True
     ):
         return False
-    if (family_facts or {}).get("high_retirement_pension") is True and (member.get("age") or 0) >= 50:
+    # 已按月领取养老金的到龄人员，可能是职工养老/职工医保退休人员；在无明确险种证据时
+    # 不臆断为“非职工”。这里用【年龄+领取事实】这一结构化信号，
+    # 取代原先按“整户养老金合计≥18000”推断的做法（该阈值口径错误且无制度依据，已停用）。
+    if (member.get("age") or 0) >= 60 and member.get("receives_pension") is True:
         return False
     labor = member.get("labor_capacity") or ""
     work_channel = member.get("work_channel") or ""
@@ -119,6 +129,11 @@ def is_non_employee_insurance_member(member: dict | None, family_facts: dict | N
 
 
 def evaluate_policy_fact(condition, family_facts, member):
+    """按条件字段取值并判定 TRUE/FALSE/UNKNOWN，返回 (判定结果, 命中说明, 缺失问题)。
+
+    入参 condition 形如 {"field": "person.age", "op": "GTE", "min": 16}；
+    field 前缀决定从家庭事实还是成员事实取值，未知字段或运算符直接抛 ValueError。
+    """
     field = condition["field"]
     scope, _, key = field.partition(".")
     definitions = FAMILY_POLICY_FACTS if scope == "family" else {**POLICY_FACTS, **ADDITIONAL_PERSON_FACTS}
@@ -128,11 +143,13 @@ def evaluate_policy_fact(condition, family_facts, member):
     facts = family_facts if scope == "family" else (member or {})
     value = facts.get(key)
     if key == "receives_dibao" and value is None:
+        # 整户被认定为低保对象时，默认每位成员都享受；若已标注为“仅个别成员”则不据此推断
         if "低保对象" in (family_facts.get("identities") or []) and "低保对象" not in (family_facts.get("member_only_identities") or []):
             value = True
         elif family_facts.get("household_dibao_absent") is True:
             value = False
     if key == "receives_tek" and value is None:
+        # 特困供养与低保同理：整户身份可上推到个人，但普通劳动力/在校/已就业等明确情形可反证不成立
         if "特困人员" in (family_facts.get("identities") or []) and "特困人员" not in (family_facts.get("member_only_identities") or []):
             value = True
         elif (
@@ -145,6 +162,7 @@ def evaluate_policy_fact(condition, family_facts, member):
     if key == "jiangxi_hukou" and value is None:
         value = family_facts.get("household_jiangxi_hukou")
     if key == "pension_contribution_phase":
+        # 已领取养老金、在校生或未满 16 岁不可能处于缴费阶段；其余按“未领取/未满 60 岁”推定仍在缴费
         receiving = facts.get("receives_pension")
         if receiving is True or facts.get("is_student") is True or (facts.get("age") is not None and facts["age"] < 16):
             return "FALSE", "", ""
@@ -204,6 +222,7 @@ def evaluate_policy_fact(condition, family_facts, member):
     if value is None:
         if key == "out_of_province_work_months":
             req_min = condition.get("min", 3)
+            # 已确认省外务工但缺时长时只问时长；连是否省外务工都不确定时问完整条件
             if facts.get("confirmed_out_of_province_work") is True:
                 return "UNKNOWN", "", f"省外稳定务工时长是否已满{req_min}个月"
             return "UNKNOWN", "", f"是否在省外稳定务工且时长满{req_min}个月"
@@ -232,7 +251,11 @@ def evaluate_policy_fact(condition, family_facts, member):
 
 
 def extract_policy_member_facts(text: str) -> dict:
-    """Read explicit evidence from a clause already attributed to one member."""
+    """Read explicit evidence from a clause already attributed to one member.
+
+    中文说明：从已归属到某位成员的条款原文中抽取务工时长、孕产、就学、参保等可判定事实；
+    先复用通用成员证据抽取，再补充省外务工月数与养老金缴费阶段等专项判断。
+    """
     results = extract_member_evidence(text)
     work_duration = re.search(
         r"(?:(?:省外|外省|外地)(?:稳定)?(?:务工|打工|就业)|务工(?:就业)?地点(?:为|[：:])\s*(?:省外|外省|外地)[^。；;\n]{0,18}?(?:连续|累计|稳定)?(?:务工|打工|就业))\s*(?:已满|已连续|连续|已|满|超过|达)?\s*(\d+)\s*(个月|月|年)",
@@ -338,11 +361,13 @@ _HUKOU_ADDRESS = re.compile(
 
 
 def extract_jiangxi_hukou(text: str) -> bool | None:
+    """判断原文是否表明本人为江西户籍：明确是返回 True，明确不是返回 False，无法判定返回 None。"""
     if re.search(r"非江西(?:省)?户籍|没有江西(?:省)?户籍|未取得江西(?:省)?户籍", text):
         return False
     if re.search(r"江西(?:省)?户籍", text):
         return True
     match = _HUKOU_ADDRESS.search(text)
+    # 出现“曾/原先/计划”等修饰说明该户籍描述并非当前状态，不能据此下结论
     if not match or re.search(r"曾|原先|原户籍|计划|准备|打算|是否", text[:match.start()]):
         return None
     address = match[1].strip()
@@ -356,14 +381,20 @@ def extract_jiangxi_hukou(text: str) -> bool | None:
 
 
 def reconcile_household_hukou(facts: dict) -> str | None:
+    """校验整户户籍与成员户籍是否自洽：冲突时删除整户结论并返回提示语，自洽则补全整户结论。
+
+    返回 None 表示无需提示；返回字符串表示需要向用户展示的核对提醒。
+    """
     known = {m["jiangxi_hukou"] for m in facts.get("members", []) if m.get("jiangxi_hukou") is not None}
     household = facts.get("household_jiangxi_hukou")
     same_register = facts.get("same_household_register") is True
     if (household is not None and (not household) in known) or (same_register and len(known) > 1):
+        # 整户结论与成员记录相反（或同户口簿却出现两种户籍结论）时，宁可置为未知也不保留错误结论
         facts.pop("household_jiangxi_hukou", None)
         return "整户户籍与成员户籍记录不一致，请核对当前户口簿登记。"
     if household is None and same_register:
         if known:
+            # 同一户口簿前提下，成员户籍一致即可上推为整户结论
             facts["household_jiangxi_hukou"] = next(iter(known))
         elif region_verdict(facts.get("region"), ["江西省"]) == "TRUE":
             facts["household_jiangxi_hukou"] = True
@@ -371,6 +402,10 @@ def reconcile_household_hukou(facts: dict) -> str | None:
 
 
 def extract_member_evidence(text: str) -> dict:
+    """逐句抽取单个成员的就业、参保、残疾、低保、技能鉴定等证据，返回事实字典。
+
+    会跳过含“是否/计划/曾经”等不确定语气的分句，避免把假设或历史描述当作当前事实。
+    """
     facts = {}
     for clause in re.split(r"[，,。；;\n]", text):
         if re.search(r"是否|能否|计划|打算|准备|可能|如果|原为|曾为|此前|原先", clause):
@@ -485,7 +520,11 @@ _COUNT_INSURED = re.compile(
 
 
 def apply_household_medicare(members: list[dict], texts: list[str], household_size: int | None) -> tuple[dict, list[str]]:
-    """Infer coverage by count. Keep demographic scheme hints out of eligibility facts."""
+    """Infer coverage by count. Keep demographic scheme hints out of eligibility facts.
+
+    中文说明：按“X 人已参加居民医保”等整户统计口径反推各成员参保状态，返回 (统计摘要, 需人工核对的问题列表)。
+    仅当统计口径唯一且与家庭人数自洽时才回填成员事实，否则只生成核对问题、不臆断。
+    """
     counts = set()
     for text in texts:
         for line in text.splitlines():
@@ -510,12 +549,14 @@ def apply_household_medicare(members: list[dict], texts: list[str], household_si
         scope, insured, uninsured = counts.pop()
         summary = {"scope": scope, "enrolled": insured, "total": household_size}
         has_deceased_in_text = any(re.search(r"(?:^|[，,。；;\s])(?:已)?死亡(?:[，,。；;\s]|$)", t) for t in texts)
+        # 原文提到有人死亡时，成员列表可能已剔除逝者，此时以实际成员数作为可比口径，避免误报人数不一致
         effective_total = len(members) if (has_deceased_in_text and len(members) == insured) else household_size
         if household_size and not has_deceased_in_text and (insured > household_size or (uninsured is not None and insured + uninsured != household_size)):
             questions.append("医保统计人数与家庭人数不一致，请核对同一统计口径和时期。")
         elif effective_total and len(members) == effective_total:
             field = "medicare_enrolled" if scope == "basic" else "resident_medicare"
             values = [
+                # 居民医保统计下，已明确参加职工医保或明确未参保的成员不应再按居民医保计入
                 False if scope == "resident" and member.get(field) is None and (
                     member.get("medicare_enrolled") is False or member.get("employee_medicare") is True
                 ) else member.get(field)
@@ -588,6 +629,7 @@ def apply_household_medicare(members: list[dict], texts: list[str], household_si
 
 
 def extract_policy_family_facts(text: str) -> dict:
+    """抽取整户层面的政策事实（低保/特困整户缺失、户籍、住房套数与危房等级等），返回事实字典。"""
     results = {}
     if re.search(r"(?:全家|全户|整户|家庭成员均)\s*(?:均|都)?\s*(?:未享受低保|不享受低保|未纳入低保|没有低保对象|无人享受低保)", text):
         results["household_dibao_absent"] = True
@@ -639,7 +681,16 @@ def extract_policy_family_facts(text: str) -> dict:
         results["disaster_housing_damage"] = False
     elif re.search(r"因(?:灾|洪水|洪灾|暴雨).{0,10}(?:住房|房屋).{0,8}(?:倒塌|损坏)", text):
         results["disaster_housing_damage"] = True
-    retire_m = re.search(r"(?:养老金或离退休金|养老保险金|养老金|离退休金|退休金)\s*[：:]?\s*(\d+(?:\.\d+)?)\s*元", text)
-    if retire_m and float(retire_m[1]) >= 18000:
-        results["high_retirement_pension"] = True
+    # 【已停用】high_retirement_pension 阈值判定。
+    # 停用原因：原规则用“整户养老金合计 ≥ 18000 元/年”推断“该户有企业/单位离退休人员”，
+    # 存在三重缺陷（真实 222 户回归验证）：
+    #   1. 口径错误：判的是整户合计，却用于推断单个成员，8 户被误伤
+    #      （如户总额 19617 元/两位老人，人均仅 9808 元，属正常城乡居民养老水平）；
+    #   2. 阈值无制度依据：18000 元/年 = 1500 元/月，恰好落在江西城乡居民养老
+    #      （约 133-225 元/月）与职工养老（约 2500-4000 元/月）之间的模糊地带；
+    #   3. 文本无可用证据：档案中“职工”仅出现在“城乡居民医疗保险（含职工医保）”模板句，
+    #      “离退休”仅出现在收入字段名“养老金或离退休金”，
+    #      真正可判定职工养老的表述（退休职工/机关事业国企退休等）出现 0 户。
+    # 结论：任何基于金额或关键词的职工养老推断都会误判。若后续需要区分养老险种，
+    # 应由数据源提供显式字段（pension_scheme_type）或交由 LLM 结合原文语境判断。
     return results

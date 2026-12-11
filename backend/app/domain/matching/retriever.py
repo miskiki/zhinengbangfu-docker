@@ -1,3 +1,5 @@
+"""政策候选检索模块：先做属地与有效期硬过滤，再融合向量、关键词与规则直通三路召回并去重合并。"""
+
 import asyncio
 import json
 import logging
@@ -26,6 +28,7 @@ from app.infrastructure.db.models import (
 from app.infrastructure.models.gateway import ModelGateway, embedding_index_key
 from app.infrastructure.models.scheduler import ExecutionBudget, ModelScheduler
 from app.domain.policy.parser import fast_chinese_tokens, compute_local_feature_vector
+from app.domain.matching.policy_categories import normalize_category
 from app.domain.matching.policy_taxonomy import compute_benefit_family_key
 from app.domain.matching.recommendations import has_substantive_evidence
 from app.domain.matching.rule_engine import DeterministicRuleEngine
@@ -87,6 +90,7 @@ DOMAIN_SYNONYM_GROUPS: list[tuple[set[str], list[str], str]] = [
 
 
 def cosine_sim(a: list[float], b: list[float]) -> float:
+    """计算两个等长向量的余弦相似度；任一向为空、长度不一致或模长近零时返回 0.0。"""
     if not a or not b or len(a) != len(b):
         return 0.0
     dot = sum(x * y for x, y in zip(a, b))
@@ -107,6 +111,7 @@ class HybridPolicyRetriever:
 
     @staticmethod
     def build_query_text(family_facts: dict[str, Any], raw_query_text: str) -> str:
+        """拼接原始诉求、家庭摘要与检索线索，生成统一的整户查询文本（去除空片段后返回）。"""
         clues = family_facts.get("retrieval_clues") or {}
         clue_parts = [
             " ".join(clues.get("ambiguous_identities") or []),
@@ -154,11 +159,15 @@ class HybridPolicyRetriever:
 
     @classmethod
     def invalidate_cache(cls) -> None:
-        """Clear in-memory policy catalog and vector snapshot cache."""
+        """Clear in-memory policy catalog and vector snapshot cache.
+
+        清空进程内政策目录与向量快照缓存，供政策数据变更后强制重新加载。
+        """
         cls._SNAPSHOT_CACHE.clear()
 
     @classmethod
     async def load_snapshot(cls, db: AsyncSession) -> dict[str, Any]:
+        """加载政策目录快照，命中指纹缓存时直接复用，否则加锁重建并返回快照字典。"""
         profiles = await ModelGateway.get_profiles(db)
         emb_profile = profiles.get("embedding")
         idx_key = embedding_index_key(emb_profile) if emb_profile else ""
@@ -228,6 +237,7 @@ class HybridPolicyRetriever:
         loop = asyncio.get_running_loop()
         if not hasattr(cls, "_SNAPSHOT_LOAD_LOCKS"):
             cls._SNAPSHOT_LOAD_LOCKS = WeakKeyDictionary()
+        # 每个事件循环独立持锁：锁绑定 loop，跨 loop 复用会抛异常，故用弱引用字典按 loop 隔离
         snap_lock = cls._SNAPSHOT_LOAD_LOCKS.get(loop)
         if snap_lock is None:
             snap_lock = asyncio.Lock()
@@ -259,6 +269,7 @@ class HybridPolicyRetriever:
         profiles: dict[str, Any],
         emb_profile: Any,
     ) -> dict[str, Any]:
+        """在已加锁的前提下重建全量政策快照：加载版本、规则、来源与向量，并预计算检索所需元数据。"""
         raw_sess = getattr(db, "_session", db)
         stmt = (
             select(PolicyMeasureVersion, PolicyMeasure, PolicyRuleVersion)
@@ -276,6 +287,7 @@ class HybridPolicyRetriever:
 
         for offset in range(0, len(version_ids), 500):
             batch = version_ids[offset:offset + 500]
+            # 分批 IN 查询，避免 SQLite/SQL Server 参数个数上限导致整条 SQL 失败
             chunks = await db.execute(select(PolicyChunk).where(PolicyChunk.version_id.in_(batch)))
             chunk_by_ver.update((chunk.version_id, chunk) for chunk in chunks.scalars())
             sources = await db.execute(
@@ -408,6 +420,7 @@ class HybridPolicyRetriever:
 
             expunge_fn = getattr(raw_sess, "expunge", None)
             if callable(expunge_fn):
+                # 逐个对象尝试脱管：个别对象可能已不在 session 中，忽略异常继续处理其余对象
                 for obj in (pmv, pm, prv, chunk):
                     if obj is not None:
                         try:
@@ -416,6 +429,7 @@ class HybridPolicyRetriever:
                             pass
 
         def _build_norm_matrix(vecs: list[list[float]]):
+            """把向量列表堆成二维 float32 矩阵并按行 L2 单位化；无 numpy、空列表或维度不齐时返回 None。"""
             if np is None or not vecs:
                 return None
             dim = len(vecs[0])
@@ -481,6 +495,7 @@ class HybridPolicyRetriever:
         retrieval_mode: str = "hybrid",
         budget: Optional[ExecutionBudget] = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """执行三路混合召回：属地与有效期过滤后融合向量、关键词、规则直通候选，返回按待遇族去重的候选列表与检索元信息。"""
         started = perf_counter()
         if progress:
             progress("按家庭属地检索政策候选")
@@ -530,6 +545,7 @@ class HybridPolicyRetriever:
             and (survey_profile.get("directives") or {}).get("suppress_planting")
             and not (survey_profile.get("directives") or {}).get("supplement_breeding")
         ):
+            # 调研显示发展意愿弱化种植且无养殖补充需求时，撤销产业帮扶类目，避免硬推种植政策
             inferred_categories.discard("产业帮扶")
 
         enriched_query = (combined_query + " " + " ".join(expanded_terms)).strip()
@@ -587,10 +603,12 @@ class HybridPolicyRetriever:
                     and bool(issue_reg)
                     and normalize_scope(issue_reg) == norm_family_region
                 )
+                # 同县但家庭未填乡镇、政策又带乡镇级限制时先放行（记为待核验），避免误杀本县可享政策
                 if scope == "TRUE" or (scope == "UNKNOWN" and province) or same_county_town_pending:
                     filtered_rows.append((pmv, pm, prv))
                     scope_by_version[pmv.version_id] = scope
             if isinstance(region_cache, dict) and len(region_cache) < 256:
+                # 缓存上限 256 组属地，防止长驻进程里按户无限累积
                 region_cache[cache_reg_key] = (filtered_rows, scope_by_version)
 
         # 2. 在线向量主召回前移：在属地+有效期内，按家庭整体及分项帮扶需求计算向量相似度（取 Max-Sim）
@@ -671,9 +689,22 @@ class HybridPolicyRetriever:
         enable_keyword = retrieval_mode in ("vector_keyword", "hybrid")
         enable_rule_direct = retrieval_mode == "hybrid"
 
-        fam_causes = set(family_facts.get("poverty_causes") or [])
+        from app.domain.matching.policy_semantics import causes_profiled_for, load_profile_map
+        from app.domain.matching.poverty_causes import normalize_poverty_cause_list
+
+        fam_causes = set(normalize_poverty_cause_list(family_facts.get("poverty_causes") or []))
         fam_health = set(family_facts.get("health_tags") or [])
         long_query_tokens = [t for t in query_tokens if len(t) >= 2] if enable_keyword else []
+
+        # 批量加载候选政策版本的语义画像，用于检索打分加权（避免 N+1 查询）
+        _ret_profile_map: dict[str, dict[str, Any]] = {}
+        if db is not None and fam_causes and filtered_rows:
+            _ret_vids = [pmv.version_id for pmv, _, _ in filtered_rows if getattr(pmv, "version_id", None)]
+            if _ret_vids:
+                try:
+                    _ret_profile_map = await load_profile_map(db, version_ids=_ret_vids)
+                except Exception:
+                    _ret_profile_map = {}
 
         for pmv, pm, prv in filtered_rows:
             ver_id = pmv.version_id
@@ -710,10 +741,19 @@ class HybridPolicyRetriever:
             elif "全省" in reg_txt:
                 struct_score += 2.0
 
-            if pm.category_1 in inferred_categories or any(c in pm.category_1 for c in inferred_categories):
+            # 分类匹配必须先归一化再精确比较，避免"教育帮扶"命中"其他教育帮扶"这类模糊误判
+            if normalize_category(pm.category_1) in inferred_categories:
                 struct_score += 3.2
             if pm.category_2 and any(c in pm.category_2 for c in expanded_terms):
                 struct_score += 2.0
+            # 三级分类是更细的品种/子类特征，命中时额外加分（省级政策无三级分类则跳过）
+            if pm.category_3 and any(c in pm.category_3 for c in expanded_terms):
+                struct_score += 1.2
+            # 语义画像命中家庭致贫原因时加分（画像缺失则不加分，不影响原有逻辑）
+            _profile = _ret_profile_map.get(ver_id) or getattr(pm, "_cause_profile", None)
+            if _profile and fam_causes:
+                if any(causes_profiled_for(_profile, c) for c in fam_causes):
+                    struct_score += 2.5
 
             dim_tags = pmv.dimension_tags or {}
             pol_causes = str(dim_tags.get("poverty_cause_type") or "")
@@ -742,6 +782,7 @@ class HybridPolicyRetriever:
                 overlap = len(query_tokens & doc_tokens)
                 cat2 = pm.category_2 or ""
                 cat3 = pm.category_3 or ""
+                # 只统计长度≥2 的查询词命中标题/二三级分类，避免单字词造成大面积噪声加分
                 title_hits = sum(
                     1
                     for t in long_query_tokens
@@ -766,6 +807,7 @@ class HybridPolicyRetriever:
                 online_vec_score = None
 
             if online_vec_score is not None and online_full_coverage:
+                # 在线索引已全覆盖时无需再算本地向量分，直接置 0 以节省逐条余弦计算
                 local_vec_score = 0.0
             else:
                 if local_query_vec is None:
@@ -840,6 +882,7 @@ class HybridPolicyRetriever:
                 )
             duplicate = identical_policies.get(fingerprint)
             if duplicate is not None and item["pm"].measure_id != focus_measure_id:
+                # 同指纹视为同一条政策：只合并来源引用，保留已排在前面的代表项；点名政策除外
                 duplicate["source_ref_ids"] = list(dict.fromkeys([*duplicate["source_ref_ids"], *item["source_ref_ids"]]))
                 duplicate["source_documents"] = list(dict.fromkeys([*duplicate["source_documents"], *item["source_documents"]]))
                 continue
@@ -863,6 +906,7 @@ class HybridPolicyRetriever:
 
         k_rrf = 20.0
         for item in dedup_pool:
+            # 权重按召回通道是否可用动态给分：在线向量权重最高，纯本地向量降权，避免三路失效时分数失真
             w_vec = 1.45 if item["online_vec_score"] is not None else 0.90
             w_kw = 1.15 if enable_keyword else 0.0
             w_struct = 1.30 if enable_rule_direct else 0.0
@@ -891,6 +935,7 @@ class HybridPolicyRetriever:
         for item in vec_sorted:
             if len(vector_families) >= vec_limit:
                 break
+            # 前 12 个待遇族允许低分兜底，之后仅保留相似度有实质意义的条目，避免尾部噪声挤占名额
             if item["online_vec_score"] is not None and item["online_vec_score"] <= 0.05 and len(vector_families) >= 12:
                 continue
             if item["online_vec_score"] is None and item["local_vec_score"] <= 0.0 and len(vector_families) >= 10:
@@ -917,6 +962,7 @@ class HybridPolicyRetriever:
             for item in struct_sorted:
                 if len(rule_families) >= 24:
                     break
+                # 结构化分降序，一旦出现 0 分即可整体截断，后续条目不可能再入选
                 if item["struct_score"] <= 0:
                     break
                 rule_families.add(item["benefit_key"])
@@ -930,6 +976,7 @@ class HybridPolicyRetriever:
                 is_survey_supp = bool(item.get("survey_tag") and str(item["survey_tag"]).startswith("SUPPLEMENT_"))
                 is_direct_core = False
                 if item["region_verdict"] == "TRUE" and prv and prv.status == "APPROVED":
+                    # 仅属地确认为本县且规则已审核时预跑一次判定，结果缓存给后续资格核验复用
                     verdict = DeterministicRuleEngine.evaluate_measure(
                         rule_json=item["qualification_rule"], approval_state=prv.status, family_facts=qualification_facts,
                     )
@@ -954,6 +1001,7 @@ class HybridPolicyRetriever:
                 if src not in sources_by_key[bk]:
                     sources_by_key[bk].append(src)
             if bk not in merged_by_key:
+                # 每个待遇族只保留融合分最高的版本作为主展示项，其余版本转入 regional_versions 对照
                 merged_by_key[bk] = item
 
         results = list(merged_by_key.values())

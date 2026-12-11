@@ -77,17 +77,21 @@ docker compose \
 - 若服务器使用非 80/5173 端口，请在 `deploy/.env` 中修改 `FRONTEND_PORT` 与 `API_PORT`，并放行对应防火墙端口。
 - 前端 Nginx 已通过 `/api/`、`/health` 反向代理到 `api:8000`，无需额外配置跨域。
 
-## Windows 部署
+## Windows 运行（推荐方案 A：PostgreSQL 容器底座 + 本机前后端热重载）
+
+Windows 下默认仅在 Docker 中运行 `postgres`（`aid_match_postgres`，映射 `127.0.0.1:5432`），`backend`（FastAPI `--reload`）与 `frontend`（Vite HMR）直接在本机以源码方式运行，修改代码保存即自动热生效，无需重建 `api` / `frontend` 容器：
 
 ```powershell
-# 方式一：本地开发
+# 一键拉起 postgres 容器 + 本机后端(8010) + 本机前端(5173)
+.\一键启动.cmd
+# 或
 .\start_dev.ps1
 
-# 方式二：Docker（双击或在终端执行）
-.\一键启动.cmd
+# 一键停止本机前后端进程与 postgres 容器（数据库卷与原件保留）
+.\一键关闭.cmd
 ```
 
-Windows 下直接使用 `docker compose -f deploy/docker-compose.yml up -d --build --wait` 即可，默认政策目录为 `政策文件/`。
+如需在 Windows 下启用全量四容器打包模式，可执行 `docker compose -f deploy/docker-compose.yml --env-file deploy/.env --profile docker-app up -d --build --wait`。
 
 ## 环境变量
 
@@ -109,7 +113,7 @@ Windows 下直接使用 `docker compose -f deploy/docker-compose.yml up -d --bui
 # 后端
 cd backend
 pip install -r requirements.txt
-python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+python -m uvicorn app.main:app --host 0.0.0.0 --port 8010 --reload
 
 # 前端
 cd frontend

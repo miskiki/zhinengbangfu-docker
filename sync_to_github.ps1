@@ -13,8 +13,8 @@ try {
     git -c http.sslBackend=openssl clone --depth 1 --branch main $remote $temp 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $temp)) { throw '无法克隆云端仓库，请检查网络或 GitHub 登录状态。' }
 
-    $excludeDirs = @('.git', 'node_modules', '__pycache__', '.pytest_cache', 'dist', '.venv', 'venv', '.worktrees', '政策文件')
-    robocopy $root $temp /MIR /NFL /NDL /NJH /NJS /XD $excludeDirs | Out-Null
+    $excludeDirs = @('.git', 'node_modules', '__pycache__', '.pytest_cache', 'dist', '.venv', 'venv', '.worktrees', '.superpowers', '政策文件', (Join-Path $root 'backend\storage'))
+    robocopy $root $temp /MIR /R:1 /W:1 /NFL /NDL /NJH /NJS /XD $excludeDirs | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "文件复制失败（robocopy 退出码 $LASTEXITCODE）。" }
     Remove-Item (Join-Path $temp 'deploy\.env') -Force -ErrorAction SilentlyContinue
 

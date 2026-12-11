@@ -1,3 +1,8 @@
+"""多格式政策文件解析入口，负责表头识别、字段映射、行级摘要与规则 DSL 组装。
+
+中文说明：解析器必须对异构表格（不同列数、不同表头）保持鲁棒——识别不到业务列时降级为
+“整表语义识别”，单个文件解析失败不影响同批其他文件。
+"""
 import csv
 import hashlib
 import io
@@ -15,6 +20,7 @@ from app.domain.policy.rule_builder import AutoRuleBuilder
 
 def fast_chinese_tokens(text: str) -> list[str]:
     """高速中文词汇与二元语法切分，支持万级政策行秒级向量化与关键词索引"""
+    # 输入整段文本，输出分词列表；长词截前4字再按2字步长补二元组，兼顾速度与召回。
     words = re.findall(r"[\u4e00-\u9fa5]{2,8}|[a-zA-Z0-9]+", text)
     tokens: list[str] = []
     for w in words:
@@ -23,6 +29,7 @@ def fast_chinese_tokens(text: str) -> list[str]:
         else:
             tokens.append(w[:4])
             for i in range(0, len(w) - 1, 2):
+                # 超长词先取前4字作主词，再按2字滑窗补二元组，避免长句被整体当成一个词。
                 tokens.append(w[i : i + 2])
     return tokens
 
@@ -33,16 +40,20 @@ def compute_local_feature_vector(text: str, dim: int = 64) -> list[float]:
     当外部Embedding服务尚未配置或离线时，作为本地向量检索兜底，
     确保pgvector/余弦相似度通路始终可用，且支持万行Excel秒级导入。
     """
+    # 同一文本恒得同一向量，不依赖外部服务；空文本返回全零向量，避免除零。
     vec = [0.0] * dim
     tokens = fast_chinese_tokens(text)
+    # 无有效词元时直接返回零向量，后续余弦相似度计算会按无特征处理。
     if not tokens:
         return vec
     for tok in tokens:
         h = zlib_hash(tok)
         idx = h % dim
+        # 用哈希的次低位决定符号，让不同词元落到同一维度时能相互抵消而不是简单叠加。
         sign = 1.0 if ((h >> 8) & 1) == 0 else -1.0
         weight = 1.6 if len(tok) >= 2 else 0.8
         vec[idx] += sign * weight
+    # L2 归一化后各维度落在[-1,1]，便于直接做余弦相似度比较。
     norm = math.sqrt(sum(v * v for v in vec))
     if norm > 1e-8:
         vec = [round(v / norm, 4) for v in vec]
@@ -50,6 +61,7 @@ def compute_local_feature_vector(text: str, dim: int = 64) -> list[float]:
 
 
 def zlib_hash(s: str) -> int:
+    """计算字符串的 FNV-1a 32位哈希，作为本地特征向量的稳定散列函数。"""
     h = 2166136261
     for ch in s:
         h = ((h ^ ord(ch)) * 16777619) & 0xFFFFFFFF
@@ -57,8 +69,10 @@ def zlib_hash(s: str) -> int:
 
 
 def sanitize_untrusted_text(val: Any) -> str:
+    """清洗外部文本：空值转空串，并屏蔽疑似提示词注入的指令片段。"""
     if val is None:
         return ""
+    # 统一空值口径：None 及字符串形式的空值都归一为空串，避免下游出现"None"字样。
     s = str(val).strip()
     if s in ("None", "null", "nan", "NaN"):
         return ""
@@ -88,7 +102,9 @@ class HeterogeneousPolicyParser:
         file_id: str,
         max_rows_limit: int = 10000,
     ) -> dict[str, Any]:
+        """按扩展名分发到对应解析器，统一返回 items、字段映射报告与统计计数。"""
         ext = file_path.suffix.lower()
+        # 按扩展名分发到对应解析器；未知扩展名一律按纯文本处理。
         if ext in (".xlsx", ".xlsm"):
             return cls._parse_xlsx(file_path, file_name, file_id, max_rows_limit)
         elif ext == ".csv":
@@ -102,7 +118,9 @@ class HeterogeneousPolicyParser:
 
     @staticmethod
     def _detect_headers(rows_preview: list[tuple[Any, ...]]) -> tuple[int, list[str]]:
+        """在前30行预览中定位表头行，并合并跨列分组表头；返回行下标与表头列表。"""
         rows = [[sanitize_untrusted_text(cell) for cell in row] for row in rows_preview]
+        # 以“精确命中数 + 关键词命中数”打分，取分数最高的行作为表头，避免把标题行误判为表头。
         best_idx, best_headers = 0, rows[0]
         best_score = (0, 0)
         for idx, row in enumerate(rows):
@@ -112,6 +130,7 @@ class HeterogeneousPolicyParser:
                 parent = ""
                 combined_count = 0
                 for col, child in enumerate(row):
+                # 分组表头常见“父列名 + 子列名”两行结构，此处按列向上继承父级名称。
                     heading = rows[idx - 1][col] if col < len(rows[idx - 1]) else ""
                     if heading:
                         parent = heading
@@ -119,6 +138,7 @@ class HeterogeneousPolicyParser:
                         grouped[col] = heading
                     elif parent and child and not SmartFieldRecognizer.header_candidates(child)[0]:
                         combined = parent + child
+                        # 仅当父子拼接后能命中标准字段时才合并，防止把无关列名拼在一起。
                         if SmartFieldRecognizer.header_candidates(combined)[0]:
                             grouped[col] = combined
                             combined_count += 1
@@ -133,6 +153,7 @@ class HeterogeneousPolicyParser:
                 if keyword_key and len(header) <= 30:
                     keywords.add(keyword_key)
             score = (len(exact), len(keywords - exact))
+            # 严格大于才替换，保证同分时保留最靠前的候选行。
             if score > best_score:
                 best_score = score
                 best_idx, best_headers = idx, headers
@@ -140,8 +161,10 @@ class HeterogeneousPolicyParser:
 
     @staticmethod
     def _is_repeated_header(row: tuple[Any, ...], header_row: tuple[Any, ...]) -> bool:
+        """判断某行是否为重复出现的表头行（多页表格常见），用于跳过以免当成数据。"""
         cells = [sanitize_untrusted_text(cell) for cell in row]
         headers = [sanitize_untrusted_text(cell) for cell in header_row]
+        # 先裁掉尾部空单元格再比较，避免行尾多出的空列导致表头比对失败。
         while cells and not cells[-1]:
             cells.pop()
         while headers and not headers[-1]:
@@ -156,12 +179,15 @@ class HeterogeneousPolicyParser:
         file_id: str,
         max_rows_limit: int,
     ) -> dict[str, Any]:
+        """解析 xlsx/xlsm 全部工作表：识别表头、逐行抽取业务字段并组装措施条目。"""
+        # read_only 降低大文件内存占用，data_only 取公式计算结果而非公式文本。
         wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
         extracted_items: list[dict[str, Any]] = []
         primary_mapping_report: Optional[dict[str, Any]] = None
         total_raw_rows = 0
         skipped_rows = 0
 
+        # 逐个工作表解析；无有效表头或纯说明表会被跳过。
         for sheet_name in wb.sheetnames:
             # 跳过纯说明性附表（如“拆分与去重说明”）
             if any(skip_kw in sheet_name for skip_kw in ("拆分与去重说明", "填表说明", "字段说明")):
@@ -169,6 +195,7 @@ class HeterogeneousPolicyParser:
             ws = wb[sheet_name]
             row_iter = ws.iter_rows(values_only=True)
             preview_rows: list[tuple[Any, ...]] = []
+            # 只预读前30行用于表头探测，其余行保持流式读取以控制内存。
             for _ in range(30):
                 try:
                     preview_rows.append(next(row_iter))
@@ -179,15 +206,18 @@ class HeterogeneousPolicyParser:
 
             header_idx, raw_headers = cls._detect_headers(preview_rows)
             # 若整张表只有不到3列且非政策表，跳过
+            # “项目/说明”两列结构通常是填表说明而非政策数据，直接跳过。
             if len(raw_headers) <= 2 and "项目" in raw_headers and "说明" in raw_headers:
                 continue
 
             header_row = preview_rows[header_idx]
+            # 抽样若干数据行用于列映射与值特征推断，重复表头行不参与抽样。
             sample_data_rows = [
                 list(row) for row in preview_rows[header_idx + 1 :]
                 if not cls._is_repeated_header(row, header_row)
             ]
             mapping_analysis = SmartFieldRecognizer.analyze_columns(raw_headers, sample_data_rows)
+            # 字段映射报告只保留首个有效工作表的分析结果，作为整个文件的映射说明。
             if primary_mapping_report is None:
                 primary_mapping_report = mapping_analysis
 
@@ -196,17 +226,21 @@ class HeterogeneousPolicyParser:
 
             # 合并已预读的数据行与后续流式行
             def all_data_rows():
+                """依次产出（Excel行号, 行元组）：先给预读行，再流式读取剩余行。"""
                 for idx_in_preview, r in enumerate(preview_rows[header_idx + 1 :]):
                     yield (header_idx + 2 + idx_in_preview, r)
+                # 预读部分已消费完，后续行号从预览行数+1继续，保证行号与Excel一致。
                 current_row_num = len(preview_rows) + 1
                 for r in row_iter:
                     yield (current_row_num, r)
                     current_row_num += 1
 
             for excel_row_num, row_tuple in all_data_rows():
+                # 达到上限即停止抽取，防止超大表拖垮导入。
                 if len(extracted_items) >= max_rows_limit:
                     break
                 total_raw_rows += 1
+                # 跳过重复表头行，只计入原始行数与跳过数，不生成措施。
                 if cls._is_repeated_header(row_tuple, header_row):
                     skipped_rows += 1
                     continue
@@ -216,16 +250,19 @@ class HeterogeneousPolicyParser:
                 non_empty_cells = 0
 
                 for col_i, cell_val in enumerate(row_tuple):
+                    # 数据行比表头多出的列没有列名可映射，直接忽略。
                     if col_i >= len(raw_headers):
                         break
                     h_name = raw_headers[col_i] or f"列_{col_i + 1}"
                     clean_v = sanitize_untrusted_text(cell_val)
+                    # 原始字段保留全量列（含非业务列），供溯源展示；业务字段只收映射成功且非空的列。
                     raw_all_fields[h_name] = clean_v if clean_v != "" else None
                     if clean_v != "":
                         non_empty_cells += 1
                     if col_i in col_to_canonical and clean_v != "":
                         business_data[col_to_canonical[col_i]] = clean_v
 
+                # 非空单元格少于2个的行多为空行或备注残行，跳过以免生成噪声措施。
                 if non_empty_cells < 2:
                     skipped_rows += 1
                     continue
@@ -247,6 +284,7 @@ class HeterogeneousPolicyParser:
                     skipped_rows += 1
 
         wb.close()
+        # 整份文件都没有有效表格时，返回空映射报告保证接口结构稳定。
         if primary_mapping_report is None:
             primary_mapping_report = {
                 "total_columns": 0,
@@ -257,6 +295,7 @@ class HeterogeneousPolicyParser:
                 "template_type": "未识别到有效政策表格",
             }
         else:
+            # 列索引映射属于内部实现细节，不对外输出，避免污染报告结构。
             primary_mapping_report.pop("col_index_to_canonical", None)
 
         return {
@@ -278,6 +317,8 @@ class HeterogeneousPolicyParser:
         file_id: str,
         max_rows_limit: int,
     ) -> dict[str, Any]:
+        """解析 CSV：按常见中文编码逐个尝试解码，再复用表头识别与行组装逻辑。"""
+        # CSV 常见 UTF-8(BOM)、GB18030、GBK 等多种编码，逐个尝试解码直到成功。
         raw_bytes = file_path.read_bytes()
         text = None
         for enc in ("utf-8-sig", "utf-8", "gb18030", "gbk"):
@@ -286,6 +327,7 @@ class HeterogeneousPolicyParser:
                 break
             except UnicodeDecodeError:
                 continue
+        # 全部编码都失败时用替换模式兜底，保证不会因个别乱码字节直接报错。
         if text is None:
             text = raw_bytes.decode("utf-8", errors="replace")
 
@@ -304,22 +346,27 @@ class HeterogeneousPolicyParser:
                 "counts": {"total_raw_rows": 0, "extracted_measures": 0, "auto_activated_rules": 0, "skipped_rows": 0},
             }
 
+        # CSV 同样复用表头探测逻辑，仅取前30行参与打分。
         header_idx, raw_headers = cls._detect_headers([tuple(row) for row in reader[:30]])
         header_row = tuple(reader[header_idx])
         data_rows = reader[header_idx + 1 :]
+        # 抽样前15行做值特征推断，重复表头行需剔除，否则会干扰样本判断。
         samples = [row for row in data_rows[:15] if not cls._is_repeated_header(tuple(row), header_row)]
         mapping_analysis = SmartFieldRecognizer.analyze_columns(raw_headers, samples)
+        # 内部映射单独取出使用，并从对外报告中移除。
         col_to_canonical = mapping_analysis.pop("col_index_to_canonical", {})
         ignored_header_names = [x["raw_header"] for x in mapping_analysis["ignored_columns"]]
 
         extracted_items: list[dict[str, Any]] = []
         skipped_rows = 0
+        # 逐行解析；行号按“表头行下标+2+偏移”换算成Excel中的真实行号。
         for offset, row in enumerate(data_rows):
             if len(extracted_items) >= max_rows_limit:
                 break
             if cls._is_repeated_header(tuple(row), header_row):
                 skipped_rows += 1
                 continue
+            # 表头在 header_idx（0基），数据首行为 header_idx+2（1基），再加偏移得到当前行号。
             row_num = header_idx + 2 + offset
             raw_all_fields: dict[str, Any] = {}
             business_data: dict[str, Any] = {}
@@ -359,9 +406,12 @@ class HeterogeneousPolicyParser:
 
     @classmethod
     def _parse_docx(cls, file_path: Path, file_name: str, file_id: str) -> dict[str, Any]:
+        """解析 docx：按段落抽取正文，再交给非结构化条款切分逻辑。"""
+        # 延迟导入可选依赖，未安装 python-docx 时不影响其他格式的解析。
         import docx
 
         doc = docx.Document(str(file_path))
+        # 逐段清洗并丢弃空段，保留原始段落顺序用于条款切分。
         paragraphs = [sanitize_untrusted_text(p.text) for p in doc.paragraphs if sanitize_untrusted_text(p.text)]
         full_text = "\n".join(paragraphs)
         return cls._parse_unstructured_blocks(
@@ -373,10 +423,13 @@ class HeterogeneousPolicyParser:
 
     @classmethod
     def _parse_pdf(cls, file_path: Path, file_name: str, file_id: str) -> dict[str, Any]:
+        """解析 PDF：逐页提取文本层并标注页码，再按条款切分。"""
+        # 延迟导入 pypdf，避免未安装该依赖时影响服务启动。
         from pypdf import PdfReader
 
         reader = PdfReader(str(file_path))
         pages_text = []
+        # 逐页提取文本并标注页码，便于回溯条款所在页。
         for idx, page in enumerate(reader.pages):
             t = sanitize_untrusted_text(page.extract_text() or "")
             if t:
@@ -391,6 +444,8 @@ class HeterogeneousPolicyParser:
 
     @classmethod
     def _parse_text(cls, file_path: Path, file_name: str, file_id: str) -> dict[str, Any]:
+        """解析纯文本/markdown 文件：整体清洗后按条款切分。"""
+        # 纯文本统一按 UTF-8 解码，非法字节用替换符处理，避免解析中断。
         raw = file_path.read_bytes()
         text = raw.decode("utf-8", errors="replace")
         return cls._parse_unstructured_blocks(
@@ -409,7 +464,10 @@ class HeterogeneousPolicyParser:
         file_id: str,
         extraction_method: str,
     ) -> dict[str, Any]:
+        """把非结构化正文按空行切块、按条款标题切分，并为每段补默认业务字段。"""
+        # 按空行切块并过滤过短片段，减少目录、页眉等噪声；整篇无空行时退化为单块。
         blocks = [b.strip() for b in re.split(r"\n{2,}", full_text) if len(b.strip()) >= 15]
+        # 全文没有空行分段时，把整篇正文当作一个块，避免丢失内容。
         if not blocks and full_text.strip():
             blocks = [full_text.strip()]
 
@@ -420,8 +478,10 @@ class HeterogeneousPolicyParser:
         )
         clauses = [part.strip() for block in blocks for part in measure_heading.split(block) if part.strip()]
         items: list[dict[str, Any]] = []
+        # 每个条款块生成一条措施；标题取首行冒号前的部分，用于兜底命名。
         for idx, blk in enumerate(clauses, 1):
             first_line = blk.split("\n")[0]
+            # 标题截断到60字，避免个别无标点长句把整段正文当成标题。
             title = re.split(r"[：:]", first_line, maxsplit=1)[0][:60]
             business_data = {
                 "year": "2026",
@@ -430,6 +490,7 @@ class HeterogeneousPolicyParser:
                 "policy_name": title or f"{Path(file_name).stem}-条款{idx}",
                 "doc_title_and_no": file_name,
                 "category_1": cls._guess_category(blk),
+                # 命中困难群体关键词视为“倾斜”政策，否则按普惠处理，作为缺省属性。
                 "policy_attribute": "倾斜" if any(k in blk for k in ("低保", "特困", "脱贫", "防止返贫")) else "普惠",
                 "target_group": "符合条件的防止返贫致贫对象或相关农户",
                 "policy_content": blk,
@@ -448,6 +509,7 @@ class HeterogeneousPolicyParser:
                 extraction_method=extraction_method,
             )
             if item:
+                # 非结构化文档缺少原表字段佐证，强制标记需人工复核。
                 item["rule"]["source_review_required"] = True
                 items.append(item)
 
@@ -475,20 +537,34 @@ class HeterogeneousPolicyParser:
 
     @classmethod
     def _guess_category(cls, text: str) -> str:
+        """按关键词把条款正文粗分类到 15 类；无法判断时返回空串（不兜底为综合保障）。
+
+        顺序即优先级：越靠前越具体，避免"救助"这类宽词把医疗救助误判成社会帮扶。
+        """
         mapping = [
-            (["医", "病", "住院", "门诊", "医保", "救助"], "健康帮扶"),
-            (["学", "教育", "助学", "雨露计划", "营养改善"], "义务教育保障"),
-            (["务工", "就业", "公益岗", "车间", "培训", "交通补贴"], "就业帮扶"),
-            (["种植", "养殖", "产业", "稻", "油茶", "牛", "羊"], "产业帮扶"),
-            (["贷", "信贷", "贴息", "保险", "金融"], "金融帮扶"),
-            (["房", "危房", "安居"], "住房安全保障"),
-            (["水", "饮水"], "饮水安全保障"),
-            (["养老", "低保", "特困", "残疾", "兜底"], "综合保障"),
+            # 先判专有名词，避免被宽词抢走
+            (["公益性岗位", "公益岗", "护林员", "保洁员", "光伏公益"], "公益岗位帮扶"),
+            (["雨露计划", "助学贷款", "助学金", "学前教育资助", "普通高中资助", "中职免学费"], "其他教育帮扶"),
+            (["义务教育", "寄宿生补助", "非寄宿生补助", "免学杂费", "营养改善"], "义务教育保障"),
+            # 受灾/因灾字样优先于住房重建措辞：如"受灾群众住房倒塌恢复重建补助"应归因灾救助
+            (["因灾", "救灾", "受灾", "冬春救助", "倒塌损坏", "倒塌恢复"], "因灾救助"),
+            (["危房改造", "住房安全", "房屋修缮", "重建补助"], "住房安全保障"),
+            (["饮水安全", "自来水", "供水", "水井", "水质"], "饮水安全保障"),
+            (["临时救助", "遇困即扶", "孤儿补助", "慈善救助"], "社会帮扶"),
+            (["厕所改造", "农机购置", "动力电", "无障碍改造"], "生产生活条件改善"),
+            (["易地搬迁", "易地扶贫搬迁", "扶贫搬迁", "搬迁安置", "水库移民"], "搬迁"),
+            # 道路硬化/入户道路归基础设施，先于生产生活条件改善的宽泛匹配
+            (["基础设施", "道路硬化", "入户道路", "通电", "通网"], "基础设施建设"),
+            (["小额信贷", "贴息", "防贫保险", "创业担保贷款"], "金融帮扶"),
+            (["技能培训", "职业培训", "交通补贴", "创业补贴", "求职补贴", "就业奖补"], "就业帮扶"),
+            (["种植", "养殖", "产业奖补", "以奖代补", "林果", "油茶", "稻谷"], "产业帮扶"),
+            (["医疗救助", "大病保险", "基本医保", "倾斜救助", "资助参保", "慢病"], "健康帮扶"),
+            (["低保", "特困", "残疾", "高龄", "养老", "五保", "兜底"], "综合保障"),
         ]
-        for kws, cat in mapping:
-            if any(k in text for k in kws):
-                return cat
-        return "综合保障"
+        for keywords, category in mapping:
+            if any(k in text for k in keywords):
+                return category
+        return ""
 
     @classmethod
     def _assemble_measure_item(
@@ -504,21 +580,34 @@ class HeterogeneousPolicyParser:
         ignored_headers: list[str],
         extraction_method: str,
     ) -> Optional[dict[str, Any]]:
+        """把一行业务字段组装成措施、文档、版本、来源、规则与向量块六部分结构。"""
         policy_name = (
             business_data.get("policy_name")
             or business_data.get("category_3")
             or business_data.get("category_2")
             or business_data.get("doc_title_and_no")
         )
+        # 连政策名称都取不到时无法建措施，返回 None 由调用方计入跳过行。
+        if not policy_name:
+            return None
+        # 清洗源表单元格中残留的换行符，避免政策名称在推荐表与归因中异常断行
+        policy_name = re.sub(r"[\r\n]+", "", str(policy_name)).strip()
         if not policy_name:
             return None
 
-        cat_1 = business_data.get("category_1") or cls._guess_category(
-            f"{policy_name} {business_data.get('policy_content', '')}"
-        )
-        cat_2 = business_data.get("category_2")
-        cat_3 = business_data.get("category_3")
+        # 优先使用原表分类，但必须归一化到 15 类白名单；无法归一才走关键词推断
+        from app.domain.matching.policy_categories import normalize_category
 
+        cat_1 = (
+            normalize_category(business_data.get("category_1"))
+            or cls._guess_category(f"{policy_name} {business_data.get('policy_content', '')}")
+        )
+        raw_cat_2 = business_data.get("category_2")
+        raw_cat_3 = business_data.get("category_3")
+        cat_2 = re.sub(r"[\r\n]+", "", str(raw_cat_2)).strip() if raw_cat_2 else None
+        cat_3 = re.sub(r"[\r\n]+", "", str(raw_cat_3)).strip() if raw_cat_3 else None
+
+        # 政策属性优先采用原表值，缺失时再按适用对象是否含困难群体推断。
         raw_attr = str(business_data.get("policy_attribute") or "")
         if "倾斜" in raw_attr:
             attr = "倾斜"
@@ -533,6 +622,7 @@ class HeterogeneousPolicyParser:
             or business_data.get("issue_region")
             or "江西省全省"
         )
+        # 适用范围可能用逗号、顿号、分号或空格分隔，统一切成地区列表。
         applicable_regions = [
             r.strip() for r in re.split(r"[,，、;；\s]+", region_text) if r.strip()
         ]
@@ -548,6 +638,7 @@ class HeterogeneousPolicyParser:
             ignored_headers=ignored_headers,
         )
 
+        # 业务字段只保留识别成功的列，原始全量列另行存入溯源字段。
         # 将识别出的业务字段转为带中文标签的字典供详情面板清晰展示
         labeled_business_fields: dict[str, Any] = {}
         for k, v in business_data.items():
@@ -575,6 +666,7 @@ class HeterogeneousPolicyParser:
             "poverty_cause_type": business_data.get("poverty_cause_type") or "无限制",
         }
 
+        # 拼装检索块文本：地区、政策名称、分类、原文片段与补贴标准共同构成检索语料。
         fragments = source_fragments(
             business_data.get("target_group") or "",
             business_data.get("eligibility_condition") or "",
@@ -586,9 +678,11 @@ class HeterogeneousPolicyParser:
             + f" 补贴标准：{rule_dsl['amount']['display_text']}"
             f" 维度要求：{dimension_tags['health_status']} {dimension_tags['poverty_cause_type']} {dimension_tags['labor_capacity_type']}"
         )
+        # 关键词去重后排序，保证同一文本生成的索引串稳定可复现。
         keywords = " ".join(sorted(set(fast_chinese_tokens(chunk_text))))
         embedding_vec = compute_local_feature_vector(chunk_text)
 
+        # 返回结构化结果，金额计算模式为 UNSPECIFIED 时视为服务类措施而非资金补贴。
         return {
             "measure": {
                 "canonical_name": policy_name,

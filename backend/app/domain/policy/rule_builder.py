@@ -1,3 +1,9 @@
+"""把政策业务字段编译为待校核规则 DSL。
+
+中文说明：只做“结构化翻译”，不替人工下结论——产出的规则默认待校核，
+由校核队列审批通过后才参与匹配；金额、学段、特殊受众等判定口径在此统一收口。
+"""
+
 import re
 
 from app.domain.policy.qualification_rules import apply_member_requirements, compile_specific_requirements
@@ -25,6 +31,7 @@ class AutoRuleBuilder:
 
     @staticmethod
     def version_business_data(measure, version):
+        """把政策版本业务字段整理为规则构建所需的统一数据结构（维度标签、金额规格、来源文本等）。"""
         dimensions = version.dimension_tags or {}
         amount = version.amount_spec or {}
         return {
@@ -53,6 +60,7 @@ class AutoRuleBuilder:
         business_data: dict[str, Any],
         source_ref_id: str,
     ) -> dict[str, Any]:
+        """根据政策标题、适用对象、资格条件与正文生成规则 DSL，供确定性规则引擎执行。"""
         rule_version_id = f"RULE_{uuid.uuid4().hex[:10].upper()}"
         all_conditions: list[dict[str, Any]] = []
 
@@ -229,6 +237,7 @@ class AutoRuleBuilder:
 
     @classmethod
     def _has_person_condition(cls, condition):
+        """判断条件树中是否出现 person. 前缀的个人级字段。"""
         return str(condition.get("field", "")).startswith("person.") or any(
             cls._has_person_condition(child)
             for group in ("all", "any")
@@ -244,6 +253,7 @@ class AutoRuleBuilder:
         title: str = "",
         policy_attribute: str = "",
     ) -> list[str]:
+        """从适用对象文本中抽取帮扶身份标签，供身份条件节点使用。"""
         combined = f"{title} {target_raw} {cond_raw}"
         has_general = any(
             w in target_raw for w in ("所有农户", "一般农户", "全体居民", "城乡居民")
@@ -292,6 +302,7 @@ class AutoRuleBuilder:
         title: str = "",
         cond_raw: str = "",
     ) -> Optional[dict[str, Any]]:
+        """解析年龄区间表述（如“年满16周岁”“60周岁以上”），转换为年龄上下界。"""
         is_elderly_policy = any(w in title for w in ("老年", "高龄", "失能护理"))
         is_stage_edu_policy = any(
             w in f"{title} {cond_raw}"
@@ -374,6 +385,7 @@ class AutoRuleBuilder:
         target_raw: str = "",
         category_3: str = "",
     ) -> list[dict[str, Any]]:
+        """从政策条款中抽取可硬校验的具体要求（年龄、学籍、参保等）并转为条件分支。"""
         conds: list[dict[str, Any]] = []
         text = f"{cond_raw} {content_raw}"
         cat = str(category_1 or "")
@@ -519,6 +531,7 @@ class AutoRuleBuilder:
 
     @classmethod
     def _build_amount_spec(cls, business_data: dict[str, Any]) -> dict[str, Any]:
+        """把补贴标准文本解析为金额规格结构，供展示与金额类条件使用。"""
         std = str(business_data.get("subsidy_standard") or "").strip()
         unit = str(business_data.get("subsidy_unit") or "").strip()
         cycle = str(business_data.get("subsidy_cycle") or "").strip()
@@ -556,6 +569,7 @@ class AutoRuleBuilder:
     def _format_human_summary(
         cls, conditions: list[dict[str, Any]], amount_spec: dict[str, Any]
     ) -> str:
+        """生成规则的通俗中文摘要，便于校核人员快速理解判定口径。"""
         lines = ["自动提取规则DSL（已激活可执行）："]
         for c in conditions:
             lines.append(f"- {c.get('label', c.get('field', '条件'))}")

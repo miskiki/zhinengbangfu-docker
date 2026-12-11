@@ -1,4 +1,7 @@
-"""Survey-driven retrieval score adjustment and post-evaluation recommendation intervention."""
+"""Survey-driven retrieval score adjustment and post-evaluation recommendation intervention.
+
+问卷驱动的检索分数调整与推荐结果干预：把农户发展意愿问卷转化为召回加权、品类增补与匹配依据说明。
+"""
 
 import logging
 from typing import Any, Optional
@@ -19,6 +22,7 @@ ALL_KNOWN_BREED_C3: set[str] = {
 
 
 def _willingness_boost_multiplier(score: float) -> float:
+    """按家庭总意愿分返回增补权重：8 分及以上 1.25 倍，5~8 分原值，5 分以下打折 0.75。"""
     if score >= 8.0:
         return 1.25  # 高意愿
     if score >= 5.0:
@@ -38,6 +42,7 @@ class SurveyOptimizer:
 
     @staticmethod
     def is_active(survey_profile: Optional[dict[str, Any]]) -> bool:
+        """判断问卷干预是否生效：需全局开关打开且该家庭确实带有问卷画像。"""
         if not getattr(settings, "ENABLE_SURVEY_MATCHING", True):
             return False
         return bool(survey_profile and survey_profile.get("has_survey"))
@@ -52,6 +57,8 @@ class SurveyOptimizer:
     ) -> dict[str, Any]:
         """
         判断一条政策措施与当前家庭问卷指令的匹配关系。
+
+        输入政策主表 pm、版本 pmv、问卷画像与家庭事实，输出各类布尔标签（是否种植/养殖/技能/公益岗及是否品类精确或冲突），供后续打分使用。
         """
         directives = survey_profile.get("directives") or {}
         cat1 = str(getattr(pm, "category_1", "") or "")
@@ -84,6 +91,7 @@ class SurveyOptimizer:
         plant_exact = False
         plant_conflict = False
         if is_planting:
+            # 无三级分类时退化为默认品类，保证工具箱里的通用种植措施仍能命中
             expanded_plants = directives.get("expanded_plant_terms") or ["油茶", "水稻"]
             if any(t in full_meta for t in expanded_plants) or (
                 not cat3 and any(t in content for t in expanded_plants)
@@ -113,6 +121,7 @@ class SurveyOptimizer:
         breed_exact = False
         breed_conflict = False
         if is_breeding:
+            # 与种植同理：缺少品类词时用生猪/肉牛兜底，避免通用养殖措施被漏掉
             expanded_breeds = directives.get("expanded_breed_terms") or ["生猪", "猪", "肉牛", "牛"]
             if any(t in full_meta for t in expanded_breeds) or (
                 not cat3 and any(t in content for t in expanded_breeds)
@@ -146,6 +155,7 @@ class SurveyOptimizer:
         fam_has_disability = "残疾" in (family_facts.get("health_tags") or []) or "残疾人" in (
             family_facts.get("identities") or []
         )
+        # 残联专岗只面向残疾人家庭，普通家庭命中后必须排除，否则会造成误导性推荐
         if is_public_job and ("残疾" in full_meta or "残联" in full_meta) and not fam_has_disability:
             public_job_restricted = True
         else:
@@ -197,16 +207,19 @@ class SurveyOptimizer:
 
         assert survey_profile is not None
         directives = survey_profile.get("directives") or {}
+        # 家庭总意愿分缺失时按 6 分（中意愿）处理，避免因缺字段导致权重归零
         h_score = float(survey_profile.get("household_total_score") or 6.0)
         mult = _willingness_boost_multiplier(h_score)
         cls_info = cls.classify_measure_for_survey(pm, pmv, survey_profile, family_facts)
 
         # 1. 弱化种植业（外出务工/创业 且 无成员选种植）
+        # 直接给负分压低排序，但不硬性删除，保留档案条件成立时的兜底展示
         if directives.get("suppress_planting") and cls_info["is_planting"]:
             return -5.0, "DEMOTE_PLANTING"
 
         # 2. 增补种植业（关联县级工具箱 - 产业帮扶 - 种植业：油茶、水稻等）
         if directives.get("supplement_planting") and cls_info["is_planting"]:
+            # 品类完全吻合给高分；品类冲突则不增补，交由其他类别决定排序
             if cls_info["plant_exact"]:
                 return round(9.0 * mult, 2), "SUPPLEMENT_PLANTING_EXACT"
             if not cls_info["plant_conflict"]:
@@ -214,6 +227,7 @@ class SurveyOptimizer:
 
         # 3. 增补养殖业（关联县级工具箱 - 产业帮扶 - 养殖业：生猪、肉牛等）
         if directives.get("supplement_breeding") and cls_info["is_breeding"]:
+            # 与种植增补对称：精确品类加权，冲突品类直接跳过
             if cls_info["breed_exact"]:
                 return round(9.0 * mult, 2), "SUPPLEMENT_BREEDING_EXACT"
             if not cls_info["breed_conflict"]:
@@ -230,6 +244,7 @@ class SurveyOptimizer:
             and cls_info["is_public_job"]
             and not cls_info["public_job_restricted"]
         ):
+            # 护林员/保洁员等具体岗位优先，通用公益岗次之
             base = 8.0 if cls_info["public_job_preferred"] else 6.0
             return round(base * mult, 2), "SUPPLEMENT_PUBLIC_JOB"
 
@@ -242,6 +257,7 @@ class SurveyOptimizer:
         work_locs = directives.get("work_location_hints") or []
         title = str(getattr(pm, "canonical_name", "") or "")
         cat3 = str(getattr(pm, "category_3", "") or "")
+        # 务工地点仅作轻微加分（2.5），不足以越过主判定结果
         if "NEARBY" in work_locs and "帮扶车间" in f"{cat3} {title}":
             return 2.5, "AUX_WORK_NEARBY"
         if "IN_PROVINCE" in work_locs and "省内" in f"{cat3} {title}":
@@ -260,11 +276,14 @@ class SurveyOptimizer:
     ) -> list[dict[str, Any]]:
         """
         确保问卷触发的 4 类核心增补措施不会因 Top-20 截断而丢失。
+
+        若去重候选池中缺少某类增补，则从已打分池中补入同标签且未出现过的最高分项，返回补全后的候选列表。
         """
         if not cls.is_active(survey_profile):
             return dedup_candidates
 
         existing_ver_ids = {item["pmv"].version_id for item in dedup_candidates}
+        # 每类增补只需保留一条，避免同类政策挤占候选名额
         required_groups = (
             ("SUPPLEMENT_PLANTING_EXACT", "SUPPLEMENT_PLANTING_GENERAL"),
             ("SUPPLEMENT_BREEDING_EXACT", "SUPPLEMENT_BREEDING_GENERAL"),
@@ -303,12 +322,15 @@ class SurveyOptimizer:
     ) -> str:
         """
         构造带有 [发展意愿增补] 标识的匹配依据说明，明确归属到具体问卷填报成员及意愿得分。
+
+        输入指令标签、政策主表与问卷画像，返回面向用户的中文说明文本；无匹配成员时退化为通用说明。
         """
         members = survey_profile.get("member_surveys") or []
         cat3 = str(getattr(pm, "category_3", "") or "")
         cat2 = str(getattr(pm, "category_2", "") or "")
 
         if directive_tag.startswith("SUPPLEMENT_PLANTING"):
+            # 优先挑真正填报种植意向的成员，找不到时退化为首位成员以免报错
             relevant = [
                 m
                 for m in members
@@ -317,6 +339,7 @@ class SurveyOptimizer:
             ] or members
             m = relevant[0]
             crops = "/".join(m.get("q3_plant_types") or []) or cat3 or "油茶/水稻等作物"
+            # 整数分去掉小数点，保留小数分原样展示
             score_disp = int(m["score"]) if float(m["score"]).is_integer() else m["score"]
             return (
                 f"[发展意愿增补] 成员{m['member_name']}调研意向为在家务农-种植"
@@ -325,6 +348,7 @@ class SurveyOptimizer:
             )
 
         if directive_tag.startswith("SUPPLEMENT_BREEDING"):
+            # 同理筛选填报养殖意向的成员，保持说明中的责任人与政策品类一致
             relevant = [
                 m
                 for m in members
@@ -341,6 +365,7 @@ class SurveyOptimizer:
             )
 
         if directive_tag == "SUPPLEMENT_SKILL":
+            # 勾选愿意学技能或填写了具体技能类型的成员才纳入说明
             relevant = [
                 m for m in members if m.get("q7_skill_intent") is True or m.get("q7_skill_types")
             ] or members
@@ -354,6 +379,7 @@ class SurveyOptimizer:
             )
 
         if directive_tag == "SUPPLEMENT_PUBLIC_JOB":
+            # 只有明确愿意从事公益岗的成员才作为说明依据
             relevant = [m for m in members if m.get("q8_public_job_intent") is True] or members
             m = relevant[0]
             score_disp = int(m["score"]) if float(m["score"]).is_integer() else m["score"]

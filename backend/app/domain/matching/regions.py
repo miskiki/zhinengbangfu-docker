@@ -1,4 +1,7 @@
-"""Administrative scope matching for the Jiangxi policy catalog."""
+"""Administrative scope matching for the Jiangxi policy catalog.
+
+中文说明：江西省政策目录的行政区划范围匹配工具，负责识别与归一化省、市、区县、乡镇/街道层级。
+"""
 
 import re
 
@@ -35,6 +38,10 @@ _TOWN_STOPWORDS = {
 
 
 def is_town_scope(scope: str) -> bool:
+    """判断范围字符串是否为乡镇/街道级（含林场、社区等基层单位）。
+
+    省级、市级、区县级名称统一返回 False；空值也返回 False。
+    """
     s = (scope or "").strip()
     if not s or s in PROVINCE_SCOPES or s in DISTRICT_CITY or s in CITY_DISTRICTS:
         return False
@@ -42,6 +49,10 @@ def is_town_scope(scope: str) -> bool:
 
 
 def normalize_town(town: str) -> str:
+    """归一化乡镇/街道名称：去掉省、市、区县前缀，并统一“街道办事处”写法。
+
+    输入为空时返回空字符串；只做名称清洗，不校验该乡镇是否真实存在。
+    """
     s = (town or "").strip()
     if not s:
         return ""
@@ -62,6 +73,10 @@ def normalize_town(town: str) -> str:
 
 
 def extract_town(text: str) -> str | None:
+    """从文本中抽取乡镇/街道名称。
+
+    优先识别紧跟在区县名后的乡镇，再用带行政边界词的规则兜底；无法识别返回 None。
+    """
     if not text:
         return None
     # 1. 优先匹配紧跟在区县名后的乡镇/街道名称（支持 "进贤县-梅庄镇" 或 "莲花县荷塘乡"）
@@ -92,6 +107,10 @@ def extract_town(text: str) -> str | None:
 
 
 def extract_region(text: str) -> str | None:
+    """从文本中识别家庭所在区域。
+
+    仅命中唯一区县且不与市名冲突时返回区县，唯一市名返回市；出现多个区域或仅提到江西省时归为“江西省”，无信息返回 None。
+    """
     districts = [name for name in DISTRICT_CITY if name in text]
     cities = [name for name in CITY_DISTRICTS if name in text]
     if len(districts) == 1 and all(city == DISTRICT_CITY[districts[0]] for city in cities):
@@ -108,6 +127,10 @@ _PROVINCE_PREFIX = re.compile(r"^([\u4e00-\u9fa5]{2,8}(?:省|自治区))")
 
 
 def extract_household_address(text: str) -> str | None:
+    """从自然语言地址描述中抽取家庭所属区域。
+
+    会跳过“不在/不是”等否定表述，以及就医、务工、上学等非居住地描述；识别不到时返回 None。
+    """
     for clause in re.split(r"[，,。；;\n]", text):
         clause = clause.strip()
         prefix = _ADDRESS_PREFIX.match(clause)
@@ -129,6 +152,10 @@ def extract_household_address(text: str) -> str | None:
 
 
 def normalize_scope(scope: str) -> str:
+    """统一政策适用范围文本的写法。
+
+    省级写法统一为“江西省”，并去掉多余省前缀、处理别名；无法识别时原样返回去空格后的文本。
+    """
     scope = scope.strip()
     if scope in PROVINCE_SCOPES:
         return "江西省"
@@ -148,6 +175,11 @@ def region_verdict(
     family_town: str | None = None,
     issue_region: str | None = None,
 ) -> str:
+    """判定家庭地区是否落入政策适用范围，返回三值 TRUE/FALSE/UNKNOWN。
+
+    family_region 为家庭所属区域，scopes 为政策适用范围（可多项、可含乡镇）；
+    family_town 用于乡镇级核验，issue_region 为政策发文/所属地区，用于判定乡镇归属。
+    """
     family = normalize_scope(family_region or "")
     raw_parts = [
         part.strip()
@@ -213,4 +245,5 @@ def region_verdict(
 
 
 def is_province_scope(scopes: list[str]) -> bool:
+    """判断给定范围列表中是否包含省级（江西省）范围。"""
     return any(normalize_scope(scope) == "江西省" for scope in scopes)

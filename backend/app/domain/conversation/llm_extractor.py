@@ -1,4 +1,8 @@
-"""Model-led household fact extraction, long-material segmentation, need/intent analysis, and clue separation."""
+"""Model-led household fact extraction, long-material segmentation, need/intent analysis, and clue separation.
+
+中文说明：本模块负责调用大模型抽取家庭事实，并对长档案分段、合并多段结果，
+同时把模型输出安全地并入准入事实与检索线索，避免污染资格判定字段。
+"""
 
 from __future__ import annotations
 
@@ -58,6 +62,12 @@ _VALID_INTENT_SIGNALS = {
     "PENSION_SUBSIDY",
 }
 
+# 养老险种提示的合法枚举（仅用于“疑似职工养老”人工提示，不参与资格判定）
+_VALID_PENSION_SCHEMES = {
+    "职工养老",
+    "城乡居民养老",
+}
+
 LLM_EXTRACT_SYSTEM_PROMPT = """你是江西省智能帮扶系统的「家庭档案深度理解与需求分析助手」。
 请从用户提供的家庭原文（以及可选的结构化名单摘要）中，按家庭和成员提取客观事实、原文证据、实际正在解决的问题及帮扶需求，并严格遵守以下原则：
 1. 只能提取原文明确表述的事实，严禁猜测或编造。每条关键事实和每位成员必须保留对应的原文短句作为 evidence。
@@ -78,15 +88,22 @@ LLM_EXTRACT_SYSTEM_PROMPT = """你是江西省智能帮扶系统的「家庭档�
 6. 【极简稀疏输出】只输出一个合法的紧凑单行 JSON 对象（严禁换行缩进、严禁 Markdown 代码块）。**凡是值为 null、false、[]、"" 或未提及的顶层及成员字段一律省略不写**；仅输出原文确实出现的新事实；所有 evidence 控制在 15 字以内的原文短句。
 
 可选键说明（按需省略空键）：
-- 顶层：region, town, confirmed_identities(用标准名如"脱贫户/脱贫人口"、"低保对象"、"特困人员"、"监测对象(防止返贫致贫对象)"、"残疾人"、"孤儿/困境儿童"、"高校毕业生"), ambiguous_identities, poverty_causes, health_tags, has_medical_need(仅true写), has_housing_need(仅true写), has_industry_need(仅true写), uncertain_needs, intent_signals, resolved_needs([{need_category,problem,willingness,member,query,evidence}]), already_received_benefits, conflicts([{field,detail}]), missing_hints, evidence({}), members
+- 顶层：region, town, confirmed_identities(用标准名如"脱贫户/脱贫人口"、"低保对象"、"特困人员"、"监测对象(防止返贫致贫对象)"、"残疾人"、"孤儿/困境儿童"、"高校毕业生"), ambiguous_identities, poverty_causes, health_tags, has_medical_need(仅true写), has_housing_need(仅true写), has_industry_need(仅true写), uncertain_needs, intent_signals, resolved_needs([{need_category,problem,willingness,member,query,evidence}]), already_received_benefits, conflicts([{field,detail}]), missing_hints, evidence({}), members, pension_scheme_advisories
 - 成员可用键：role_name(必填), age, health_tags, labor_capacity, is_student, education_stages, boarding, receives_dibao, receives_tek, disability_certified, disability_level, pension_insurance_enrolled, confirmed_out_of_province_work, out_of_province_work_months, work_location, first_skill_assessment, skill_assessment_certificate, vocational_student, evidence
+- pension_scheme_advisories（可选，仅"疑似职工养老"提示，**不参与任何资格判定**）：当原文出现能说明该成员参加的是**城镇职工基本养老保险**的明确线索时输出 [{member, scheme("职工养老"|"城乡居民养老"), confidence("HIGH"|"MEDIUM"|"LOW"), evidence(≤15字原文短句)}]。
+  判定职工养老的**有效线索**仅限：原工作单位为机关/事业/国企/集体企业、写明"退休职工/退休人员/退休金"、写明领取"职工养老金/企业养老金"、写明缴纳过职工养老保险。
+  **严禁**仅凭养老金金额高低推断险种；"养老金或离退休金"只是收入栏字段名，不构成职工养老证据；"城乡居民医疗保险（含职工医保）"是医保模板句，不构成养老证据。无明确线索时一律省略该键。
 
 稀疏示例：
 {"region":"莲花县","confirmed_identities":["脱贫户/脱贫人口"],"health_tags":["慢性病"],"intent_signals":["SKILL_ASSESSMENT"],"resolved_needs":[{"need_category":"就业帮扶","problem":"想学电工拿证","willingness":"EXPLICIT","member":"儿子","query":"职业技能鉴定补贴","evidence":"想学电工拿证"}],"members":[{"role_name":"户主","age":62,"health_tags":["慢性病"],"evidence":"户主62岁患慢性病"},{"role_name":"儿子","first_skill_assessment":true,"evidence":"想学电工拿证"}]}"""
 
 
 def _infer_deterministic_intent_signals(raw_text: str) -> list[str]:
-    """Extract baseline semantic intent signals from household text so paraphrased expressions also work as clues."""
+    """Extract baseline semantic intent signals from household text so paraphrased expressions also work as clues.
+
+    中文说明：用关键词规则兜底识别帮扶意图代码，输入原文、输出信号列表（去重）。
+    """
+    # 中文说明：用规则先兜底识别帮扶意图信号，保证模型漏抽或改写表述时仍能命中检索线索。
     text = (raw_text or "").strip()
     if not text:
         return []
@@ -107,6 +124,7 @@ def _infer_deterministic_intent_signals(raw_text: str) -> list[str]:
     if re.search(r"(?:在|赴|去|到)?(?:省外|外省|广东|浙江|福建|江苏|上海)(?:务工|打工|上班)|外出务工|跨省务工|返岗路费|车费补贴|务工交通", text) and not re.search(
         r"(?:未|没|无|尚未).{0,6}(?:省外|外省|外出)(?:务工|打工)", text
     ):
+        # 排除“尚未外出务工”这类否定表述，避免误判为跨省交通补贴需求
         signals.append("MIGRANT_TRANSPORT")
     if re.search(r"省内县外|邻县(?:务工|打工)|本省外县", text):
         signals.append("IN_PROV_TRANSPORT")
@@ -128,7 +146,11 @@ def extract_deterministic_clues(
     eligibility_facts: dict[str, Any],
     extracted_facts: dict[str, Any],
 ) -> dict[str, Any]:
-    """Extract wider retrieval clues (ambiguous identities, uncertain needs, intent signals, conflicts) without polluting eligibility_facts."""
+    """Extract wider retrieval clues (ambiguous identities, uncertain needs, intent signals, conflicts) without polluting eligibility_facts.
+
+    中文说明：生成歧义身份、待定需求、意图信号与检索词等线索，仅用于扩大政策召回，不改变准入结论。
+    """
+    # 中文说明：仅生成检索线索，任何结果都不写入 eligibility_facts，确保不改变资格准入结论。
     text = (raw_text or "").strip()
     confirmed_ids = set(eligibility_facts.get("identities") or [])
     ambiguous_ids: list[str] = []
@@ -154,6 +176,7 @@ def extract_deterministic_clues(
                 ambiguous_ids.append(ident)
 
     if eligibility_facts.get("household_dibao_absent") is True and "低保对象" in ambiguous_ids:
+        # 已确认整户未享受低保时，不再把低保列为待核实身份
         ambiguous_ids.remove("低保对象")
     if eligibility_facts.get("household_tek_absent") is True and "特困人员" in ambiguous_ids:
         ambiguous_ids.remove("特困人员")
@@ -202,7 +225,11 @@ def detect_structured_text_conflicts(
     fam: Any,
     rule_admitted: dict[str, Any],
 ) -> list[dict[str, str]]:
-    """Check whether structured BatchFamilyInput fields conflict with raw_text facts."""
+    """Check whether structured BatchFamilyInput fields conflict with raw_text facts.
+
+    中文说明：逐项比对属地、家庭人数与身份字段，返回冲突描述列表；不修改入参。
+    """
+    # 中文说明：对比结构化字段与原文抽取结果，仅记录冲突提示，不擅自修改任一侧数据。
     conflicts: list[dict[str, str]] = []
     if fam is None:
         return conflicts
@@ -210,6 +237,7 @@ def detect_structured_text_conflicts(
     struct_region = extract_region(getattr(fam, "region", None) or "")
     text_region = rule_admitted.get("region")
     if struct_region and text_region and struct_region != text_region and "江西省" not in (struct_region, text_region):
+        # 省级归属一致但市县写法不同不算冲突，只有具体属地不一致才提示
         conflicts.append({
             "field": "region",
             "detail": f"结构化属地({struct_region})与原文属地({text_region})不一致",
@@ -251,6 +279,8 @@ def _is_standard_structured_export(
     """
     判定是否为“外部系统导出的标准四段式结构化档案”（无第5节自由评述、无补充尾注、无歧义无冲突）。
     只要关键属地与全部成员已由确定性解析器完整落位，无需再次排队调用 Chat LLM 重抽已知结构化事实，直接走快速通道。
+
+    返回 True 表示可跳过模型抽取；任一特征缺失或出现补充段落即返回 False。
     """
     has_struct_reg = bool(
         (structured_fam and (getattr(structured_fam, "region", None) or "").strip())
@@ -260,6 +290,7 @@ def _is_standard_structured_export(
         return False
     text = (raw_text or "").strip()
     if len(text) > 1600 or _EXTRA_NARRATIVE_SECTION_RE.search(text):
+        # 超长或存在补充/核查段落说明档案不标准，必须走模型理解
         return False
     has_4sec = (
         "一、家庭基本情况" in text
@@ -273,6 +304,7 @@ def _is_standard_structured_export(
     if not parsed_members:
         return False
     struct_members = getattr(structured_fam, "members", None) or [] if structured_fam is not None else []
+    # 原文解析出的成员少于结构化名单时，说明有成员只存在于结构化字段，需模型补齐
     if struct_members and len(parsed_members) < len(struct_members):
         return False
     return True
@@ -290,6 +322,8 @@ def needs_llm_fact_extraction(
     模型主导的家庭信息理解调度判断：
     - 只要存在实质自由叙述文本（自然语言描述、第5节/补充尾注、歧义或矛盾），默认进入主模型理解；
     - 只有关键字段齐全、无冲突无歧义、且严格属于纯结构化名单或标准四段式模板导出的记录才走快速通道（STRUCTURED_FAST_TRACK）。
+
+    返回 (是否需要调用模型, 触发原因列表)。
     """
     if not getattr(settings, "ENABLE_LLM_FACT_EXTRACTION", True):
         return False, ["LLM_EXTRACT_DISABLED"]
@@ -300,6 +334,7 @@ def needs_llm_fact_extraction(
         reasons.append("STRUCTURED_TEXT_CONFLICT")
 
     if not text:
+        # 无原文时不做模型调用，仅凭结构化冲突决定是否需要人工介入
         return (bool(reasons), reasons or ["STRUCTURED_FAST_TRACK"])
 
     if _OTHER_AMBIGUITY_CUES_RE.search(text):
@@ -315,6 +350,7 @@ def needs_llm_fact_extraction(
         reasons.append("AMBIGUITY_IN_TEXT")
 
     if len(narrative_text) >= 12:
+        # 叙述达到一定长度即视为实质自由文本，规则难以覆盖其语义
         reasons.append("SUBSTANTIVE_NARRATIVE")
     if len(narrative_text) > 1800:
         reasons.append("LONG_ARCHIVE_SEGMENTED")
@@ -343,6 +379,7 @@ def needs_llm_fact_extraction(
 
 
 def _safe_parse_json(raw: str) -> Optional[dict[str, Any]]:
+    """尽力把模型输出解析为字典：兼容 Markdown 代码块包裹与前后夹带说明文字。"""
     if not raw:
         return None
     cleaned = raw.strip()
@@ -352,6 +389,7 @@ def _safe_parse_json(raw: str) -> Optional[dict[str, Any]]:
         obj = json.loads(cleaned)
         return obj if isinstance(obj, dict) else None
     except Exception:
+        # 首次解析失败时退回正则截取最外层花括号，容忍模型附带解释性文字
         m = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
         if not m:
             return None
@@ -377,6 +415,8 @@ def condense_relevant_material(raw_text: str) -> str:
     """
     剥离问卷问答与完全无信号的空白套话，但绝不对长档案做 2,000 字符硬截断，
     确保长材料末尾交代的成员近况、已享待遇、补充说明或前后矛盾完整保留。
+
+    输入原始档案文本，返回去除模板行后的压缩文本；若全部被过滤则退回原文。
     """
     archive_part, _ = SurveyInterpreter.split_archive_and_survey(raw_text or "")
     source = archive_part if archive_part else (raw_text or "")
@@ -411,6 +451,7 @@ def split_material_into_segments(condensed_text: str, max_segment_chars: int = 1
 
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     header_lines: list[str] = []
+    # 仅取前几行中的短行作为户级头信息，长叙述行不当作头信息复用
     for ln in lines[:4]:
         if len(ln) <= 160:
             header_lines.append(ln)
@@ -418,6 +459,7 @@ def split_material_into_segments(condensed_text: str, max_segment_chars: int = 1
 
     raw_blocks = [b.strip() for b in _SECTION_SPLIT_RE.split(text) if b.strip()]
     if len(raw_blocks) <= 1:
+        # 未识别到章节标题时退化为按行切分，保证仍能分段
         raw_blocks = lines
 
     segments: list[str] = []
@@ -426,6 +468,7 @@ def split_material_into_segments(condensed_text: str, max_segment_chars: int = 1
 
     for block in raw_blocks:
         if len(block) > max_segment_chars:
+            # 单章节超长时再按句末标点切块，避免一段仍超出模型上下文
             sub_chunks = [part.strip() for part in re.split(r"(?<=[。；;\n])", block) if part.strip()]
         else:
             sub_chunks = [block]
@@ -458,6 +501,7 @@ def _build_extract_messages(
     segment_index: int = 1,
     segment_total: int = 1,
 ) -> list[dict[str, str]]:
+    """构造抽取用的 system+user 消息；多段时在标签中标明段序号，并附结构化字段摘要作参照。"""
     seg_tag = (
         f"<家庭原文 第{segment_index}/{segment_total}段>"
         if segment_total > 1
@@ -486,7 +530,11 @@ def _build_extract_messages(
 
 
 def _merge_segment_llm_payloads(payloads: list[dict[str, Any]]) -> dict[str, Any]:
-    """Merge extracted JSON payloads across multiple segments of a long household archive."""
+    """Merge extracted JSON payloads across multiple segments of a long household archive.
+
+    中文说明：把多段抽取结果合并为一份事实字典，列表去重累加、布尔取或、成员按称谓归并。
+    """
+    # 中文说明：跨段合并时列表字段去重累加、布尔字段取或、成员按称谓合并，后段取值覆盖前段以保留末尾更正。
     if not payloads:
         return {}
     if len(payloads) == 1:
@@ -557,6 +605,7 @@ def _merge_segment_llm_payloads(payloads: list[dict[str, Any]]) -> dict[str, Any
                 continue
             rname = str(lm.get("role_name") or "").strip()
             if not rname:
+                # 无称谓的成员无法与其他段对齐，直接跳过防止产生重复成员
                 continue
             existing = members_by_role.get(rname)
             if existing is None:
@@ -592,7 +641,11 @@ async def run_llm_fact_extraction(
     budget: Optional[ExecutionBudget] = None,
     trigger_reasons: Optional[list[str]] = None,
 ) -> tuple[Optional[dict[str, Any]], ModelCallResult]:
-    """Call Chat model to extract household/member facts, segmenting long materials so tail facts are never truncated."""
+    """Call Chat model to extract household/member facts, segmenting long materials so tail facts are never truncated.
+
+    中文说明：先压缩再分段调用模型，返回 (合并后的事实字典或 None, 模型调用结果)；无有效段时直接跳过。
+    """
+    # 中文说明：长材料先压缩再分段，逐段调用模型，最后合并为一份完整事实；无有效段时返回空结果供上层降级。
     relevant = condense_relevant_material(raw_text)
     segments = split_material_into_segments(relevant, max_segment_chars=1600)
     if not segments:
@@ -603,6 +656,7 @@ async def run_llm_fact_extraction(
         or (trigger_reasons and any(r in ("STRUCTURED_TEXT_CONFLICT", "AMBIGUITY_IN_TEXT", "LONG_ARCHIVE_SEGMENTED") for r in trigger_reasons))
         or len(relevant) >= int(settings.CHAT_HARD_CASE_MIN_CHARS)
     )
+    # 疑难档案放宽超时，避免多段或长文本被过早中断
     timeout_sec = float(
         settings.CHAT_HARD_CASE_TIMEOUT_SEC if is_hard_case else settings.CHAT_EXTRACT_TIMEOUT_SEC
     )
@@ -655,6 +709,7 @@ async def run_llm_fact_extraction(
             parsed_segments.append(parsed)
 
     if not parsed_segments:
+        # 全部段解析失败时区分“有输出但格式错误”与“完全无输出”，便于上层定位原因
         if last_res and last_res.value:
             return None, ModelCallResult(None, "FALLBACK_PARSE_ERROR", total_latency_ms, "invalid_json")
         return None, last_res or ModelCallResult(None, "FALLBACK_EMPTY", total_latency_ms)
@@ -685,12 +740,17 @@ def merge_llm_facts_safely(
     evidence_map: dict[str, Any],
     llm_payload: Optional[dict[str, Any]],
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], list[str]]:
-    """Merge LLM-extracted facts, member attributes, and problem/intent analysis into eligibility_facts and retrieval_clues."""
+    """Merge LLM-extracted facts, member attributes, and problem/intent analysis into eligibility_facts and retrieval_clues.
+
+    中文说明：按字段分级落位模型结果——强证据事实并入准入事实，歧义与意向只进检索线索，并返回需追问的问题列表。
+    """
+    # 中文说明：模型结果按字段分级落位——身份/健康等强证据事实进 eligibility_facts，歧义与意向只进检索线索。
     extra_questions: list[str] = []
     if not llm_payload:
         return eligibility_facts, extracted_facts, clues, extra_questions
 
     # 1. Region / town supplement only when deterministic extraction missed it (never override conflict)
+    # 只在规则未抽到属地时用模型结果补位，绝不覆盖已有结论，避免模型改写属地
     if not eligibility_facts.get("region") and isinstance(llm_payload.get("region"), str):
         reg = extract_region(llm_payload["region"])
         if reg and reg != "江西省":
@@ -703,6 +763,7 @@ def merge_llm_facts_safely(
                     extracted_facts["town"] = tw
 
     # 2. Ambiguous identities -> ONLY retrieval_clues (never eligibility_facts!)
+    # 歧义身份只用于扩大政策检索范围，写入准入事实会直接影响资格判定
     for raw_ident in llm_payload.get("ambiguous_identities") or []:
         ident = _IDENTITY_ALIAS_MAP.get(str(raw_ident or "").strip(), str(raw_ident or "").strip())
         if ident in _VALID_IDENTITIES and ident not in (eligibility_facts.get("identities") or []):
@@ -717,6 +778,7 @@ def merge_llm_facts_safely(
     for raw_ident in llm_payload.get("confirmed_identities") or []:
         ident = _IDENTITY_ALIAS_MAP.get(str(raw_ident or "").strip(), str(raw_ident or "").strip())
         if ident not in _VALID_IDENTITIES:
+            # 模型可能输出枚举外名称，直接丢弃以免污染身份集合
             continue
         if ident == "低保对象" and (eligibility_facts.get("household_dibao_absent") or ambiguous_text_guard):
             continue
@@ -733,6 +795,7 @@ def merge_llm_facts_safely(
                 "高校毕业生": ("高校毕业生", "毕业"),
             }
             anchors = anchor_map.get(ident, ())
+            # 必须能在原文找到对应关键词锚点才采纳，防止模型凭常识臆造身份
             if not anchors or any(a in (raw_text or "") for a in anchors):
                 eligibility_facts["identities"].append(ident)
                 if ident not in extracted_facts.setdefault("identities", []):
@@ -750,6 +813,7 @@ def merge_llm_facts_safely(
 
     for bool_key in ("has_medical_need", "has_housing_need", "has_industry_need"):
         if bool_key == "has_housing_need" and eligibility_facts.get("housing_safe") is True:
+            # 已确认住房安全时不再接受模型的住房需求判定，避免与档案结论冲突
             continue
         if llm_payload.get(bool_key) is True and eligibility_facts.get(bool_key) is None:
             eligibility_facts[bool_key] = True
@@ -778,6 +842,7 @@ def merge_llm_facts_safely(
         q_str = str(rn.get("query") or prob).strip()
         willingness = str(rn.get("willingness") or "EXPLICIT").strip().upper()
         if not (prob or q_str):
+            # 既无问题描述也无检索词的需求项无法使用，跳过
             continue
         resolved_needs.append({
             "need_category": cat,
@@ -797,6 +862,34 @@ def merge_llm_facts_safely(
         if isinstance(arb, str) and arb.strip() and arb.strip() not in already_received:
             already_received.append(arb.strip())
 
+    # 4b. 养老险种「疑似职工养老」提示（仅提示，绝不进入 eligibility_facts / 待核验）
+    #
+    # 背景：`high_retirement_pension` 按金额阈值推断职工养老已停用（口径错误、无制度依据）。
+    # 但档案中确实可能出现“原单位为某厂、按月领取退休金”这类语义线索，纯规则无法可靠判断，
+    # 适合交给 LLM。该判断只作为经办人员的人工留意提示，不参与任何资格判定，
+    # 因此结果只写入 retrieval_clues，且不生成 pending_questions。
+    advisories = clues.setdefault("pension_scheme_advisories", [])
+    for adv in llm_payload.get("pension_scheme_advisories") or []:
+        if not isinstance(adv, dict):
+            continue
+        scheme = str(adv.get("scheme") or "").strip()
+        evidence = str(adv.get("evidence") or "").strip()
+        # 只接受明确枚举，且必须有原文依据，防止模型臆测
+        if scheme not in _VALID_PENSION_SCHEMES or not evidence:
+            continue
+        member = str(adv.get("member") or "整户").strip() or "整户"
+        confidence = str(adv.get("confidence") or "LOW").strip().upper()
+        if confidence not in ("HIGH", "MEDIUM", "LOW"):
+            confidence = "LOW"
+        item = {
+            "member": member,
+            "scheme": scheme,
+            "confidence": confidence,
+            "evidence": evidence,
+        }
+        if item not in advisories:
+            advisories.append(item)
+
     # 5. Conflicts & evidence preservation
     llm_ev = llm_payload.get("evidence")
     if isinstance(llm_ev, dict):
@@ -806,6 +899,7 @@ def merge_llm_facts_safely(
 
     for conf in llm_payload.get("conflicts") or []:
         if isinstance(conf, dict) and conf.get("detail"):
+            # 冲突需转化为向用户追问的问题，不能静默吞掉
             clues["conflicts"].append({"field": str(conf.get("field") or "unknown"), "detail": str(conf["detail"])})
             extra_questions.append(f"信息存在冲突：{conf['detail']}，请核实。")
 
@@ -834,6 +928,7 @@ def merge_llm_facts_safely(
                     ),
                     None,
                 )
+            # 称谓不完全一致时按基础称谓或包含关系兜底匹配，避免同一成员被重复建档
             if target is None:
                 target = {
                     "member_ref_id": f"P{len(existing_members) + 1:02d}",

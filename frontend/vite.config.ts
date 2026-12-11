@@ -3,11 +3,15 @@ import vue from '@vitejs/plugin-vue'
 
 export default defineConfig({
   plugins: [vue()],
+  build: {
+    // 生产构建显式关闭 sourcemap，防止暴露原始 Vue/TS 源码（安全报告 C-5）
+    sourcemap: false,
+  },
   server: {
     port: 5173,
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:8000',
+        target: 'http://127.0.0.1:8010',
         changeOrigin: true,
       },
     },

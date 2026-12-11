@@ -1,4 +1,8 @@
-"""Evidence-backed facts allowed to influence eligibility."""
+"""Evidence-backed facts allowed to influence eligibility.
+
+中文说明：本模块从多轮对话原文中提取“有原文证据支撑”的家庭事实，
+只有被准入规则确认的事实才允许参与后续资格判定，其余仅作展示或追问。
+"""
 
 import re
 
@@ -25,11 +29,19 @@ IDENTITIES = {
     "孤儿/困境儿童": r"(?:是|属于)?(?:孤儿|事实无人抚养儿童)",
     "高校毕业生": r"(?:是|属于)?(?:应届)?高校毕业生",
 }
-_POVERTY_CAUSE_RE = re.compile(r"因病|因残|因学|因灾|因意外事故|因务工就业不稳|因缺劳动力|因缺劳力|缺劳动力|缺劳力|缺资金|缺技术|缺土地")
+# 致贫原因正则由常量派生，保证与官方 10 项口径一致；
+# 注意：不再识别"因缺资金/因缺技术/因缺土地"（不在官方口径内）。
+from app.domain.matching.poverty_causes import POVERTY_CAUSES, normalize_poverty_cause_list
+
+_POVERTY_CAUSE_RE = re.compile(
+    "|".join(re.escape(c) for c in POVERTY_CAUSES)
+    + r"|因缺劳力|缺劳动力|缺劳力|因灾|因产业项目失败"
+)
 UNCERTAIN = re.compile(r"想了解|咨询|申请|能否|能不能|可不可以|是否|准备|计划|假设|如果|(?<!随时)可能|不确定|吗[？?]?$")
 
 
 def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
+    """从多轮对话原文中提取可准入的家庭事实，返回 (事实字典, 证据映射, 待核实问题列表)。"""
     facts = {"members": [], "identities": [], "poverty_causes": []}
     evidence = {}
     household_size = None
@@ -42,6 +54,7 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
         for sentence in re.split(r"[。；;！!\n]+|[，,](?=\s*(?:想了解|想咨询|能否|能不能|可不可以|可以(?:申请|办理|享受)|能(?:申请|办|领)|请问|是否(?:可以|符合|能)|准备|计划|打算))", turn):
             sentence = sentence.strip()
             if not sentence or UNCERTAIN.search(sentence):
+                # 含咨询、假设或申请意向的句子不算已确认事实，直接跳过
                 continue
             household_location_clauses = []
             address_owner = previous_role
@@ -58,6 +71,7 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
             region = extract_household_address("，".join(household_location_clauses))
             if region:
                 if facts.get("region") and facts["region"] != region and not re.search(r"更正|其实|实际|现已迁", sentence):
+                    # 不同属地且无更正语气时先标记冲突，最终清空属地并生成追问
                     region_conflict = True
                 else:
                     facts["region"] = region
@@ -83,21 +97,32 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
                 ("annual_household_income", r"家庭(?:年|总)收入"),
                 ("annual_per_capita_income", r"家庭人均(?:年|纯)?收入"),
                 ("rigid_expenses", r"(?:(?:大额)?刚性支出(?:总额|总金额)?\s*[：:]?\s*(?:总金额)?|教育、医疗等刚性支出总金额)"),
+                # 新增：规则 2/3 依赖的收入分项
+                ("wage_income", r"工资性收入(?:[^。；\n]{0,12}?总收入)?\s*[：:]?\s*(?:总收入\s*)?"),
+                ("business_income", r"生产经营性收入(?:[^。；\n]{0,12}?总收入)?\s*[：:]?\s*(?:总收入\s*)?"),
+                ("transfer_income", r"转移性收入(?:[^。；\n]{0,12}?总收入)?\s*[：:]?\s*(?:总收入\s*)?"),
+                ("property_income", r"财产性收入(?:[^。；\n]{0,12}?总收入)?\s*[：:]?\s*(?:总收入\s*)?"),
             ):
                 amount = re.search(rf"{label}\s*(?:为|是|[：:])?\s*(-?\d+(?:\.\d+)?)\s*元", sentence)
                 if amount:
-                    facts[field] = amount.group(1)
+                    # 收入分项字段统一转为浮点，便于后续做 ==0 与阈值比较
+                    raw_val = amount.group(1)
+                    facts[field] = float(raw_val) if field in (
+                        "wage_income", "business_income", "transfer_income", "property_income"
+                    ) else raw_val
                     evidence[field] = sentence
             roles = list(MEMBER_ROLE.finditer(sentence))
             if roles:
                 previous_role = roles[-1].group()
             elif re.match(r"本户|该户|全家|全户|整户|家庭|户口|所在", sentence):
+                # 句子切回整户主语时清空成员上下文，防止后续整户属性挂到上一成员
                 previous_role = None
             household_subject = re.match(r"(?:本户|该户|全家|全户|整户|家庭)(?:目前|当前)?(?:已)?(?:为|是|系|属于|认定为|被认定为)?", sentence)
             identity_text = sentence[household_subject.end():] if household_subject else sentence
             for identity, pattern in IDENTITIES.items():
                 label = identity.split("/")[0].split("(")[0]
                 if re.search(r"(?:不是|并非|不属于|未享受|不享受|已退出|取消|不纳入|无需纳入|暂不纳入|不符合纳入).{0,6}" + re.escape(label.removesuffix("对象")), sentence):
+                    # 明确否定时撤销整户身份认定，并同步清理对应证据
                     if household_subject or not previous_role or identity not in member_identities:
                         household_identities.discard(identity)
                         if identity in facts["identities"]:
@@ -119,11 +144,14 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
                     evidence[f"identity:{identity}"] = sentence
                     if identity in member_identities and (household_subject or not previous_role):
                         household_identities.add(identity)
-            cause_clause = re.search(r"(?:致贫原因|突出困难|主要风险|纳入原因)(?:为|是|[：:])?\s*([^。；;\n]+)", sentence)
+            # 只截取逗号前的致贫原因列举片段，防止后半句“其他自主应对能力相关情况”误命中「其他」
+            cause_clause = re.search(r"(?:致贫原因|突出困难|主要风险|纳入原因)(?:为|是|[：:])?\s*([^，,。；;\n]+)", sentence)
             if cause_clause:
-                found_causes = list(dict.fromkeys(_POVERTY_CAUSE_RE.findall(cause_clause.group(1))))
+                found_causes = normalize_poverty_cause_list(_POVERTY_CAUSE_RE.findall(cause_clause.group(1)))
                 if found_causes:
-                    facts["poverty_causes"] = list(dict.fromkeys([*facts["poverty_causes"], *found_causes]))
+                    facts["poverty_causes"] = normalize_poverty_cause_list(
+                        [*facts["poverty_causes"], *found_causes]
+                    )
                     evidence["poverty_causes"] = sentence
             for field, pattern in (
                 ("has_medical_need", MEDICAL_FACT),
@@ -167,11 +195,13 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
                 re.match(r"(?:具有)?江西(?:省)?户籍|(?:非江西|没有江西)(?:省)?户籍|户籍(?:地|地址)?[在为是：:]|户口[在为是：:]|未就业|目前(?:未就业|无业|待业)|(?:未|已|正在)参加|正在缴纳|(?:正在)?(?:读|上|就读)|已毕业|在读", sentence)
                 and not re.search(r"人数|\d+\s*人", sentence)
             ):
+                # 省略主语的续句按上一成员补全称谓，保证属性落到正确成员
                 member_text = f"{previous_role}，{sentence}"
             for member in HouseholdFactExtractor._extract_members(member_text):
                 if member["role_name"].startswith("成员") and not re.search(
                     re.escape(member["role_name"]) + r"(?![0-9])", member_text
                 ):
+                    # 占位称谓“成员N”在原文无对应编号时多为误抽，跳过
                     continue
                 role = member["role_name"]
                 prior = next((m for m in facts["members"] if m["role_name"] == role), None)
@@ -226,6 +256,7 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
                             evidence[evidence_key] = sentence
                             continue
                         if key == "age" and prior.get(key) not in (None, value) and not re.search(r"更正|实际|其实", sentence):
+                            # 同一成员年龄前后矛盾且无更正说明时，先摘除年龄并记录待核实
                             member_conflicts.add(role)
                             prior.pop(key, None)
                             evidence.pop(evidence_key, None)
@@ -240,6 +271,7 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
         identity for identity, key in member_identities.items()
         if identity not in household_identities and any(m.get(key) is True for m in facts["members"])
     ]
+    # 身份仅由个别成员命中时记为“仅部分成员享受”，后续按成员分别套用政策
     for identity, key in member_identities.items():
         if identity not in household_identities and identity not in member_only and any(
             m.get(key) is False for m in facts["members"]
@@ -254,10 +286,12 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
         evidence["has_student"] = next(value for key, value in evidence.items() if key.endswith(":is_student"))
     questions = []
     if region_conflict:
+        # 属地存在歧义时宁可留空并追问，也不能带错属地进入匹配
         facts.pop("region", None)
         evidence.pop("region", None)
         questions.append("原文提到不同地区，请确认这户用于申请的属地。")
     if household_size is not None and len(facts["members"]) > household_size:
+        # 成员数超过原文户人数，说明抽取可能串户，整批成员回退并请用户确认
         facts["members"] = []
         facts.pop("has_student", None)
         evidence.pop("has_student", None)
@@ -275,15 +309,18 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
     joined_history = "\n".join(history)
     is_archive_doc = household_size is not None and "一、家庭基本情况" in joined_history
     is_village_no_civil = bool(re.search(r"村民[，,]\s*\d+\s*人", joined_history)) and "无公职人员" in joined_history
+    # 村级档案明确“无公职人员”时，普通家庭成员不可能参加职工养老，可安全判定为非职工参保
     for idx, mem in enumerate(facts["members"], start=1):
         mem.setdefault("member_ref_id", f"P{idx:02d}")
         HouseholdFactExtractor._finalize_member_student_status(mem)
         if mem.get("is_student") is None and is_archive_doc:
+            # 标准档案已列全成员，未标注在读即视为非在校生
             mem["is_student"] = False
         if mem.get("boarding") is None and (
             (mem.get("is_student") is not False and mem.get("boarding_fee") == 0)
             or (mem.get("education_stages") and set(mem["education_stages"]) <= {"小学", "学前"})
         ):
+            # 小学/学前阶段且无寄宿费记录，按走读处理
             mem["boarding"] = False
         if (
             is_village_no_civil
@@ -300,13 +337,17 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
     ):
         facts["has_student"] = False
     if re.search(r"(?:养老金或离退休金|养老保险金|养老金|离退休金|退休金)\s*[：:]?\s*[1-9]\d*(?:\.\d+)?\s*元", joined_history):
-        is_high_retire = facts.get("high_retirement_pension") is True
         for mem in facts["members"]:
             if (mem.get("age") or 0) >= 60 and mem.get("receives_pension") is None:
                 mem["receives_pension"] = True
+            # 已核实按月领取养老金 ⇒ 必然已参加城乡居民基本养老保险（制度前提，非推断）。
+            # 直接认定，不再受户级金额阈值或劳动能力画像影响。
+            if (mem.get("age") or 0) >= 60 and mem.get("receives_pension") is True:
+                if mem.get("pension_insurance_enrolled") is None:
+                    mem["pension_insurance_enrolled"] = True
+                continue
             if (
-                not is_high_retire
-                and (mem.get("age") or 0) >= 60
+                (mem.get("age") or 0) >= 60
                 and mem.get("pension_insurance_enrolled") is None
                 and is_non_employee_insurance_member(mem, facts)
             ):
@@ -327,7 +368,7 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
     has_dibao_money = bool(re.search(r"低保金\s*[：:]?\s*[1-9]", joined_history))
     has_tek_money = bool(re.search(r"特困(?:供养)?金\s*[：:]?\s*[1-9]", joined_history))
     has_wage_income = bool(re.search(r"工资性收入\s*[：:]\s*(?:总收入\s*)?[1-9]", joined_history))
-
+    # 上面三个标志用于消解“低保或特困”这类模板合并表述，金额/工资为 0 时不能作为已享受依据
     # 若整户有低保金，但某成员明确标注“未享受低保”（如部分成员分户/单人保），纳入 member_only_identities 避免误套用至未享受成员
     if "低保对象" in facts["identities"] and any(m.get("receives_dibao") is False for m in facts["members"]):
         mo_list = facts.setdefault("member_only_identities", [])
@@ -381,6 +422,7 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
             joined_history,
         )
     ) and "低保对象" not in facts["identities"]
+    # 原文存在“低保或特困”“拟申请低保”等歧义时，不能反推为“整户未享受低保”
     if (
         "低保对象" not in facts["identities"]
         and facts.get("household_dibao_absent") is None
@@ -415,6 +457,7 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
         *(facts.get("health_tags") or []),
         *(ht for m in facts["members"] for ht in (m.get("health_tags") or [])),
     ]))
+    # 把成员级健康标签上卷为家庭级，供整户政策条件使用
     if fam_health:
         facts["health_tags"] = fam_health
     fam_stages = list(dict.fromkeys([

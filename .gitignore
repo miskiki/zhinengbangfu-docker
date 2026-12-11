@@ -31,3 +31,9 @@ Thumbs.db
 # 政策样本数据（含联系方式，不入库）
 /政策文件/
 /policy_files/
+
+# 本地基线/验收快照与开发过程缓存（不入库）
+/baseline_*.json
+/acceptance_report_*.json
+/live_acceptance_*.json
+/.superpowers/

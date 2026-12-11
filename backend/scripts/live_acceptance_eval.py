@@ -7,6 +7,8 @@ Usage:
 
   Round 2 (Full 50-household 20+20+10 acceptance + single-household + GPU co-location concurrency check):
     python backend/scripts/live_acceptance_eval.py --round 2 --max-single-sec 8.0 --max-batch50-sec 90.0
+
+本脚本直接请求已启动的后端服务，做两轮现场验收：第一轮单户基线对比，第二轮 50 户分块验收与并发探测。
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ DEFAULT_FAMILIES_FILE = ROOT.parent / "batch-api-console" / "src" / "data" / "fa
 
 
 def load_families(path: Path) -> list[dict[str, Any]]:
+    """读取 families.json 并规整为接口入参；档案文本缺少地区前缀时补上 region_full，保证地区识别可用。"""
     data = json.loads(path.read_text(encoding="utf-8"))
     return [
         {
@@ -34,6 +37,7 @@ def load_families(path: Path) -> list[dict[str, Any]]:
             "region": f.get("region_full") or f.get("region"),
             "surveys": f.get("surveys") or [],
             "family_resources": f.get("family_resources"),
+            # 档案原文已含城市或区县名就不再重复拼接，否则补上 region_full 以便后端识别地区
             "raw_text": (
                 (f.get("archive_text") or f.get("raw_text") or "")
                 if (f.get("city") or "") in (f.get("archive_text") or f.get("raw_text") or "")
@@ -46,6 +50,7 @@ def load_families(path: Path) -> list[dict[str, Any]]:
 
 
 async def check_system_readiness(client: httpx.AsyncClient) -> dict[str, Any]:
+    """调用健康检查与模型配置接口，打印服务版本、三类模型状态及向量索引进度，并返回模型配置。"""
     health = (await client.get("/health")).json()
     models = (await client.get("/api/v1/models")).json()
     idx = models.get("embedding_index") or {}
@@ -68,6 +73,7 @@ async def run_batch_call(
     chunk_index: int = 1,
     chunk_total: int = 1,
 ) -> tuple[dict[str, Any], float]:
+    """发送一次批量推荐请求，返回响应 JSON 与本次调用耗时（毫秒）；超时放宽到 180 秒以容纳大模型慢响应。"""
     t0 = time.perf_counter()
     resp = await client.post(
         "/api/v1/recommendations/batch",
@@ -87,6 +93,7 @@ async def run_batch_call(
 
 
 def summarize_results(results: list[dict[str, Any]]) -> dict[str, Any]:
+    """按户汇总推荐结果：记录措施/线索、模型使用状态与阶段耗时，并统计检索来源和模型调用次数。"""
     by_id: dict[str, dict[str, Any]] = {}
     source_counts: dict[str, int] = {}
     model_counts: dict[str, dict[str, int]] = {}
@@ -111,6 +118,7 @@ def summarize_results(results: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def compare_snapshots(before: dict[str, Any], after: dict[str, Any]) -> None:
+    """对比两次快照：统计推荐集合变化、增删项数量、同集合下的 Top-3 排序变化及检索来源分布。"""
     b_map = before["summary"]["by_id"]
     a_map = after["summary"]["by_id"]
     changed_items = 0
@@ -120,6 +128,7 @@ def compare_snapshots(before: dict[str, Any], after: dict[str, Any]) -> None:
     for fid, a in a_map.items():
         b = b_map.get(fid)
         if not b:
+            # 基线中不存在的家庭直接跳过，避免把新增样本误算成推荐变化
             continue
         b_set, a_set = set(b["items"]), set(a["items"])
         if b_set != a_set:
@@ -136,6 +145,7 @@ def compare_snapshots(before: dict[str, Any], after: dict[str, Any]) -> None:
 
 
 async def run_round_1(client: httpx.AsyncClient, families: list[dict[str, Any]], args: argparse.Namespace) -> None:
+    """第一轮：逐户串行调用并记录单户耗时，打印 P50/P95/Max 与模型、检索来源统计，可按参数保存或对比基线快照。"""
     sample = families[: args.sample_size]
     single_latencies: list[float] = []
     all_results: list[dict[str, Any]] = []
@@ -149,6 +159,7 @@ async def run_round_1(client: httpx.AsyncClient, families: list[dict[str, Any]],
 
     summary = summarize_results(all_results)
     p50 = statistics.median(single_latencies)
+    # 样本量小时按下标取 95 分位，避免 numpy 依赖；越界时回退到首个元素
     p95 = sorted(single_latencies)[max(0, int(len(single_latencies) * 0.95) - 1)]
     print(f"  Single-family latency: P50={p50:.1f}ms P95={p95:.1f}ms Max={max(single_latencies):.1f}ms")
     print(f"  Models used counts: {summary['model_counts']}")
@@ -169,6 +180,7 @@ async def run_round_1(client: httpx.AsyncClient, families: list[dict[str, Any]],
 
 
 async def run_round_2(client: httpx.AsyncClient, families: list[dict[str, Any]], args: argparse.Namespace) -> int:
+    """第二轮：单户探测 + 50 户 20+20+10 分块验收，可选并发争用测试；返回 0 表示通过、2 表示未达标。"""
     # 1. Single household probe
     _, single_ms = await run_batch_call(
         client, [families[0]], request_id="R2_SINGLE", batch_task_id="R2_SINGLE_PROBE"
@@ -176,6 +188,7 @@ async def run_round_2(client: httpx.AsyncClient, families: list[dict[str, Any]],
     single_sec = single_ms / 1000.0
 
     # 2. Full 50-household 20 + 20 + 10 batch (exact batch-api-console cadence)
+    # 分块节奏与前端控制台保持一致，避免验收结果与真实使用场景不一致
     f50 = families[:50]
     task_id = f"R2_50_{int(time.time())}"
     chunk_times: list[float] = []
@@ -201,6 +214,7 @@ async def run_round_2(client: httpx.AsyncClient, families: list[dict[str, Any]],
     # 3. Optional GPU co-location contention test (2 concurrent 5-family requests)
     contend_sec = 0.0
     if args.test_contention:
+        # 两路请求并发发出，用于观察同卡部署时显存/算力争用对时延的影响
         t_c0 = time.perf_counter()
         await asyncio.gather(
             run_batch_call(client, f50[:5], request_id=f"{task_id}_C1", batch_task_id=f"{task_id}_CONTEND"),
@@ -221,6 +235,7 @@ async def run_round_2(client: httpx.AsyncClient, families: list[dict[str, Any]],
     gate_single = single_sec <= args.max_single_sec
     gate_batch = batch50_sec <= args.max_batch50_sec
     gate_matched = matched >= args.min_matched_50
+    # 三项门槛必须同时满足，任一不达标即判定本轮验收失败
     passed = gate_single and gate_batch and gate_matched
     print(f"\n  Acceptance Gate Result: {'PASS' if passed else 'FAIL'} "
           f"(single={gate_single}, batch50={gate_batch}, matched={gate_matched})")
@@ -241,6 +256,7 @@ async def run_round_2(client: httpx.AsyncClient, families: list[dict[str, Any]],
 
 
 async def async_main(args: argparse.Namespace) -> int:
+    """加载家庭样本并建立 HTTP 客户端，先做系统就绪检查，再按 --round 分发到对应轮次。"""
     families = load_families(Path(args.families_file))
     async with httpx.AsyncClient(base_url=args.base_url.rstrip("/")) as client:
         await check_system_readiness(client)
@@ -251,6 +267,7 @@ async def async_main(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    """解析命令行参数并启动异步验收流程，返回进程退出码。"""
     parser = argparse.ArgumentParser(description="Two-round live acceptance & latency evaluator.")
     parser.add_argument("--base-url", default="http://127.0.0.1:8000")
     parser.add_argument("--families-file", default=str(DEFAULT_FAMILIES_FILE))
