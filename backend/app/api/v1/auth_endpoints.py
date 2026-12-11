@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import secrets
 import uuid
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -42,6 +43,8 @@ from app.infrastructure.security.auth import (
 )
 
 auth_router = APIRouter(prefix="/api/v1", tags=["Auth & RBAC"])
+# 保护首次注册自动成为默认本地管理员的并发判空临界区，防止并发注册产生多个管理员
+_initial_admin_register_lock = asyncio.Lock()
 
 
 class LoginRequest(BaseModel):
@@ -55,7 +58,7 @@ class LoginRequest(BaseModel):
 
 
 class RegisterRequest(BaseModel):
-    """普通账号自助注册请求载荷（邮箱账号 + 密码 + 图形验证码，角色固定为 user）。"""
+    """邮箱账号自助注册请求载荷（系统首个新注册账号自动设为默认本地管理员，其余固定为普通账号 user）。"""
 
     account: Optional[str] = Field(default=None, max_length=64)
     username: Optional[str] = Field(default=None, max_length=64)
@@ -148,6 +151,18 @@ def _serialize_me(user: UserAccount) -> dict:
     }
 
 
+@auth_router.get("/auth/bootstrap-status")
+async def get_auth_bootstrap_status(db: AsyncSession = Depends(get_db)):
+    """查询系统是否处于新部署初始化阶段（尚无任何注册账号时，首个注册账号将自动成为默认本地管理员）。"""
+    total_users = int(
+        (await db.execute(select(func.count(UserAccount.user_id)))).scalar_one() or 0
+    )
+    return {
+        "has_users": total_users > 0,
+        "needs_initial_admin": total_users == 0,
+    }
+
+
 @auth_router.get("/auth/captcha")
 async def get_auth_captcha():
     """生成登录/注册用的一次性图形验证码图片与校验标识。"""
@@ -200,29 +215,50 @@ async def register(
     response: Response,
     db: AsyncSession = Depends(get_db),
 ):
-    """自助注册普通邮箱账号（固定 role='user'），需通过一次性图形验证码核验。"""
+    """自助注册邮箱账号：当系统中尚无任何账号（新机器首次部署）时，首个注册账号自动设为默认本地管理员（admin），后续账号严格锁定为普通账号（user）。"""
     verify_and_consume_captcha(body.captcha_id, body.captcha_code)
     username = validate_username(body.account or body.username or "")
     validate_password_strength(body.password)
     display_name = (body.display_name or "").strip() or username.split("@", 1)[0]
 
-    exists = (
-        await db.execute(select(UserAccount).where(UserAccount.username == username))
-    ).scalar_one_or_none()
-    if exists is not None:
-        raise HTTPException(status_code=409, detail="该邮箱账号已注册，请直接登录或更换邮箱。")
+    async with _initial_admin_register_lock:
+        exists = (
+            await db.execute(select(UserAccount).where(UserAccount.username == username))
+        ).scalar_one_or_none()
+        if exists is not None:
+            raise HTTPException(status_code=409, detail="该邮箱账号已注册，请直接登录或更换邮箱。")
 
-    user = UserAccount(
-        user_id=f"USR_{uuid.uuid4().hex[:12].upper()}",
-        username=username,
-        display_name=display_name,
-        role="user",  # 自助注册严格锁定普通账号权限，严禁越权提权
-        password_hash=hash_password(body.password),
-        department=(body.department or "").strip(),
-        is_active=True,
-    )
-    db.add(user)
-    await db.commit()
+        total_users = int(
+            (await db.execute(select(func.count(UserAccount.user_id)))).scalar_one() or 0
+        )
+        is_initial_admin = total_users == 0
+        assigned_role = "admin" if is_initial_admin else "user"
+        department = (body.department or "").strip() or ("系统管理组" if is_initial_admin else "")
+
+        user = UserAccount(
+            user_id=f"USR_{uuid.uuid4().hex[:12].upper()}",
+            username=username,
+            display_name=display_name,
+            role=assigned_role,  # 仅新部署首个注册账号自动成为默认本地管理员，其余严禁越权提权
+            password_hash=hash_password(body.password),
+            department=department,
+            is_active=True,
+        )
+        db.add(user)
+        await db.flush()
+        if is_initial_admin:
+            # 首个本地管理员自动接管初始化阶段尚未归属用户的历史会话与默认外部凭证创建人
+            await db.execute(
+                update(Conversation)
+                .where(Conversation.owner_user_id.is_(None))
+                .values(owner_user_id=user.user_id)
+            )
+            await db.execute(
+                update(ApiClientCredential)
+                .where(ApiClientCredential.created_by == "SYSTEM_BOOTSTRAP")
+                .values(created_by=user.user_id)
+            )
+        await db.commit()
 
     raw_token, sess = await issue_user_session(
         db,
@@ -235,6 +271,7 @@ async def register(
         "access_token": raw_token,
         "token_type": "bearer",
         "expires_at": sess.expires_at.isoformat(),
+        "is_initial_admin": is_initial_admin,
         "user": _serialize_me(user),
     }
 

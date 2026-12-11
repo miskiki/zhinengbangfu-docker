@@ -162,6 +162,9 @@ class Settings(BaseSettings):
     AUTH_SESSION_TTL_HOURS: int = int(os.getenv("AUTH_SESSION_TTL_HOURS", "24"))
     AUTH_LOGIN_MAX_ATTEMPTS: int = int(os.getenv("AUTH_LOGIN_MAX_ATTEMPTS", "10"))
     AUTH_LOGIN_WINDOW_SECONDS: int = int(os.getenv("AUTH_LOGIN_WINDOW_SECONDS", "300"))
+    # 新机器部署默认不预置硬编码账号，由系统中第一个新注册的账号自动成为默认本地管理员；
+    # 若仅需演示环境预置默认管理员/普通账号，可在环境变量显式设置 AUTH_SEED_DEFAULT_ACCOUNTS=true
+    AUTH_SEED_DEFAULT_ACCOUNTS: bool = os.getenv("AUTH_SEED_DEFAULT_ACCOUNTS", "false").lower() in ("true", "1", "yes")
     DEFAULT_ADMIN_USERNAME: str = os.getenv("DEFAULT_ADMIN_USERNAME", "admin@zhice.com")
     DEFAULT_ADMIN_PASSWORD: str = os.getenv("DEFAULT_ADMIN_PASSWORD", "Admin@2026")
     DEFAULT_USER_USERNAME: str = os.getenv("DEFAULT_USER_USERNAME", "demo@zhice.com")

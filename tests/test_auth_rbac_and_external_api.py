@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import secrets
 import sys
@@ -11,12 +12,15 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import delete
 
 BACKEND = Path(__file__).resolve().parents[1] / "backend"
 if str(BACKEND) not in sys.path:
     sys.path.insert(0, str(BACKEND))
 
 from app.config import settings  # noqa: E402
+from app.infrastructure.db.models import UserAccount, UserAuthSession  # noqa: E402
+from app.infrastructure.db.session import AsyncSessionLocal  # noqa: E402
 from app.infrastructure.security.auth import _captcha_store, compute_external_signature  # noqa: E402
 from app.main import app  # noqa: E402
 
@@ -77,9 +81,96 @@ def _login(client: TestClient, account: str, password: str) -> tuple[str, dict]:
     return data["access_token"], data["user"]
 
 
+def _clear_all_users() -> None:
+    """清空测试库中的账号与登录会话表，模拟全新机器首次部署的空库状态。"""
+
+    async def _wipe() -> None:
+        async with AsyncSessionLocal() as db:
+            await db.execute(delete(UserAuthSession))
+            await db.execute(delete(UserAccount))
+            await db.commit()
+
+    asyncio.run(_wipe())
+
+
+def _register(client: TestClient, account: str, password: str, display_name: str = "测试账号") -> dict:
+    """使用邮箱账号 + 密码 + 图形验证码执行自助注册并返回响应 JSON。"""
+    cid, code = _issue_captcha(client)
+    res = client.post(
+        "/api/v1/auth/register",
+        json={
+            "account": account,
+            "password": password,
+            "display_name": display_name,
+            "captcha_id": cid,
+            "captcha_code": code,
+        },
+    )
+    assert res.status_code == 201, res.text
+    return res.json()
+
+
+def _ensure_admin_token(client: TestClient) -> tuple[str, dict]:
+    """确保测试库存在本地管理员账号并返回其登录令牌与档案（兼容空库首个注册即管理员与存量默认管理员）。"""
+    status_res = client.get("/api/v1/auth/bootstrap-status")
+    assert status_res.status_code == 200
+    if status_res.json().get("needs_initial_admin"):
+        reg = _register(client, settings.DEFAULT_ADMIN_USERNAME, settings.DEFAULT_ADMIN_PASSWORD, "初始本地管理员")
+        assert reg["user"]["role"] == "admin"
+        return reg["access_token"], reg["user"]
+    return _login(client, settings.DEFAULT_ADMIN_USERNAME, settings.DEFAULT_ADMIN_PASSWORD)
+
+
+def test_first_registered_user_becomes_default_local_admin_on_fresh_deploy():
+    """新机器首次部署（空账号表）时，第一个新注册的账号自动成为默认本地管理员，后续注册账号严格为普通用户。"""
+    first_admin_email = f"first_admin_{uuid.uuid4().hex[:6]}@zhice.com"
+    second_user_email = f"second_user_{uuid.uuid4().hex[:6]}@zhice.com"
+    with TestClient(app) as client:
+        _clear_all_users()
+
+        # 空库状态：提示需要初始化首个本地管理员
+        bs_before = client.get("/api/v1/auth/bootstrap-status")
+        assert bs_before.status_code == 200
+        assert bs_before.json() == {"has_users": False, "needs_initial_admin": True}
+
+        # 第 1 个注册账号 -> 自动成为默认本地管理员
+        first_data = _register(client, first_admin_email, "FirstAdmin@2026", "首个部署管理员")
+        assert first_data["is_initial_admin"] is True
+        assert first_data["user"]["role"] == "admin"
+        assert first_data["user"]["username"] == first_admin_email.lower()
+        assert first_data["user"]["permissions"]["can_manage_models"] is True
+        assert first_data["user"]["permissions"]["can_manage_users"] is True
+        assert first_data["user"]["permissions"]["can_manage_api_clients"] is True
+
+        hdr_admin = {"Authorization": f"Bearer {first_data['access_token']}"}
+        assert client.get("/api/v1/models", headers=hdr_admin).status_code == 200
+        assert client.get("/api/v1/admin/users", headers=hdr_admin).status_code == 200
+        assert client.get("/api/v1/admin/api-clients", headers=hdr_admin).status_code == 200
+
+        # 注册完首个管理员后，初始化状态立即关闭
+        bs_after = client.get("/api/v1/auth/bootstrap-status")
+        assert bs_after.status_code == 200
+        assert bs_after.json() == {"has_users": True, "needs_initial_admin": False}
+
+        # 第 2 个注册账号 -> 严格锁定为普通账号，禁止越权访问管理接口
+        second_data = _register(client, second_user_email, "SecondUser@2026", "后续普通经办")
+        assert second_data["is_initial_admin"] is False
+        assert second_data["user"]["role"] == "user"
+        assert second_data["user"]["permissions"]["can_manage_users"] is False
+
+        hdr_user = {"Authorization": f"Bearer {second_data['access_token']}"}
+        assert client.get("/api/v1/conversations", headers=hdr_user).status_code == 200
+        assert client.get("/api/v1/models", headers=hdr_user).status_code == 403
+        assert client.get("/api/v1/admin/users", headers=hdr_user).status_code == 403
+
+        # 清理恢复默认管理员，避免影响后续测试按 DEFAULT_ADMIN_USERNAME 登录
+        _clear_all_users()
+
+
 def test_captcha_and_email_account_validation():
     """登录与注册必须校验图形验证码（一次性）及有效邮箱格式账号。"""
     with TestClient(app) as client:
+        _ensure_admin_token(client)
         cid, code = _issue_captcha(client)
 
         # 错误验证码 -> 400
@@ -138,9 +229,10 @@ def test_unauthenticated_access_blocked_on_all_sensitive_endpoints():
 
 
 def test_register_and_rbac_ordinary_user_cannot_access_admin_settings():
-    """自助注册邮箱账号固定生成普通角色，可使用业务功能，但对模型/校核/导入/账号管理一律返回 403。"""
+    """在系统已有首个管理员后，自助注册邮箱账号固定生成普通角色，可使用业务功能，但对模型/校核/导入/账号管理一律返回 403。"""
     email = f"user_{uuid.uuid4().hex[:8]}@zhice.test"
     with TestClient(app) as client:
+        _ensure_admin_token(client)
         cid, code = _issue_captcha(client)
         reg = client.post(
             "/api/v1/auth/register",
@@ -180,6 +272,7 @@ def test_strict_session_isolation_between_accounts():
     email_a = f"alice_{uuid.uuid4().hex[:6]}@zhice.test"
     email_b = f"bob_{uuid.uuid4().hex[:6]}@zhice.test"
     with TestClient(app) as client:
+        _ensure_admin_token(client)
         cid_a, code_a = _issue_captcha(client)
         res_a = client.post(
             "/api/v1/auth/register",
@@ -237,7 +330,7 @@ def test_admin_can_manage_users_and_deactivation_revokes_sessions():
     """管理员可管理所有系统设置与邮箱账号，停用目标账号后该账号已登录会话即时失效。"""
     target_email = f"staff_{uuid.uuid4().hex[:6]}@zhice.test"
     with TestClient(app) as client:
-        admin_tok, admin_info = _login(client, settings.DEFAULT_ADMIN_USERNAME, settings.DEFAULT_ADMIN_PASSWORD)
+        admin_tok, admin_info = _ensure_admin_token(client)
         assert admin_info["role"] == "admin"
         hdr_admin = {"Authorization": f"Bearer {admin_tok}"}
 

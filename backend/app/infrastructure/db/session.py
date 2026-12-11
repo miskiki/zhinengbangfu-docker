@@ -143,60 +143,71 @@ def _ensure_schema_migrations(sync_conn: Any) -> None:
 
 
 async def _bootstrap_auth_and_api_clients(session: AsyncSession) -> None:
-    """初始化默认管理员/普通演示账号及局域网外部测试子系统 API 凭证，并归属历史未标记会话。"""
+    """初始化局域网外部测试子系统 API 凭证；仅在显式开启 AUTH_SEED_DEFAULT_ACCOUNTS 时预置演示账号，否则由首个新注册账号自动成为默认本地管理员。"""
     from app.infrastructure.security.auth import hash_password
 
-    admin_username = (settings.DEFAULT_ADMIN_USERNAME or "admin@zhice.com").strip().lower()
-    admin_row = (
-        await session.execute(select(UserAccount).where(UserAccount.user_id == "USR_ADMIN_DEFAULT"))
-    ).scalar_one_or_none()
-    if admin_row is None:
+    admin_row: Any = None
+    if settings.AUTH_SEED_DEFAULT_ACCOUNTS:
+        admin_username = (settings.DEFAULT_ADMIN_USERNAME or "admin@zhice.com").strip().lower()
         admin_row = (
-            await session.execute(select(UserAccount).where(UserAccount.username == admin_username))
+            await session.execute(select(UserAccount).where(UserAccount.user_id == "USR_ADMIN_DEFAULT"))
         ).scalar_one_or_none()
-    if admin_row is None:
-        admin_row = UserAccount(
-            user_id="USR_ADMIN_DEFAULT",
-            username=admin_username,
-            display_name="系统管理员",
-            role="admin",
-            password_hash=hash_password(settings.DEFAULT_ADMIN_PASSWORD or "Admin@2026"),
-            department="系统管理组",
-            is_active=True,
-        )
-        session.add(admin_row)
-    elif admin_row.user_id == "USR_ADMIN_DEFAULT" and (
-        "@" not in (admin_row.username or "") or (admin_row.username or "").endswith(".local")
-    ):
-        # 将旧版非标准后缀默认管理员账号平滑升级为常规邮箱后缀
-        admin_row.username = admin_username
-
-    demo_username = (settings.DEFAULT_USER_USERNAME or "demo@zhice.com").strip().lower()
-    if demo_username and demo_username != admin_username:
-        demo_row = (
-            await session.execute(select(UserAccount).where(UserAccount.user_id == "USR_DEMO_DEFAULT"))
-        ).scalar_one_or_none()
-        if demo_row is None:
-            demo_row = (
-                await session.execute(select(UserAccount).where(UserAccount.username == demo_username))
+        if admin_row is None:
+            admin_row = (
+                await session.execute(select(UserAccount).where(UserAccount.username == admin_username))
             ).scalar_one_or_none()
-        if demo_row is None:
-            session.add(
-                UserAccount(
-                    user_id="USR_DEMO_DEFAULT",
-                    username=demo_username,
-                    display_name="业务经办员",
-                    role="user",
-                    password_hash=hash_password(settings.DEFAULT_USER_PASSWORD or "User@2026"),
-                    department="基层帮扶业务组",
-                    is_active=True,
-                )
+        if admin_row is None:
+            admin_row = UserAccount(
+                user_id="USR_ADMIN_DEFAULT",
+                username=admin_username,
+                display_name="系统管理员",
+                role="admin",
+                password_hash=hash_password(settings.DEFAULT_ADMIN_PASSWORD or "Admin@2026"),
+                department="系统管理组",
+                is_active=True,
             )
-        elif demo_row.user_id == "USR_DEMO_DEFAULT" and (
-            "@" not in (demo_row.username or "") or (demo_row.username or "").endswith(".local")
+            session.add(admin_row)
+        elif admin_row.user_id == "USR_ADMIN_DEFAULT" and (
+            "@" not in (admin_row.username or "") or (admin_row.username or "").endswith(".local")
         ):
-            # 将旧版非标准后缀默认演示账号平滑升级为常规邮箱后缀
-            demo_row.username = demo_username
+            # 将旧版非标准后缀默认管理员账号平滑升级为常规邮箱后缀
+            admin_row.username = admin_username
+
+        demo_username = (settings.DEFAULT_USER_USERNAME or "demo@zhice.com").strip().lower()
+        if demo_username and demo_username != admin_username:
+            demo_row = (
+                await session.execute(select(UserAccount).where(UserAccount.user_id == "USR_DEMO_DEFAULT"))
+            ).scalar_one_or_none()
+            if demo_row is None:
+                demo_row = (
+                    await session.execute(select(UserAccount).where(UserAccount.username == demo_username))
+                ).scalar_one_or_none()
+            if demo_row is None:
+                session.add(
+                    UserAccount(
+                        user_id="USR_DEMO_DEFAULT",
+                        username=demo_username,
+                        display_name="业务经办员",
+                        role="user",
+                        password_hash=hash_password(settings.DEFAULT_USER_PASSWORD or "User@2026"),
+                        department="基层帮扶业务组",
+                        is_active=True,
+                    )
+                )
+            elif demo_row.user_id == "USR_DEMO_DEFAULT" and (
+                "@" not in (demo_row.username or "") or (demo_row.username or "").endswith(".local")
+            ):
+                # 将旧版非标准后缀默认演示账号平滑升级为常规邮箱后缀
+                demo_row.username = demo_username
+    else:
+        # 存量机器若已有管理员账号，优先定位以便归属未标记历史会话；全新机器此时为空，等待首个注册账号成为本地管理员
+        admin_row = (
+            await session.execute(
+                select(UserAccount)
+                .where(UserAccount.role == "admin", UserAccount.is_active == True)  # noqa: E712
+                .order_by(UserAccount.created_at.asc())
+            )
+        ).scalars().first()
 
     existing_clients = (await session.execute(select(ApiClientCredential))).scalars().all()
     if not existing_clients:
@@ -208,17 +219,18 @@ async def _bootstrap_auth_and_api_clients(session: AsyncSession) -> None:
                 api_secret=settings.EXTERNAL_API_DEFAULT_SECRET,
                 scopes=["batch:recommend", "policy:read"],
                 is_active=True,
-                created_by=admin_row.user_id,
+                created_by=admin_row.user_id if admin_row is not None else "SYSTEM_BOOTSTRAP",
             )
         )
 
     await session.flush()
-    # 存量未归属用户的历史会话统一划归默认管理员，避免跨账号越权泄漏给新注册普通账号
-    await session.execute(
-        update(Conversation)
-        .where(Conversation.owner_user_id.is_(None))
-        .values(owner_user_id=admin_row.user_id)
-    )
+    # 若库中已有管理员，将存量未归属用户的历史会话统一划归管理员；全新空库由首个注册管理员接管
+    if admin_row is not None:
+        await session.execute(
+            update(Conversation)
+            .where(Conversation.owner_user_id.is_(None))
+            .values(owner_user_id=admin_row.user_id)
+        )
 
 
 async def init_db() -> None:

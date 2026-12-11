@@ -1,4 +1,4 @@
-﻿# 一键把当前项目同步到 GitHub 备份仓库
+# 一键把当前项目同步到 GitHub 备份仓库
 # 用法：在项目根目录执行  .\sync_to_github.ps1
 # 说明：只同步源码与配置，自动排除依赖、缓存、构建产物、政策数据与本地 .env
 $ErrorActionPreference = 'Continue'

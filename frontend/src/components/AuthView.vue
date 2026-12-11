@@ -129,6 +129,14 @@
           </button>
         </div>
 
+        <div v-if="needsInitialAdmin && mode === 'register'" class="auth-bootstrap-note" role="status">
+          <svg class="ic ic-sm" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 3l8 3v6c0 5-3.3 8-8 9-4.7-1-8-4-8-9V6l8-3Z" />
+            <path d="m9 12 2 2 4-4" />
+          </svg>
+          <span>新部署初始化：首个注册账号将自动设为默认本地管理员</span>
+        </div>
+
         <div v-if="errorMsg" class="auth-alert" role="alert">
           <svg class="ic ic-sm" viewBox="0 0 24 24" aria-hidden="true">
             <circle cx="12" cy="12" r="9" />
@@ -308,7 +316,7 @@
 
           <button type="submit" class="auth-submit-btn" :disabled="submitting">
             <span v-if="submitting" class="auth-spinner" aria-hidden="true"></span>
-            <span>{{ submitting ? '注册中…' : '注册并登录' }}</span>
+            <span>{{ submitting ? '注册中…' : (needsInitialAdmin ? '注册为本地管理员' : '注册并登录') }}</span>
           </button>
         </form>
       </div>
@@ -327,6 +335,7 @@ const emit = defineEmits<{
 const EMAIL_RE = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/
 
 const mode = ref<'login' | 'register'>('login')
+const needsInitialAdmin = ref(false)
 const showPassword = ref(false)
 const submitting = ref(false)
 const errorMsg = ref('')
@@ -435,7 +444,20 @@ async function submitRegister() {
   }
 }
 
+async function loadBootstrapStatus() {
+  try {
+    const res = await api.authBootstrapStatus()
+    needsInitialAdmin.value = Boolean(res?.needs_initial_admin)
+    if (needsInitialAdmin.value) {
+      mode.value = 'register'
+    }
+  } catch {
+    // 接口暂不可用时保持默认登录页，不影响正常操作
+  }
+}
+
 onMounted(() => {
+  void loadBootstrapStatus()
   void refreshCaptcha()
 })
 </script>

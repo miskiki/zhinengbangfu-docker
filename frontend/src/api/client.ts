@@ -122,6 +122,13 @@ export async function readEvents(path: string, init: RequestInit, receive: (even
 
 export const api = {
   // 账号认证与个人安全
+  authBootstrapStatus() {
+    return request<{ has_users: boolean; needs_initial_admin: boolean }>(
+      '/auth/bootstrap-status',
+      undefined,
+      { skipAuthRedirect: true },
+    )
+  },
   authCaptcha() {
     return request<{ captcha_id: string; image_data_url: string; expires_in: string }>(
       '/auth/captcha',
@@ -147,7 +154,13 @@ export const api = {
     captcha_id: string
     captcha_code: string
   }) {
-    return request<{ access_token: string; token_type: string; expires_at: string; user: AuthUserProfile }>(
+    return request<{
+      access_token: string
+      token_type: string
+      expires_at: string
+      is_initial_admin?: boolean
+      user: AuthUserProfile
+    }>(
       '/auth/register',
       {
         method: 'POST',
