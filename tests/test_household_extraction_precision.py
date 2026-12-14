@@ -115,3 +115,86 @@ def test_format_facts_summary_includes_causes_and_member_details():
     assert "致困原因：因病/因学" in summary
     assert "在读中职" in summary
     assert "弱劳动力或半劳动力" in summary
+
+
+def test_llm_extract_triggers_on_rich_archives_and_merges_portrait_safely():
+    """真实业务长档案、自主应对附注及因灾损失模板应触发模型理解，并安全合并画像、诊断与失能更新。"""
+    from app.domain.conversation.llm_extractor import merge_llm_facts_safely, needs_llm_fact_extraction
+
+    rich_archive = (
+        "鹰潭市-余江区-潢溪镇-桂林村\n"
+        "一、家庭基本情况：\n桂林村村民，1人。\n"
+        "朱天生，户主，70岁，长期慢性病，糖尿病，未住院，后续医药费1000元，弱劳或半劳动力，未务工。\n"
+        "二、“三保障”和饮水安全：\n全家参加城乡居民医保1人，自有住房，不存在义务教育阶段失学辍学，住房饮水无问题。\n"
+        "三、家庭收支：\n工资性收入：0元；五保金：11940元；家庭总收入：16171.36元。\n"
+        "四、因灾损失：\n无。"
+    )
+    should_call, reasons = needs_llm_fact_extraction(
+        rich_archive, rule_admitted={"region": "余江区", "members": [{"role_name": "朱天生（户主）"}]}
+    )
+    assert should_call is True
+    assert "SUBSTANTIVE_NARRATIVE" in reasons
+
+    elig = {
+        "region": "湾里管理局",
+        "identities": ["残疾人"],
+        "poverty_causes": [],
+        "members": [
+            {"member_ref_id": "P01", "role_name": "黄勇（户主）", "labor_capacity": "弱劳动力或半劳动力", "health_tags": ["残疾"]}
+        ],
+    }
+    ext = {"need_categories": []}
+    clues = {"ambiguous_identities": [], "uncertain_needs": [], "intent_signals": [], "resolved_needs": [], "already_received_benefits": [], "conflicts": [], "query_terms": [], "missing_hints": []}
+    ev = {}
+    new_elig, new_ext, _, _ = merge_llm_facts_safely(
+        raw_text="黄勇突发脑出血瘫痪在床，医疗支出53905元。",
+        eligibility_facts=elig,
+        extracted_facts=ext,
+        clues=clues,
+        evidence_map=ev,
+        llm_payload={
+            "household_portrait": "独居47岁户主突发脑出血瘫痪在床无劳动力，医疗支出5.4万元",
+            "poverty_causes": ["因病"],
+            "has_medical_need": True,
+            "members": [
+                {"role_name": "黄勇", "age": "47", "diagnosis": "脑出血", "labor_capacity": "丧失劳动力,无劳动力", "health_tags": ["患有大病"]}
+            ],
+        },
+    )
+    assert new_elig["household_portrait"].startswith("独居47岁")
+    assert new_ext["household_portrait"] == new_elig["household_portrait"]
+    assert "因病" in new_elig["poverty_causes"]
+    assert new_elig["members"][0]["age"] == 47
+    assert new_elig["members"][0]["diagnosis"] == "脑出血"
+    assert new_elig["members"][0]["labor_capacity"] == "丧失劳动力,无劳动力"
+    assert new_elig["members"][0]["employment_status"] == "NO_LABOR"
+
+
+def test_merge_llm_blocks_illness_pollution_on_explicit_healthy_member():
+    """模型若误把配偶疾病张冠李戴到原文明确健康的户主身上，合并层必须拦截。"""
+    from app.domain.conversation.llm_extractor import merge_llm_facts_safely
+
+    elig = {
+        "region": "湾里管理局",
+        "members": [
+            {"member_ref_id": "P01", "role_name": "张大（户主）", "person_name": "张大", "explicit_healthy": True, "health_tags": []},
+            {"member_ref_id": "P02", "role_name": "李二（配偶）", "person_name": "李二", "health_tags": ["患有大病"]},
+        ],
+    }
+    clues = {"ambiguous_identities": [], "uncertain_needs": [], "intent_signals": [], "resolved_needs": [], "already_received_benefits": [], "conflicts": [], "query_terms": [], "missing_hints": []}
+    new_elig, _, _, _ = merge_llm_facts_safely(
+        raw_text="张大，户主，58岁，健康，普通劳动力。\n李二，配偶，58岁，患大病恶性肿瘤。",
+        eligibility_facts=elig,
+        extracted_facts={"need_categories": []},
+        clues=clues,
+        evidence_map={},
+        llm_payload={
+            "members": [
+                {"role_name": "张大（户主）", "diagnosis": "恶性肿瘤", "health_tags": ["患有大病"]},
+            ],
+        },
+    )
+    assert new_elig["members"][0]["health_tags"] == []
+    assert "diagnosis" not in new_elig["members"][0]
+
+

@@ -1024,10 +1024,11 @@ async def apply_llm_fact_enrichment(
                 if q not in fact_questions:
                     fact_questions.append(q)
             # Re-run deterministic member/hukou/medicare rules after LLM enrichment
-            # LLM 补充事实后重新执行成员学籍、户口与医保的确定性规则，保证派生字段与最新事实一致
+            # LLM 补充事实后重新执行成员学籍、就业状态、户口与医保的确定性规则，保证派生字段与最新事实一致
             for idx, mem in enumerate(eligibility_facts.get("members") or [], start=1):
                 mem.setdefault("member_ref_id", f"P{idx:02d}")
                 HouseholdFactExtractor._finalize_member_student_status(mem)
+                HouseholdFactExtractor._finalize_member_employment_status(mem)
             from app.domain.matching.policy_conditions import apply_household_medicare, reconcile_household_hukou
             hukou_q = reconcile_household_hukou(eligibility_facts)
             if hukou_q and hukou_q not in fact_questions:
@@ -2486,6 +2487,7 @@ async def run_batch_recommendations(
 
         async def _finish_prep(entry: dict[str, Any]) -> dict[str, Any]:
             """完成单户事实抽取与预处理：调用 LLM 事实增强，产出抽取事实、资格事实、待核问题与检索文本。"""
+            t_prep0 = perf_counter()
             fam: BatchFamilyInput = entry["fam"]
             extracted_facts, eligibility_facts, fact_questions, query_text, extract_trace = await apply_llm_fact_enrichment(
                 db,
@@ -2515,7 +2517,7 @@ async def run_batch_recommendations(
                 "query_text": query_text,
                 "extract_trace": extract_trace,
                 "validation": validation,
-                "fact_ms": (perf_counter() - entry["t_f0"]) * 1000,
+                "fact_ms": (perf_counter() - t_prep0) * 1000,
             }
 
         # 在途户数上限取 PIPELINE_CONCURRENCY（默认 6，与 CHAT_CONCURRENCY 对齐）：
@@ -2812,31 +2814,32 @@ async def run_batch_recommendations(
                     vecs_map[pid] = list(emb_res.value[s_i:e_i])
             return vecs_map, emb_res.status
 
-        # 1. 快速户立即完结确定性事实构造（~5ms）并一次性批量生成向量（~1.5s）
-        fast_prep_by_idx: dict[int, dict[str, Any]] = {}
-        fast_preps: list[dict[str, Any]] = []
+        # 1. 并行完成全部户的事实预处理（快速户 ~2ms，需模型深度理解的户按并发信号量并行 ~0.7s），
+        #    随后一次性批量生成所有有效户的查询向量（避免逐户零散请求压垮嵌入服务）。
+        all_preps_by_idx: dict[int, dict[str, Any]] = {}
         for fe in fast_entries:
-            fp = await _finish_prep(fe)
-            fast_preps.append(fp)
-            fast_prep_by_idx[fe["idx"]] = fp
-        fast_vecs_map, fast_emb_status = await _embed_prepared_group(fast_preps)
-        if fast_preps:
-            emb_statuses.append(fast_emb_status)
+            all_preps_by_idx[fe["idx"]] = await _finish_prep(fe)
 
-        # 2. 严格按自然名单顺序进入 6 路并发流水线（避免复杂户在开头插队阻塞第1户，也避免全部堆积到队尾）
+        if llm_entries:
+            async def _prep_llm_entry(entry: dict[str, Any]) -> None:
+                """在管线并发信号量约束下执行单户大模型事实深度理解并写回预处理映射。"""
+                async with pipeline_sem:
+                    all_preps_by_idx[entry["idx"]] = await _finish_prep(entry)
+
+            await asyncio.gather(*(_prep_llm_entry(le) for le in llm_entries))
+        fact_stage_ms = (perf_counter() - t_fact_start) * 1000
+
+        ordered_preps = [all_preps_by_idx[e["idx"]] for e in raw_entries if e["idx"] in all_preps_by_idx]
+        batch_vecs_map, batch_emb_st = await _embed_prepared_group(ordered_preps)
+        if ordered_preps:
+            emb_statuses.append(batch_emb_st)
+
+        # 2. 严格按自然名单顺序进入并发匹配与归因流水线
         async def _dispatch_in_order(entry: dict[str, Any]) -> None:
-            """按到户顺序调度单户处理：受管线并发信号量约束，必抽家庭先做 LLM 事实抽取再进入核心匹配。"""
-            nonlocal fact_stage_ms
+            """按到户顺序调度单户核心匹配、对症判断与归因。"""
             async with pipeline_sem:
-                if not entry["needs_llm"]:
-                    fp = fast_prep_by_idx[entry["idx"]]
-                    await _run_family_core_unlocked(fp, fast_vecs_map.get(id(fp), []), fast_emb_status)
-                else:
-                    lp = await _finish_prep(entry)
-                    fact_stage_ms = max(fact_stage_ms, (perf_counter() - t_fact_start) * 1000)
-                    l_vecs_map, l_emb_st = await _embed_prepared_group([lp])
-                    emb_statuses.append(l_emb_st)
-                    await _run_family_core_unlocked(lp, l_vecs_map.get(id(lp), []), l_emb_st)
+                prep = all_preps_by_idx[entry["idx"]]
+                await _run_family_core_unlocked(prep, batch_vecs_map.get(id(prep), []), batch_emb_st)
 
         async def _safe_dispatch(entry: dict[str, Any]) -> None:
             """单户调度兜底：任何未预期异常只影响该户，不中断同批其他家庭。

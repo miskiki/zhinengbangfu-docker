@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -14,11 +15,17 @@ from typing import Any, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.domain.matching.llm_cache import TTLCache
+from app.domain.matching.poverty_causes import normalize_poverty_cause_list
 from app.domain.matching.regions import extract_region, extract_town
 from app.domain.survey.interpreter import SurveyInterpreter
 from app.infrastructure.models.scheduler import ExecutionBudget, ModelCallResult, ModelScheduler
 
 logger = logging.getLogger(__name__)
+
+# 家庭深度理解结果缓存：提示词或契约变更时必须递增版本号使旧缓存自动失效
+EXTRACT_PROMPT_VERSION = 3
+_EXTRACT_CACHE = TTLCache(max_entries=128, ttl_sec=900.0)
 
 _OTHER_AMBIGUITY_CUES_RE = re.compile(
     r"疑似|大概|好像|不确定|不清楚|记不清|可能(?:是|属于|有|享受)|"
@@ -69,33 +76,17 @@ _VALID_PENSION_SCHEMES = {
 }
 
 LLM_EXTRACT_SYSTEM_PROMPT = """你是江西省智能帮扶系统的「家庭档案深度理解与需求分析助手」。
-请从用户提供的家庭原文（以及可选的结构化名单摘要）中，按家庭和成员提取客观事实、原文证据、实际正在解决的问题及帮扶需求，并严格遵守以下原则：
-1. 只能提取原文明确表述的事实，严禁猜测或编造。每条关键事实和每位成员必须保留对应的原文短句作为 evidence。
-2. 严禁把“或”（如“享受低保或特困待遇”）、“可能/疑似/打算申请/想了解/能否”写成已确认身份，这类必须放入 ambiguous_identities，绝不能放入 confirmed_identities；反之，若原文已写明“转移性收入0元”“低保金0元”“未享受低保/特困”或完整档案中未提及低保/特困，严禁将低保对象/特困人员放入 ambiguous_identities！
-3. 按成员严格隔离属性（如年龄、在读/学段、患病、残疾/等级、参保、务工地点、技能证书/考证、是否享受低保/特困），绝不把甲的残疾、疾病或证书归到乙身上。注意阅读长档案末尾的补充说明、近况或已享待遇更新。
-4. 识别家庭当前实际在解决什么问题、意愿是否明确，输出到 resolved_needs（每项含 need_category、problem、willingness[EXPLICIT/IMPLICIT/UNCERTAIN]、member、query、evidence），并把语义命中的帮扶意图代码填入 intent_signals：
-   - SKILL_ASSESSMENT：考取职业资格/技能等级证书、电工证/焊工证/保育员本本、申请技能鉴定补贴或考证报名费报销（无论原文是否出现“鉴定”二字）
-   - SKILL_TRAINING：想学技术、参加职业/技能培训、领取培训生活费补贴
-   - PUBLIC_JOB：想在村里或就近找护林员、保洁员、看林子、扫地、巡河等公益性岗位差事
-   - MIGRANT_TRANSPORT：去省外/外省务工打工、返岗路费/车费/交通补贴
-   - IN_PROV_TRANSPORT：仅限明确提到在“省内县外”或“本省邻县”务工并申请省内交通补贴（严禁把省外/外省务工标成此信号）
-   - FINANCE_LOAN：缺启动资金、想申请脱贫人口小额信贷、贴息贷款、借钱发展产业或创业
-   - ENTREPRENEURSHIP：首次创办小店/作坊/企业、返乡自主创业补贴
-   - AGRI_EQUIPMENT：购买农机具、申请农机购置补贴
-   - JOB_SEEKING：高校毕业生毕业学年求职创业补贴
-   - HEALTH_SCREENING：适龄妇女两癌筛查、结直肠癌筛查、孕产妇产前筛查、新生儿听力/遗传病筛查
-5. 若结构化字段与原文或档案前后存在矛盾（如地区、户人数、身份、成员是否在校不一致），记录到 conflicts 列表。
-6. 【极简稀疏输出】只输出一个合法的紧凑单行 JSON 对象（严禁换行缩进、严禁 Markdown 代码块）。**凡是值为 null、false、[]、"" 或未提及的顶层及成员字段一律省略不写**；仅输出原文确实出现的新事实；所有 evidence 控制在 15 字以内的原文短句。
+请精读家庭原文（含自主应对能力备注与末尾补充说明），提炼核心户情画像、成员关键困难与帮扶需求，严格遵守：
+1. 只提取原文明确事实，严格核对每人的姓名与称谓，绝不张冠李戴或编造；evidence 控制在12字以内。
+2. 严禁把“或”（如“享受低保或特困”）、“疑似/打算/想了解/能否”写入 confirmed_identities，必须放 ambiguous_identities；若原文已写明“转移性收入0元/低保金0元/未享受低保或特困”或完整档案未提低保/特困，严禁将低保/特困放入 ambiguous_identities。
+3. 若末段近况写明某成员突发重病瘫痪卧床/丧失劳动能力，必须在 members 中用最新 labor_capacity("丧失劳动力,无劳动力") 与 health_tags 更新该成员。
+4. 必须输出 household_portrait（≤45字一句话总结：人数+谁患病/残疾/在读+劳动力与收支/自主应对能力）。
+5. 仅当原文明确出现帮扶诉求或考证/公益岗/贷款/创业/农机/筛查线索时，输出 intent_signals（仅限：SKILL_ASSESSMENT、SKILL_TRAINING、PUBLIC_JOB、MIGRANT_TRANSPORT、IN_PROV_TRANSPORT、FINANCE_LOAN、ENTREPRENEURSHIP、AGRI_EQUIPMENT、JOB_SEEKING、HEALTH_SCREENING）与 resolved_needs([{need_category,problem,willingness,member,query,evidence}])。
+6. 仅当原文明确写明“原单位为机关/事业/国企/集体企业、退休职工/退休金、职工养老金、缴纳职工养老保险”时才输出 pension_scheme_advisories；严禁凭金额高低或“养老金或离退休金”字段名推断。
+7. 【严格稀疏单行JSON】严禁输出任何值为 false、null、""、[] 的键！members 只写有患病/残疾/在读/丧失劳动/考证或信息需补正的成员（健康普通成员不要写入 members），每名成员只写非空关键字段（如 role_name, diagnosis, health_tags, labor_capacity, education_stages, work_location, first_skill_assessment, evidence）。严禁 Markdown 代码块与换行。
 
-可选键说明（按需省略空键）：
-- 顶层：region, town, confirmed_identities(用标准名如"脱贫户/脱贫人口"、"低保对象"、"特困人员"、"监测对象(防止返贫致贫对象)"、"残疾人"、"孤儿/困境儿童"、"高校毕业生"), ambiguous_identities, poverty_causes, health_tags, has_medical_need(仅true写), has_housing_need(仅true写), has_industry_need(仅true写), uncertain_needs, intent_signals, resolved_needs([{need_category,problem,willingness,member,query,evidence}]), already_received_benefits, conflicts([{field,detail}]), missing_hints, evidence({}), members, pension_scheme_advisories
-- 成员可用键：role_name(必填), age, health_tags, labor_capacity, is_student, education_stages, boarding, receives_dibao, receives_tek, disability_certified, disability_level, pension_insurance_enrolled, confirmed_out_of_province_work, out_of_province_work_months, work_location, first_skill_assessment, skill_assessment_certificate, vocational_student, evidence
-- pension_scheme_advisories（可选，仅"疑似职工养老"提示，**不参与任何资格判定**）：当原文出现能说明该成员参加的是**城镇职工基本养老保险**的明确线索时输出 [{member, scheme("职工养老"|"城乡居民养老"), confidence("HIGH"|"MEDIUM"|"LOW"), evidence(≤15字原文短句)}]。
-  判定职工养老的**有效线索**仅限：原工作单位为机关/事业/国企/集体企业、写明"退休职工/退休人员/退休金"、写明领取"职工养老金/企业养老金"、写明缴纳过职工养老保险。
-  **严禁**仅凭养老金金额高低推断险种；"养老金或离退休金"只是收入栏字段名，不构成职工养老证据；"城乡居民医疗保险（含职工医保）"是医保模板句，不构成养老证据。无明确线索时一律省略该键。
-
-稀疏示例：
-{"region":"莲花县","confirmed_identities":["脱贫户/脱贫人口"],"health_tags":["慢性病"],"intent_signals":["SKILL_ASSESSMENT"],"resolved_needs":[{"need_category":"就业帮扶","problem":"想学电工拿证","willingness":"EXPLICIT","member":"儿子","query":"职业技能鉴定补贴","evidence":"想学电工拿证"}],"members":[{"role_name":"户主","age":62,"health_tags":["慢性病"],"evidence":"户主62岁患慢性病"},{"role_name":"儿子","first_skill_assessment":true,"evidence":"想学电工拿证"}]}"""
+输出示例：
+{"household_portrait":"3人户，配偶李某58岁患大病无劳动力，医疗支出2.5万元，户主与之子外出务工年收12.5万元有自主应对能力","poverty_causes":["因病"],"has_medical_need":true,"members":[{"role_name":"李某（配偶）","diagnosis":"恶性肿瘤","health_tags":["患有大病"],"labor_capacity":"丧失劳动力,无劳动力","evidence":"患大病无劳动力"}]}"""
 
 
 def _infer_deterministic_intent_signals(raw_text: str) -> list[str]:
@@ -277,10 +268,11 @@ def _is_standard_structured_export(
     rule_admitted: Optional[dict[str, Any]],
 ) -> bool:
     """
-    判定是否为“外部系统导出的标准四段式结构化档案”（无第5节自由评述、无补充尾注、无歧义无冲突）。
-    只要关键属地与全部成员已由确定性解析器完整落位，无需再次排队调用 Chat LLM 重抽已知结构化事实，直接走快速通道。
+    判定是否为“极简纯模板结构化导出”（短模板、无补充段落、无自由评述、无复杂家庭叙述）。
+    真实业务档案（含详述成员/收入支出/自主应对能力附注/因灾损失无突出困难栏/超 360 字）一律交由大模型深度理解，
+    仅对极简结构化模板走快速通道（STRUCTURED_FAST_TRACK）。
 
-    返回 True 表示可跳过模型抽取；任一特征缺失或出现补充段落即返回 False。
+    返回 True 表示可跳过模型抽取；任一特征表明存在实质语义理解价值即返回 False。
     """
     has_struct_reg = bool(
         (structured_fam and (getattr(structured_fam, "region", None) or "").strip())
@@ -289,14 +281,19 @@ def _is_standard_structured_export(
     if not has_struct_reg or not (rule_admitted and rule_admitted.get("region")):
         return False
     text = (raw_text or "").strip()
-    if len(text) > 1600 or _EXTRA_NARRATIVE_SECTION_RE.search(text):
-        # 超长或存在补充/核查段落说明档案不标准，必须走模型理解
+    if (
+        len(text) > 360
+        or _EXTRA_NARRATIVE_SECTION_RE.search(text)
+        or "其他自主应对能力相关情况" in text
+        or "四、因灾损失" in text
+    ):
+        # 具备详尽档案叙述、自主应对附注、补充段落或无突出困难栏时，必须让大模型深度参与理解
         return False
     has_4sec = (
         "一、家庭基本情况" in text
         and "三保障" in text
         and ("家庭收入" in text or "家庭收支" in text)
-        and ("突出困难" in text or "因灾损失" in text)
+        and "突出困难" in text
     )
     if not has_4sec:
         return False
@@ -546,6 +543,7 @@ def _merge_segment_llm_payloads(payloads: list[dict[str, Any]]) -> dict[str, Any
         return payloads[0]
 
     merged: dict[str, Any] = {
+        "household_portrait": "",
         "region": None,
         "town": None,
         "confirmed_identities": [],
@@ -554,6 +552,7 @@ def _merge_segment_llm_payloads(payloads: list[dict[str, Any]]) -> dict[str, Any
         "health_tags": [],
         "has_medical_need": False,
         "has_housing_need": False,
+        "has_water_need": False,
         "has_industry_need": False,
         "uncertain_needs": [],
         "intent_signals": [],
@@ -569,6 +568,8 @@ def _merge_segment_llm_payloads(payloads: list[dict[str, Any]]) -> dict[str, Any
     for p in payloads:
         if not isinstance(p, dict):
             continue
+        if isinstance(p.get("household_portrait"), str) and p["household_portrait"].strip():
+            merged["household_portrait"] = p["household_portrait"].strip()
         if not merged["region"] and isinstance(p.get("region"), str) and p["region"].strip():
             merged["region"] = p["region"].strip()
         if not merged["town"] and isinstance(p.get("town"), str) and p["town"].strip():
@@ -588,7 +589,7 @@ def _merge_segment_llm_payloads(payloads: list[dict[str, Any]]) -> dict[str, Any
                 if isinstance(item, str) and item.strip() and item.strip() not in merged[list_key]:
                     merged[list_key].append(item.strip())
 
-        for bool_key in ("has_medical_need", "has_housing_need", "has_industry_need"):
+        for bool_key in ("has_medical_need", "has_housing_need", "has_water_need", "has_industry_need"):
             if p.get(bool_key) is True:
                 merged[bool_key] = True
 
@@ -656,6 +657,17 @@ async def run_llm_fact_extraction(
     if not segments:
         return None, ModelCallResult(None, "SKIPPED_EMPTY", 0.0)
 
+    # 查进程内抽取缓存：同户同一份压缩原文不重复调用大模型（仅在非强制跳过时命中）
+    struct_sig = (
+        f"{getattr(structured_fam, 'region', '')}|{getattr(structured_fam, 'household_size', '')}|"
+        f"{len(getattr(structured_fam, 'members', None) or [])}"
+        if structured_fam is not None else ""
+    )
+    cache_key = hashlib.md5(f"{EXTRACT_PROMPT_VERSION}|{relevant}|{struct_sig}".encode("utf-8")).hexdigest()
+    cached_payload = _EXTRACT_CACHE.get(cache_key)
+    if cached_payload is not None:
+        return dict(cached_payload), ModelCallResult(dict(cached_payload), "CACHE_HIT", 0.0)
+
     is_hard_case = bool(
         len(segments) > 1
         or (trigger_reasons and any(r in ("STRUCTURED_TEXT_CONFLICT", "AMBIGUITY_IN_TEXT", "LONG_ARCHIVE_SEGMENTED") for r in trigger_reasons))
@@ -670,20 +682,8 @@ async def run_llm_fact_extraction(
     total_latency_ms = 0.0
     last_res: Optional[ModelCallResult] = None
 
-    # 标准四段式档案若仅因末尾「五、纳入建议/补充说明」触发主模型抽取，仅截取头信息+末尾增量段落轻量提取，避免重抽前四节已知结构化字段
-    is_short_sec5_addon = (
-        len(segments) == 1
-        and len(relevant) < 1800
-        and ("一、家庭基本情况" in relevant or "全家参加城乡居民医保" in relevant)
-        and not is_hard_case
-    )
-    if is_short_sec5_addon:
-        sec5_m = _EXTRA_NARRATIVE_SECTION_RE.search(relevant)
-        if sec5_m:
-            head_ln = relevant.splitlines()[0][:120] if relevant.splitlines() else ""
-            segments = [f"{head_ln}\n{relevant[sec5_m.start():].strip()}".strip()]
-        else:
-            is_short_sec5_addon = False
+    # 常规单段档案控制输出 token 上限（480），稀疏模式下实际产出约 120~240 tokens（~0.6s），留足余量杜绝 JSON 截断
+    seg_max_tokens = 480 if (len(segments) == 1 and len(relevant) < 1400) else 640
 
     for idx, seg_text in enumerate(segments, start=1):
         messages = _build_extract_messages(
@@ -692,14 +692,12 @@ async def run_llm_fact_extraction(
             segment_index=idx,
             segment_total=len(segments),
         )
-        if is_short_sec5_addon and messages:
-            messages[-1]["content"] += "\n（注：前四节常规人口收支已解析，请仅针对上述补充段落提取增量身份、诉求、已享待遇或冲突；若无新增成员细节则 members 填 []。）"
         res = await ModelScheduler.call_chat(
             db,
             messages=messages,
             profiles=profiles,
             purpose="extract",
-            max_tokens=360 if is_short_sec5_addon else 640,
+            max_tokens=seg_max_tokens,
             temperature=0.0,
             timeout_sec=timeout_sec,
             budget=budget,
@@ -720,6 +718,7 @@ async def run_llm_fact_extraction(
         return None, last_res or ModelCallResult(None, "FALLBACK_EMPTY", total_latency_ms)
 
     merged_payload = _merge_segment_llm_payloads(parsed_segments)
+    _EXTRACT_CACHE.put(cache_key, merged_payload)
     status = "CALLED" if len(segments) == 1 else f"CALLED_SEGMENTED_{len(segments)}"
     return merged_payload, ModelCallResult(merged_payload, status, total_latency_ms)
 
@@ -806,10 +805,32 @@ def merge_llm_facts_safely(
                 if ident not in extracted_facts.setdefault("identities", []):
                     extracted_facts["identities"].append(ident)
 
+    # 0. 保存模型生成的精炼家庭核心画像（透传给对症判断、归因与展示摘要）
+    portrait = str(llm_payload.get("household_portrait") or "").strip()
+    if portrait:
+        eligibility_facts["household_portrait"] = portrait[:80]
+        extracted_facts["household_portrait"] = portrait[:80]
+
     # 4. Poverty causes / health / needs / resolved_needs / intent_signals
-    for cause in llm_payload.get("poverty_causes") or []:
-        if isinstance(cause, str) and cause and cause not in eligibility_facts.setdefault("poverty_causes", []):
-            if cause in (raw_text or ""):
+    # 模型产出的致贫原因先按官方 10 项口径归一，原文直接出现或有客观事实锚点即采纳
+    _cause_anchor_map = {
+        "因病": ("因病", "大病", "慢性病", "住院", "癌", "脑出血", "医疗", "医药"),
+        "因残": ("因残", "残疾"),
+        "因学": ("因学", "在读", "学费", "就读"),
+        "因缺劳动力": ("缺劳动", "无劳动", "丧失劳动", "瘫痪"),
+        "因安全住房": ("危房", "非安全住房", "简易房", "漏雨"),
+        "因务工就业不稳": ("就业不稳", "工作不稳定", "未就业", "失业", "打零工"),
+        "因自然灾害": ("受灾", "洪涝", "台风", "火灾"),
+        "因意外事故": ("意外", "车祸", "交通事故", "工伤"),
+        "因产业失败项目": ("产业失败", "产业项目失败", "亏本"),
+    }
+    raw_blob = raw_text or ""
+    for cause in normalize_poverty_cause_list(llm_payload.get("poverty_causes") or []):
+        if cause == "其他" and "其他" not in raw_blob:
+            continue
+        if cause not in eligibility_facts.setdefault("poverty_causes", []):
+            anchors = _cause_anchor_map.get(cause, (cause,))
+            if any(a in raw_blob for a in anchors):
                 eligibility_facts["poverty_causes"].append(cause)
 
     for htag in llm_payload.get("health_tags") or []:
@@ -821,17 +842,18 @@ def merge_llm_facts_safely(
     # 那会把模型的有效结论全部丢弃。
     denial_patterns = {
         "has_medical_need": r"(?:无|没有|不存在|未发生|未产生|未出现)[^，。；]{0,8}(?:医疗|医药|看病|住院|就医)",
-        "has_housing_need": r"(?:无|没有|不存在|不属于)[^，。；]{0,8}(?:危房|住房安全)|住房安全(?:稳固|有保障)",
+        "has_housing_need": r"(?:无|没有|不存在|不属于)[^，。；]{0,8}(?:危房|住房安全)|住房安全(?:稳固|有保障)|属于安全住房",
+        "has_water_need": r"不存在饮水安全问题|饮水无问题|水质达标",
         "has_industry_need": r"(?:无|没有|未发展|未开展|不发展)[^，。；]{0,8}(?:种植|养殖)",
     }
-    for bool_key in ("has_medical_need", "has_housing_need", "has_industry_need"):
+    for bool_key in ("has_medical_need", "has_housing_need", "has_water_need", "has_industry_need"):
         if eligibility_facts.get(bool_key) is True:
             # 确定性规则已确认为真，无需模型补位
             continue
         if bool_key == "has_housing_need" and eligibility_facts.get("housing_safe") is True:
             # 已确认住房安全时不再接受模型的住房需求判定，避免与档案结论冲突
             continue
-        if re.search(denial_patterns.get(bool_key, r"(?!x)x"), raw_text or ""):
+        if re.search(denial_patterns.get(bool_key, r"(?!x)x"), raw_blob):
             # 原文明确否定（如“无医疗支出”“住房安全稳固”）时不采纳模型结论
             continue
         if llm_payload.get(bool_key) is True:
@@ -957,10 +979,42 @@ def merge_llm_facts_safely(
                 existing_members.append(target)
                 by_role[rname] = target
 
-            if target.get("age") is None and isinstance(lm.get("age"), int) and 0 <= lm["age"] <= 120:
-                target["age"] = lm["age"]
-            if target.get("labor_capacity") is None and isinstance(lm.get("labor_capacity"), str) and lm["labor_capacity"].strip():
-                target["labor_capacity"] = lm["labor_capacity"].strip()
+            raw_age = lm.get("age")
+            if target.get("age") is None and raw_age is not None and not isinstance(raw_age, bool):
+                try:
+                    parsed_age = int(str(raw_age).strip())
+                    if 0 <= parsed_age <= 120:
+                        target["age"] = parsed_age
+                except (TypeError, ValueError):
+                    pass
+            # 防张冠李戴守卫：若确定性解析已明确该具名成员为“健康”且原文其所在句不含患病/残疾词，
+            # 禁止模型把其他成员的病种或健康标签错误挂到该健康成员身上。
+            member_has_illness_in_raw = True
+            if target.get("explicit_healthy") is True and target.get("person_name"):
+                pname = str(target["person_name"])
+                member_has_illness_in_raw = any(
+                    pname in para and bool(re.search(r"患|大病|慢病|慢性病|癌|肿瘤|住院|手术|残疾|瘫痪|脑出血", para))
+                    for para in re.split(r"[\n。；;]+", raw_blob)
+                )
+            if (
+                member_has_illness_in_raw
+                and not target.get("diagnosis")
+                and isinstance(lm.get("diagnosis"), str)
+                and lm["diagnosis"].strip()
+                and lm["diagnosis"].strip() != "健康"
+            ):
+                target["diagnosis"] = lm["diagnosis"].strip()[:40]
+            lm_labor = str(lm.get("labor_capacity") or "").strip()
+            if lm_labor:
+                if target.get("labor_capacity") is None:
+                    target["labor_capacity"] = lm_labor
+                elif (
+                    ("无劳动" in lm_labor or "丧失劳动" in lm_labor)
+                    and re.search(r"瘫痪|卧床|丧失劳动", raw_blob)
+                ):
+                    # 末段近况明确丧失劳动能力时允许模型覆盖旧档弱劳动力，防止误推开发式帮扶
+                    target["labor_capacity"] = "丧失劳动力,无劳动力"
+                    target["employment_status"] = "NO_LABOR"
             if target.get("is_student") is None and isinstance(lm.get("is_student"), bool):
                 target["is_student"] = lm["is_student"]
             if isinstance(lm.get("education_stages"), list) and target.get("is_student") is not False:
@@ -970,12 +1024,18 @@ def merge_llm_facts_safely(
                         cur_stages.append(st)
             if target.get("boarding") is None and isinstance(lm.get("boarding"), bool):
                 target["boarding"] = lm["boarding"]
-            for htag in lm.get("health_tags") or []:
-                if isinstance(htag, str) and htag and htag not in target.setdefault("health_tags", []):
-                    target["health_tags"].append(htag)
-                    if any(k in htag for k in ("大病", "重病", "慢性病")) and not eligibility_facts.get("has_medical_need"):
-                        eligibility_facts["has_medical_need"] = True
-                        extracted_facts["has_medical_need"] = True
+            if member_has_illness_in_raw:
+                for htag in lm.get("health_tags") or []:
+                    if (
+                        isinstance(htag, str)
+                        and htag
+                        and htag != "健康"
+                        and htag not in target.setdefault("health_tags", [])
+                    ):
+                        target["health_tags"].append(htag)
+                        if any(k in htag for k in ("大病", "重病", "慢性病")) and not eligibility_facts.get("has_medical_need"):
+                            eligibility_facts["has_medical_need"] = True
+                            extracted_facts["has_medical_need"] = True
             for bkey in (
                 "disability_certified",
                 "pension_insurance_enrolled",
