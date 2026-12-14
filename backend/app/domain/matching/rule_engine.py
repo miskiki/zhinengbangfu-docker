@@ -8,7 +8,21 @@ from typing import Any
 from app.domain.matching.policy_conditions import evaluate_policy_fact
 from app.domain.matching.poverty_causes import normalize_poverty_cause_list
 from app.domain.matching.recommendations import DEFAULT_AID_IDENTITIES
-from app.domain.matching.regions import is_town_scope, region_verdict
+from app.domain.matching.regions import is_town_scope, region_verdict, unresolvable_scopes
+
+
+def _iter_leaf_conditions(node: Any):
+    """递归产出条件树中的叶子条件（含 field/op 的节点），供静态检查复用。"""
+    if not isinstance(node, dict):
+        return
+    if "field" in node:
+        yield node
+        return
+    for key in ("all", "any"):
+        for child in node.get(key) or []:
+            yield from _iter_leaf_conditions(child)
+    if node.get("not"):
+        yield from _iter_leaf_conditions(node["not"])
 
 
 def _is_disability_condition(node):
@@ -91,6 +105,17 @@ class DeterministicRuleEngine:
 
         eligibility = rule_json.get("eligibility") or {}
         exclusions = rule_json.get("exclusions") or {}
+        # 政策侧硬伤优先拦截：属地范围是“省级重点帮扶县”这类无法落到具体区县的占位时，
+        # 无论家庭怎么补录都无法回答，应标为“政策规则待校核”，不能变成农户的待核验事项。
+        unresolved_regions = cls._unresolvable_region_scopes(eligibility)
+        if unresolved_regions:
+            return {
+                "verdict": "UNKNOWN",
+                "eligibility_status": "POLICY_UNVERIFIED",
+                "eligibility_label": "政策属地口径待校核",
+                "missing_fields": [f"政策属地范围未落到具体区县：{'、'.join(unresolved_regions)[:40]}"],
+                "matched_reasons": [],
+            }
         invalid = {
             "verdict": "UNKNOWN",
             "eligibility_status": "POLICY_UNVERIFIED",
@@ -173,6 +198,23 @@ class DeterministicRuleEngine:
             return invalid
 
     @classmethod
+    def _unresolvable_region_scopes(cls, eligibility: dict[str, Any]) -> list[str]:
+        """收集无法落到具体区县的政策属地占位（如“省级乡村振兴重点帮扶县及政策延伸县”）。
+
+        返回去重后的占位文本；为空表示属地条件可正常判定。
+        """
+        found: list[str] = []
+        for cond in _iter_leaf_conditions(eligibility):
+            if cond.get("field") != "family.region" or cond.get("op") != "REGION_APPLIES":
+                continue
+            raw = cond.get("value")
+            scopes = raw if isinstance(raw, list) else [raw]
+            for scope in unresolvable_scopes([str(s) for s in scopes if s]):
+                if scope not in found:
+                    found.append(scope)
+        return found
+
+    @classmethod
     def _condition_fields(cls, node: dict[str, Any]) -> set[str]:
         """收集条件树中引用的全部字段名。
 
@@ -204,6 +246,11 @@ class DeterministicRuleEngine:
         """
         if "field" in node:
             truth, reason, missing = cls._eval_single_condition(node, facts, member)
+            if truth == "UNKNOWN" and node.get("required_level") == "SOFT_VERIFY":
+                # 软性核验条件（如“因病致贫风险”“医疗与健康需求”）在证据缺失时按通过处理：
+                # 既不生成待核验追问，也不阻断资格结论。否则 required_level 形同虚设，
+                # 整条政策会因一个软条件长期停留在“待核验”。
+                return "TRUE", [], []
             ask = truth == "UNKNOWN" and (ask_disability or not _is_disability_condition(node))
             return truth, [reason] if reason else [], [missing or node["field"]] if ask else []
         results = [cls._evaluate_group(child, facts, member, ask_disability) for child in node.get("all", [])]

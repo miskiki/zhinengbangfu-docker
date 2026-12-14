@@ -686,9 +686,10 @@
                           v-if="isAdmin"
                           class="link-action"
                           style="color: #a6524b"
-                          @click="handleDeleteFile(f.file_id)"
+                          :disabled="isDeletingFile(f.file_id)"
+                          @click="handleDeleteFile(f.file_id, f.name)"
                         >
-                          删除
+                          {{ isDeletingFile(f.file_id) ? '删除中…' : '删除' }}
                         </button>
                       </td>
                     </tr>
@@ -1559,9 +1560,9 @@
             <dd>{{ formatDimensionConstraints(activePolicyDetail.dimension_tags) }}</dd>
           </dl>
 
-          <!-- 2.5 地区 / 分档对照版本展示与一键切换 -->
+          <!-- 2.5 本级/上级政策版本展示与一键切换（政策按省→市→县逐级向下，不对比其他县区） -->
           <section v-if="activeCompareVersions.length > 1" class="drawer-section">
-            <h3>地区 / 分档对照版本（共 {{ activeCompareVersions.length }} 项）</h3>
+            <h3>本级及上级政策版本（共 {{ activeCompareVersions.length }} 项）</h3>
             <p
               v-if="drawerRowContext?.combination_notice || activePolicyDetail.match_context?.combination_notice"
               style="margin: 0 0 8px; font-size: 12px; color: #4d6759"
@@ -2471,24 +2472,46 @@ async function loadCatalogMeasures(page = 1) {
   }
 }
 
+let policyFilesRequestSeq = 0
+
 async function loadPolicyFiles() {
+  const seq = ++policyFilesRequestSeq
   try {
     const res = await api.getPolicyFiles()
+    if (seq !== policyFilesRequestSeq) return  // 丢弃过期响应，避免并发加载造成列表反复跳动。
     policyFiles.value = res.items || []
     markTabFresh('files')
   } catch (e: any) {
-    showToast(e.message)
+    if (seq === policyFilesRequestSeq) showToast(e.message)
   }
 }
 
-async function handleDeleteFile(fileId: string) {
+const deletingFileIds = ref<Set<string>>(new Set())
+
+function isDeletingFile(fileId: string): boolean {
+  return deletingFileIds.value.has(fileId)
+}
+
+async function handleDeleteFile(fileId: string, fileName = '') {
+  // 防重复点击：删除请求进行中时忽略同一文件的再次点击，避免重复请求与界面反复跳动。
+  if (deletingFileIds.value.has(fileId)) return
+  const label = fileName ? `「${fileName}」` : '该文件'
+  if (!window.confirm(`确认删除${label}及其关联的政策条目？此操作不可撤销。`)) return
+  deletingFileIds.value = new Set(deletingFileIds.value).add(fileId)
+  showToast('正在删除，请稍候…')
   try {
     await api.deletePolicyFile(fileId)
     invalidateTabCache('library', 'files', 'review')
+    // 先刷新列表再提示，避免用户看到“已删除”但列表未更新、误以为没反应。
+    await loadPolicyFiles()
     showToast('已删除该文件及其关联的政策条目')
-    await Promise.all([loadPolicyFiles(), loadCatalogMeasures(1)])
+    await loadCatalogMeasures(1)
   } catch (e: any) {
-    showToast(e.message)
+    showToast(e.message || '删除失败，请重试')
+  } finally {
+    const next = new Set(deletingFileIds.value)
+    next.delete(fileId)
+    deletingFileIds.value = next
   }
 }
 

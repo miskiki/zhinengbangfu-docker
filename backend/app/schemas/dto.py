@@ -149,6 +149,9 @@ class RecommendationItemDTO(BaseModel):
         "ALREADY_RECEIVED",
         "POLICY_UNVERIFIED",
         "POLICY_CONFLICT",
+        # 语义对症判断判为“不对症”后的参考线索：属于模型结论，不是家庭缺信息，
+        # 前端按“参考”展示且不计入待核验数量。
+        "SEMANTIC_MISFIT",
         "ERROR",
     ]
     eligibility_label: str
@@ -167,6 +170,8 @@ class RecommendationItemDTO(BaseModel):
     # 语义对症判断结果（由在线对症判断写入，供归因与前端展示）
     semantic_reason: Optional[str] = None
     fit_note: Optional[str] = None
+    # 对症判定档位：FIT/PARTIAL/MISFIT；批量结果经 DTO 校验后仍保留，前端据此显示“参考”标签
+    fit_verdict: Optional[Literal["FIT", "PARTIAL", "MISFIT"]] = None
 
 
 class FamilyRecommendationGroupDTO(BaseModel):

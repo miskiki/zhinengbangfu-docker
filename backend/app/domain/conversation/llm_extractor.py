@@ -337,6 +337,11 @@ def needs_llm_fact_extraction(
         # 无原文时不做模型调用，仅凭结构化冲突决定是否需要人工介入
         return (bool(reasons), reasons or ["STRUCTURED_FAST_TRACK"])
 
+    # 无实质中文内容（如整段占位符/乱码/纯英文符号）时不必调用模型：
+    # 这类输入无法抽出任何家庭事实，调用只会白等一次 10~15 秒的超时。
+    if len(re.findall(r"[\u4e00-\u9fff]", text)) < 4:
+        return False, ["NO_MEANINGFUL_TEXT"]
+
     if _OTHER_AMBIGUITY_CUES_RE.search(text):
         reasons.append("AMBIGUITY_IN_TEXT")
 
@@ -811,11 +816,25 @@ def merge_llm_facts_safely(
         if isinstance(htag, str) and htag and htag not in eligibility_facts.setdefault("health_tags", []):
             eligibility_facts["health_tags"].append(htag)
 
+    # 中文说明：模型 true 只在“尚未确认为真”时采纳；原文有明确否定表述时一律不采纳，
+    # 防止模型凭常识臆造需求。不能要求字段严格为 None——调用方历史实现会传 False（未知态），
+    # 那会把模型的有效结论全部丢弃。
+    denial_patterns = {
+        "has_medical_need": r"(?:无|没有|不存在|未发生|未产生|未出现)[^，。；]{0,8}(?:医疗|医药|看病|住院|就医)",
+        "has_housing_need": r"(?:无|没有|不存在|不属于)[^，。；]{0,8}(?:危房|住房安全)|住房安全(?:稳固|有保障)",
+        "has_industry_need": r"(?:无|没有|未发展|未开展|不发展)[^，。；]{0,8}(?:种植|养殖)",
+    }
     for bool_key in ("has_medical_need", "has_housing_need", "has_industry_need"):
+        if eligibility_facts.get(bool_key) is True:
+            # 确定性规则已确认为真，无需模型补位
+            continue
         if bool_key == "has_housing_need" and eligibility_facts.get("housing_safe") is True:
             # 已确认住房安全时不再接受模型的住房需求判定，避免与档案结论冲突
             continue
-        if llm_payload.get(bool_key) is True and eligibility_facts.get(bool_key) is None:
+        if re.search(denial_patterns.get(bool_key, r"(?!x)x"), raw_text or ""):
+            # 原文明确否定（如“无医疗支出”“住房安全稳固”）时不采纳模型结论
+            continue
+        if llm_payload.get(bool_key) is True:
             eligibility_facts[bool_key] = True
             extracted_facts[bool_key] = True
 

@@ -23,13 +23,39 @@ NAME_WITH_ROLE_PREFIX = re.compile(
 MEDICAL_FACT = re.compile(r"患(?:有)?(?:慢性肾衰竭|肾衰竭|尿毒症|癌症|大病(?!保险)|重病)|长期慢性病|慢性病|透析(?:治疗)?|瘫痪|患病|住院|确诊|诊断为")
 SERIOUS_ILLNESS = re.compile(r"慢性肾衰竭|肾衰竭|尿毒症|癌症|大病(?!保险|报销|救助|政策|补贴)|重病|透析|瘫痪")
 CHRONIC_ILLNESS = re.compile(r"长期慢性病|慢性病")
+# 医疗支出类表述（刚性支出中的医疗消费/医疗费用等）同样属于“存在患病就医需求”的原文证据，
+# 但不等同于患病，故只用于 has_medical_need，不写入 health_tags。
+MEDICAL_EXPENSE_FACT = re.compile(
+    r"刚性支出|医疗支出|医疗消费|医疗费用|医药费|看病支出|就医支出|住院费用"
+    r"|(?:医疗|医药|看病|就医|住院)[^，。；]{0,10}?(?:支出|消费|花费|费用|自付|开支)"
+)
 ENROLLED_STUDENT = re.compile(r"在读|在校就读|正在读|(?:读|上)(?:小学|初中|高中|大学|中职|高职|技师学院|技校|学前|幼儿园)|是(?:一名)?在校学生|就读公办学校|就读民办学校")
-FACT_EXTRACTION_REVISION = 8
+FACT_EXTRACTION_REVISION = 9
 
 
 def stated(clause: str, pattern: re.Pattern) -> bool:
     """判断分句是否明确陈述了某事实：命中模式且不含否定、计划或咨询语气。"""
     return bool(pattern.search(clause) and not NEGATED_OR_PLANNED.search(clause))
+
+
+def medical_expense_stated(clause: str) -> bool:
+    """判断分句是否陈述了“带金额的医疗支出”。
+
+    仅有“医疗费用报销比例/补助标准”等政策口径、或没有金额的表述不算医疗需求证据，
+    避免把政策条文误当成农户已发生的医疗支出。
+    """
+    if not stated(clause, MEDICAL_EXPENSE_FACT):
+        return False
+    if re.search(r"如果|假如|假设|能不能|可不可以|符不符合", clause):
+        # 假设/咨询语气描述的不是已发生的支出
+        return False
+    if not re.search(r"\d+(?:\.\d+)?\s*(?:万元|元)", clause):
+        return False
+    if re.search(r"报销比例|补助标准|补助比例|封顶|限额|政策规定", clause) and not re.search(
+        r"自付|个人负担|自己承担|个人承担", clause
+    ):
+        return False
+    return True
 
 
 class HouseholdFactExtractor:
@@ -263,6 +289,9 @@ class HouseholdFactExtractor:
             elif neg_re.search(text_for_archive) and label in facts["identities"]:
                 facts["identities"].remove(label)
         medical = any(stated(clause, MEDICAL_FACT) for clause in clauses)
+        if not medical:
+            # 无“患病/住院”类表述时，带金额的医疗支出（刚性支出中的医疗消费等）也算医疗需求
+            medical = any(medical_expense_stated(clause) for clause in clauses)
         # 3. 区分已陈述的情况与栏目、否定描述和咨询关键词。
         if medical:
             if any(stated(clause, SERIOUS_ILLNESS) for clause in clauses) and "患有大病" not in facts["health_tags"]:

@@ -48,6 +48,86 @@ def is_town_scope(scope: str) -> bool:
     return bool(_TOWN_SUFFIX_RE.search(s))
 
 
+# 无法与家庭属地直接比对的政策范围占位词。
+# 形如“省级乡村振兴重点帮扶县及政策延伸县”并不是具体地名，规则库里也没有对应的县名单，
+# 命中这些词的属地条件属于“规则尚未落到可判定口径”，应归为政策侧待校核，
+# 而不是向农户追问“你家属于哪个市或县”（农户已经提供了属地）。
+_UNRESOLVABLE_SCOPE_MARKERS = ("重点帮扶县", "政策延伸县", "省定重点", "全省农村", "重点县名单")
+
+
+def is_resolvable_scope(scope: str) -> bool:
+    """判断政策范围取值能否与家庭属地比对（区县/乡镇/省级均为可解析）。"""
+    text = (scope or "").strip()
+    if not text:
+        return False
+    if is_town_scope(text):
+        return True
+    norm = normalize_scope(text)
+    if not norm:
+        return False
+    if norm == "江西省" or norm in DISTRICT_CITY or norm in CITY_DISTRICTS:
+        return True
+    # 兼容“赣州市南康区”这类带市前缀的全称写法
+    return any(norm == known or norm in known for known in list(DISTRICT_CITY) + list(CITY_DISTRICTS))
+
+
+def unresolvable_scopes(scopes: list[str]) -> list[str]:
+    """返回无法解析的政策范围占位（仅当没有任何可解析的非乡镇范围时）。
+
+    中文说明：混合范围（如“莲花县,省级乡村振兴重点帮扶县…”）仍可按已知县判定，不算不可解析；
+    只有整条属地条件都落在占位词上时，才交给政策侧人工校核。
+    """
+    candidates = [str(s).strip() for s in (scopes or []) if str(s or "").strip()]
+    non_town = [s for s in candidates if not is_town_scope(s)]
+    if not non_town:
+        return []
+    if any(is_resolvable_scope(s) for s in non_town):
+        return []
+    if any(marker in s for s in non_town for marker in _UNRESOLVABLE_SCOPE_MARKERS):
+        return non_town
+    return []
+
+
+def is_hierarchy_related(base_region: str, other_region: str) -> bool:
+    """判断两个政策地区是否属于同一家庭的“本级/上级”层级关系。
+
+    中文说明：政策按省→市→县逐级向下发布，一户只属于一个县，因此可比对的只有：
+    本县、本县所属设区市、江西省。**同级的其他县区（兄弟地区）不适用**——
+    它们与本户没有行政隶属关系，做“地区对照”没有意义。
+    """
+    base = normalize_scope(base_region or "")
+    other = normalize_scope(other_region or "")
+    if not base or not other:
+        return False
+    if other == "江西省":
+        return True
+    if base == other:
+        return True
+    # other 是 base 的上级设区市（如 莲花县 → 萍乡市）
+    if DISTRICT_CITY.get(base) == other:
+        return True
+    return False
+
+
+def is_jiangxi_place(name: str) -> bool:
+    """判断自由文本中的地点是否落在江西省内（用于区分省内务工与省外务工）。
+
+    中文说明：只看名称特征——以“江西”开头、含任一设区市简称、含任一区县名，
+    或以村/镇/乡/街道/园区等基层单位结尾，即视为省内；不做联网行政区划校验。
+    """
+    text = str(name or "").strip()
+    if not text:
+        return False
+    if text.startswith("江西"):
+        return True
+    # 设区市既可能写成“赣州市”，也可能简写为“赣州”，统一去掉“市”后比对
+    city_names = {str(city).removesuffix("市") for city in DISTRICT_CITY}
+    city_names |= {str(area).removesuffix("市") for area in CITY_DISTRICTS}
+    if any(city and city in text for city in city_names):
+        return True
+    return bool(re.search(r"(?:县内|省内|市内|本县|本区|本地|村|镇|乡|街道|工业园|园区)$", text))
+
+
 def normalize_town(town: str) -> str:
     """归一化乡镇/街道名称：去掉省、市、区县前缀，并统一“街道办事处”写法。
 

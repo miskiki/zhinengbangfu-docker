@@ -5,7 +5,12 @@
 
 import re
 
-from app.domain.matching.regions import CITY_DISTRICTS, DISTRICT_CITY, extract_household_address, region_verdict
+from app.domain.matching.heuristics import HIGH_RETIREMENT_PENSION_YUAN
+from app.domain.matching.regions import (
+    extract_household_address,
+    is_jiangxi_place,
+    region_verdict,
+)
 
 
 BOOLEAN_FACTS = {
@@ -25,6 +30,19 @@ NUMBER_FACTS = {
 MEDICARE_SCHEMES = {
     "employee_medicare": r"(?:城镇)?(?:企业)?职工(?:基本)?(?:医保|医疗保险)",
     "resident_medicare": r"(?:城乡)?居民(?:基本)?(?:医保|医疗保险)",
+}
+# 经历/行为类事实：只有“做过”才会被记录在家庭档案里。
+# 档案没有记载时按“未发生”处理，否则这些政策会永远停留在“待核验”，
+# 而用户无论怎么补录都无法消除（因为这类信息本身不在户表口径内）。
+# 注意：筛查类（地贫检测、听力初筛）不在此列——"尚未筛查"往往正是补贴的适用情形，
+# 缺记载时必须继续按未知处理，不能判为未发生。
+_BEHAVIOR_FACTS_ABSENT_IS_FALSE = {
+    "first_skill_assessment",
+    "skill_assessment_certificate",
+    "preemployment_training",
+    "first_business",
+    "business_in_province",
+    "business_operation_months",
 }
 MEMBER_EVIDENCE_FACTS = {
     "medicare_enrolled": "是否参加基本医保",
@@ -148,12 +166,24 @@ def evaluate_policy_fact(condition, family_facts, member):
             value = True
         elif family_facts.get("household_dibao_absent") is True:
             value = False
+        elif (
+            "特困人员" in (family_facts.get("identities") or [])
+            and "特困人员" not in (family_facts.get("member_only_identities") or [])
+        ):
+            # 制度互斥：整户已按特困人员认定且未标注个别成员低保时，成员不享受低保，
+            # 直接判不成立，避免对特困户反复追问“是否享受低保”。
+            value = False
     if key == "receives_tek" and value is None:
         # 特困供养与低保同理：整户身份可上推到个人，但普通劳动力/在校/已就业等明确情形可反证不成立
         if "特困人员" in (family_facts.get("identities") or []) and "特困人员" not in (family_facts.get("member_only_identities") or []):
             value = True
         elif (
             family_facts.get("household_tek_absent") is True
+            or (
+                # 制度互斥：整户已认定为低保对象且未标注个别成员特困时，不享受特困供养
+                "低保对象" in (family_facts.get("identities") or [])
+                and "特困人员" not in (family_facts.get("member_only_identities") or [])
+            )
             or facts.get("currently_unemployed") is False
             or facts.get("is_student") is True
             or facts.get("labor_capacity") in ("普通劳动力", "技能劳动力")
@@ -219,7 +249,21 @@ def evaluate_policy_fact(condition, family_facts, member):
         family_facts.get("housing_safe") is True and not family_facts.get("has_disaster_need")
     ):
         return "FALSE", "", ""
+    if value is None and key == "vocational_student" and facts.get("is_student") is True:
+        # 在校且学段为中职/高职，即职业院校在校生；用于免学费、助学类政策的正向判定；
+        # 学段明确为小学/初中/高中/本专科等非职业院校时直接排除，不留待核验
+        stages = set(facts.get("education_stages") or [])
+        if stages & {"中职", "高职"}:
+            return "TRUE", "职业院校在校生（学段匹配）", ""
+        if stages:
+            return "FALSE", "", ""
     if value is None:
+        # 行为/经历类事实缺记载时判“未发生”，避免生成无法消除的虚假待核验
+        if key in _BEHAVIOR_FACTS_ABSENT_IS_FALSE:
+            return "FALSE", "", ""
+        # 在校/毕业类：已明确不是在校生，则不可能是职业院校在校生或应届离校生
+        if key in ("vocational_student", "months_since_graduation") and facts.get("is_student") is False:
+            return "FALSE", "", ""
         if key == "out_of_province_work_months":
             req_min = condition.get("min", 3)
             # 已确认省外务工但缺时长时只问时长；连是否省外务工都不确定时问完整条件
@@ -285,12 +329,10 @@ def extract_policy_member_facts(text: str) -> dict:
         if loc_m:
             loc_val = loc_m[1].strip()
             results.setdefault("work_location", loc_val)
-            jx_cities = ("南昌", "景德镇", "萍乡", "九江", "新余", "鹰潭", "赣州", "吉安", "宜春", "抚州", "上饶")
+            # 省内/省外判定统一走 regions.is_jiangxi_place，避免在此硬编码一份设区市清单
             is_in_jx = (
                 loc_val in ("县内", "省内县外", "省内", "市内", "本村", "本乡", "本镇", "本县", "本区", "本地")
-                or loc_val.startswith("江西")
-                or any(k in loc_val for k in (*jx_cities, *CITY_DISTRICTS.keys(), *DISTRICT_CITY.keys()))
-                or bool(re.search(r"(?:村|镇|乡|街道|工业园|园区|县内|省内)$", loc_val))
+                or is_jiangxi_place(loc_val)
             )
             if is_in_jx:
                 results.update(out_of_province_work_months=0, confirmed_out_of_province_work=False)
@@ -576,8 +618,10 @@ def apply_household_medicare(members: list[dict], texts: list[str], household_si
         questions.append("原文出现多组参保统计，请核对当前有效的统计口径和人数。")
 
     is_village_archive = any(re.search(r"村民[，,]\s*\d+\s*人", t) for t in texts)
+    # 说明：这里的“养老金单项 ≥ 阈值”只用于阻止把退休人员误判为居民医保参保人，
+    # 是防御性判断，不是“是否存在单位离退休人员”的认定依据（该口径无制度依据）。
     has_high_retirement = any(
-        float(m[1]) >= 18000
+        float(m[1]) >= HIGH_RETIREMENT_PENSION_YUAN
         for t in texts
         for m in re.finditer(r"(?:养老金或离退休金|养老保险金|养老金|离退休金|退休金)\s*[：:]?\s*(\d+(?:\.\d+)?)\s*元", t)
     )

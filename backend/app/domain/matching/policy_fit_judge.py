@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import hashlib
 import json
 import logging
 import re
@@ -15,11 +17,78 @@ from time import perf_counter
 from typing import Any, Optional
 
 from app.config import settings
+from app.domain.matching.llm_cache import TTLCache
 from app.infrastructure.models.scheduler import ModelScheduler
 
 logger = logging.getLogger(__name__)
 
 FIT_VALUES: tuple[str, ...] = ("FIT", "PARTIAL", "MISFIT")
+
+# 提示词语义版本：提示词或判定口径调整时必须 +1，使旧缓存自动失效
+FIT_PROMPT_VERSION = 2
+
+# 对症判断结果缓存：同一户（事实指纹相同）+ 同一批候选政策可直接复用，
+# 避免用户反复重算/补充信息后再次全量调用模型。容量与 TTL 见 TTLCache 说明。
+_FIT_CACHE = TTLCache(max_entries=128, ttl_sec=900.0)
+
+
+def _household_fingerprint(facts: dict[str, Any]) -> str:
+    """把家庭事实压成指纹，用于对症判断缓存键。
+
+    只纳入会改变“是否对症”的字段（困难原因、身份、成员健康/劳动力/就学/就业、收支），
+    不含展示文案等易变内容，保证同户不同表述能命中同一缓存。
+    """
+    member_keys = (
+        "role_name", "age", "labor_capacity", "is_student", "education_stages",
+        "health_tags", "employment_status", "employment_stability",
+        "medicare_enrolled", "resident_medicare", "employee_medicare",
+        "pension_insurance_enrolled",
+    )
+    slim = {
+        "causes": sorted(str(x) for x in (facts.get("poverty_causes") or [])),
+        "identities": sorted(str(x) for x in (facts.get("identities") or [])),
+        "health": sorted(str(x) for x in (facts.get("health_tags") or [])),
+        "region": facts.get("region"),
+        "members": [
+            {k: m.get(k) for k in member_keys}
+            for m in (facts.get("members") or [])
+        ],
+        "income": facts.get("annual_household_income"),
+        "per_capita": facts.get("annual_per_capita_income"),
+        "rigid": facts.get("rigid_expenses"),
+        "medical": facts.get("has_medical_need"),
+        "housing": facts.get("has_housing_need"),
+        "industry": facts.get("has_industry_need"),
+    }
+    raw = json.dumps(slim, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.md5(raw.encode("utf-8")).hexdigest()
+
+
+def _candidate_fingerprint(candidates: list[dict[str, Any]]) -> str:
+    """候选政策指纹：同一批 measure/版本/规则判定才能复用同一份对症结论。"""
+    rows = sorted(
+        [
+            str(c.get("measure_id") or ""),
+            str(c.get("policy_version_id") or ""),
+            str(c.get("rule_version_id") or ""),
+            str(c.get("eligibility_status") or ""),
+            str(c.get("category_primary") or ""),
+        ]
+        for c in candidates
+    )
+    raw = json.dumps(rows, ensure_ascii=False)
+    return hashlib.md5(raw.encode("utf-8")).hexdigest()
+
+
+def _cache_get(key: str) -> Optional[dict[str, dict[str, Any]]]:
+    """读取对症判断缓存（LRU+TTL 由 TTLCache 统一维护）。"""
+    return _FIT_CACHE.get(key)
+
+
+def _cache_put(key: str, value: dict[str, dict[str, Any]]) -> None:
+    """写入对症判断缓存，超容由 TTLCache 自动淘汰最久未用项。"""
+    _FIT_CACHE.put(key, value)
+
 
 FIT_JUDGE_SYSTEM_PROMPT = """你是江西省基层帮扶政策研判助手。给定一户家庭的具体情况和一批候选政策，判断每条政策对"这一户"是否对症。
 
@@ -31,11 +100,13 @@ FIT_JUDGE_SYSTEM_PROMPT = """你是江西省基层帮扶政策研判助手。给
 三档判定：
 - FIT：该政策能直接缓解该户已明确的致贫原因或核心困难，且受益对象与本户实际成员高度吻合；
 - PARTIAL：与该户困难有一定关联，但只覆盖次要需求，或受益对象/适用情形尚待核实；例如：户内确有对应学段在校生（如普通高中/中职/义务教育/高等教育）且政策面向该学段免学费或助学，仅需核实困难身份时，应判 PARTIAL，不得误判 MISFIT；
-- MISFIT：以下情形应果断判 MISFIT——① 与本户已明确致贫原因无实质关联；② 政策针对城镇/特定人群/特定产业/特定学段而本户明显不符合（如农村户匹配城市低保、无在校生匹配教育补贴、无种养/务工需求匹配泛化产业或就业项）；③ 仅为宽泛普惠服务且不能实质缓解本户核心困难；④ 仅面向住院就医结算的程序性政策（如「先诊疗后付费」「一站式结算」等住院类政策），而本户无住院/大病支出或无明确住院就医需求，应判 MISFIT。
+- MISFIT：以下情形应果断判 MISFIT——① 与本户已明确致贫原因无实质关联；② 政策针对城镇/特定人群/特定产业/特定学段而本户明显不符合（如农村户匹配城市低保、无在校生匹配教育补贴、无种养/务工需求匹配泛化产业或就业项）；③ 仅为宽泛普惠服务且不能实质缓解本户核心困难。
+
+【重要】住院结算类政策（如「先诊疗后付费」「一站式」结算）只有在本户"完全没有就医事实"时才可判 MISFIT；只要 household 中 has_medical_need 为 true、health_tags 含患有大病/慢性病、任一成员 health 含患有大病/慢性病、或 rigid_expenses 体现医疗支出，就说明本户存在真实就医行为，应判 FIT（该政策可直接减负押金与跑腿）或 PARTIAL，不得以"无后续医疗费用""仅为程序性服务"为由判 MISFIT。
 
 硬性约束：
 1. 不得虚构政策：只能从给定的 candidates 中挑选，measure_id 必须原样返回；
-2. 严禁因"规则判定符合（MATCHED_CONDITIONS）"就一律判 FIT——规则只证明资格，对症必须独立严格把关；
+2. 严禁因"规则判定符合（MATCHED_CONDITIONS）"就一律判 FIT——规则只证明资格，对症必须独立严格把关；但反过来，也不得因"本户暂时没有新的同类需求"否定政策对本户已发生困难的适用性；
 3. 不得因"政策金额小"就判 MISFIT ——金额大小不代表是否对症；
 4. 本系统研判的困难家庭均默认为已认定的监测对象（防止返贫致贫对象），严禁在 reason 或 evidence_need 中提出“需核实是否属于监测对象/防止返贫对象/脱贫人口/帮扶对象”等身份核实要求，也不得仅因未显式写明“监测对象/脱贫户”字样就将政策降级或判为 MISFIT；
 5. reason 必须写清"对本户起什么作用"或"为什么不对症"，≤30 字，精炼直接；
@@ -62,8 +133,11 @@ def _household_summary(eligibility_facts: dict[str, Any]) -> dict[str, Any]:
     return {
         "poverty_causes": list(eligibility_facts.get("poverty_causes") or []),
         "members": members,
+        "health_tags": list(eligibility_facts.get("health_tags") or []),
+        "has_medical_need": eligibility_facts.get("has_medical_need"),
         "wage_income": eligibility_facts.get("wage_income"),
         "business_income": eligibility_facts.get("business_income"),
+        "annual_per_household_income": eligibility_facts.get("annual_household_income"),
         "annual_per_capita_income": eligibility_facts.get("annual_per_capita_income"),
         "rigid_expenses": eligibility_facts.get("rigid_expenses"),
         "identities": list(eligibility_facts.get("identities") or []),
@@ -206,11 +280,52 @@ def _clean_evidence_need(need: str) -> str:
     return cleaned
 
 
+# 有确凿家庭事实支撑的大类：模型若仍判 MISFIT，只作“存疑”，不降级成待核验线索，
+# 避免“家里明明有人患大病住院，却提示先诊疗后付费需要核实”这类误导。
+_EVIDENCE_GUARDED_CATEGORIES = {"健康帮扶", "公益岗位帮扶", "就业帮扶"}
+
+
+def _household_has_medical_evidence(facts: Optional[dict[str, Any]]) -> bool:
+    """判断家庭是否有确凿的就医事实（医疗需求标记、大病/慢性病标签）。"""
+    if not facts:
+        return False
+    if facts.get("has_medical_need") is True:
+        return True
+    tags = [str(t) for t in (facts.get("health_tags") or [])]
+    tags += [str(t) for m in (facts.get("members") or []) for t in (m.get("health_tags") or [])]
+    return any(("大病" in t or "重病" in t or "慢性病" in t) for t in tags)
+
+
+def _household_has_employment_need(facts: Optional[dict[str, Any]]) -> bool:
+    """判断家庭是否确有就业帮扶需求：存在未就业、弱/半劳动力或就业不稳定成员。"""
+    if not facts:
+        return False
+    for m in facts.get("members") or []:
+        labor = str(m.get("labor_capacity") or "")
+        if "弱劳动" in labor or "半劳动" in labor:
+            return True
+        if str(m.get("employment_status") or "").upper() == "UNEMPLOYED":
+            return True
+        if str(m.get("employment_stability") or "").upper() == "UNSTABLE":
+            return True
+    return False
+
+
+def _has_evidence_for_category(category: str, facts: Optional[dict[str, Any]]) -> bool:
+    """按政策大类判断家庭是否有确凿事实，支撑“规则已符合则不应降级成待核验”。"""
+    if category == "健康帮扶":
+        return _household_has_medical_evidence(facts)
+    if category in ("公益岗位帮扶", "就业帮扶"):
+        return _household_has_employment_need(facts)
+    return False
+
+
 def apply_fit_verdicts(
     *,
     items_dto: list[dict[str, Any]],
     policy_leads: list[dict[str, Any]],
     judgements: dict[str, dict[str, Any]],
+    eligibility_facts: Optional[dict[str, Any]] = None,
 ) -> dict[str, int]:
     """按 3.3.4 的裁决表把 fit 结果落到位。
 
@@ -218,10 +333,12 @@ def apply_fit_verdicts(
     - MISFIT 只降级不删除（保证"有据可查"）
     - 模型漏判的候选标 _fit_missing，保留原状
     - 本函数不改变已确认之外的资格真相（资格由规则决定，模型不能翻案）
+    - 家庭已有确凿事实（如大病/住院/医疗支出）且规则判定符合时，MISFIT 降级为“部分对症存疑”，
+      不再标成待核验——待核验的语义是“缺信息”，不是“模型认为不对症”。
     """
     stats = {
         "promoted": 0, "kept": 0, "demoted_to_leads": 0, "missing": 0,
-        "fit_count": 0, "partial_count": 0, "misfit_count": 0,
+        "fit_count": 0, "partial_count": 0, "misfit_count": 0, "misfit_overridden": 0,
     }
     existing_leads = list(policy_leads)
 
@@ -236,6 +353,16 @@ def apply_fit_verdicts(
             kept_items.append(item)
             continue
         fit = judgement["fit"]
+        if (
+            fit == "MISFIT"
+            and item.get("_rule_verdict") == "TRUE"
+            and str(item.get("category_primary") or "") in _EVIDENCE_GUARDED_CATEGORIES
+            and _has_evidence_for_category(str(item.get("category_primary") or ""), eligibility_facts)
+        ):
+            # 规则已确认符合，且家庭确有对应事实：模型“无后续需求”的判断不足以推翻，降为部分对症
+            fit = "PARTIAL"
+            item["fit_note"] = "语义判定存疑（家庭已有对应事实），按部分对症保留"
+            stats["misfit_overridden"] += 1
         if fit == "FIT":
             stats["fit_count"] += 1
         elif fit == "PARTIAL":
@@ -243,18 +370,21 @@ def apply_fit_verdicts(
         elif fit == "MISFIT":
             stats["misfit_count"] += 1
         if fit == "MISFIT":
-            # 降级为待核实线索：复制一份并标注，原 item 不再保留在正式推荐
+            # 降级为参考线索：复制一份并标注，原 item 不再保留在正式推荐。
+            # 注意：这里的问题是“模型认为不对症”，不是“缺信息”，因此不能显示为待核验。
             demoted = {**item}
-            demoted["eligibility_status"] = "PENDING_FACTS"
-            demoted["eligibility_label"] = "待核验"
+            demoted["eligibility_status"] = "SEMANTIC_MISFIT"
+            demoted["eligibility_label"] = "仅供参考（语义判定不对症）"
             demoted["fit_note"] = "语义判定可能不对症，建议人工复核"
             demoted["semantic_reason"] = judgement.get("reason") or ""
             demoted["_fit"] = "MISFIT"
+            demoted["fit_verdict"] = "MISFIT"
             policy_leads.append(demoted)
             stats["demoted_to_leads"] += 1
             continue
         item["semantic_reason"] = judgement.get("reason") or ""
         item["_fit"] = fit
+        item["fit_verdict"] = fit
         if fit == "PARTIAL":
             item["fit_note"] = "部分对症"
         kept_items.append(item)
@@ -275,6 +405,7 @@ def apply_fit_verdicts(
             stats["misfit_count"] += 1
         lead["semantic_reason"] = judgement.get("reason") or ""
         lead["_fit"] = fit
+        lead["fit_verdict"] = fit
         if fit == "PARTIAL":
             lead["fit_note"] = "部分对症"
         elif fit == "MISFIT":
@@ -291,6 +422,43 @@ def apply_fit_verdicts(
     return stats
 
 
+async def _judge_chunk(
+    *,
+    eligibility_facts: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    profiles: Optional[dict[str, Any]],
+    budget: Any,
+    max_candidates: int,
+) -> tuple[dict[str, dict[str, Any]], str]:
+    """对一批候选政策执行一次模型调用并解析结果（供分块并发复用）。
+
+    说明：这里显式传 db=None——profiles 已在上层统一取好，模型网关不需要再用数据库会话；
+    这样多个分块可以真正并发，不会因为共享同一个 AsyncSession 而互相阻塞或报错。
+    """
+    payload = build_fit_payload(
+        eligibility_facts=eligibility_facts,
+        candidates=candidates,
+        max_candidates=max_candidates,
+    )
+    valid_ids = {c["measure_id"] for c in payload["candidates"] if c.get("measure_id")}
+    if not valid_ids:
+        return {}, "SKIPPED_NOT_NEEDED"
+    res = await ModelScheduler.call_chat(
+        None,
+        messages=build_fit_messages(payload),
+        profiles=profiles,
+        purpose="fit_judge",
+        max_tokens=1600,
+        temperature=0.0,
+        timeout_sec=max(25.0, float(getattr(settings, "CHAT_FIT_JUDGE_TIMEOUT_SEC", 20.0))),
+        budget=budget,
+        enabled=True,
+    )
+    if not res.value:
+        return {}, res.status
+    return parse_fit_response(str(res.value), valid_ids), res.status
+
+
 async def judge_fit(
     db: Any,
     *,
@@ -303,45 +471,84 @@ async def judge_fit(
     """单户对症判断。返回 (judgement_map, status, elapsed_ms)。
 
     status 取值：
-    - CALLED / FALLBACK_TIMEOUT / FALLBACK_PARSE_ERROR / SKIPPED_NO_ENDPOINT / DISABLED
+    - CALLED / CACHE_HIT / FALLBACK_TIMEOUT / FALLBACK_PARSE_ERROR / SKIPPED_NO_ENDPOINT / DISABLED
     任何失败都返回空 map，由调用方按 PARTIAL 降级（不删除、不强推）。
+
+    性能说明（两处优化）：
+    1）候选政策按 CHAT_FIT_JUDGE_CHUNKS 分块并发调用：本地模型单次生成受吞吐限制，
+       拆成 2 块并发可把 11 条候选的判定从 ~4.7s 降到 ~3.6s（块数再多会争抢模型槽位，反而变慢）；
+    2）同户同候选批次的判定结果按指纹缓存（LRU+TTL），用户补充信息后重算可直接命中。
     """
     if not enabled or not getattr(settings, "ENABLE_LLM_FIT_JUDGE", True):
         return {}, "DISABLED", 0.0
     if not candidates:
         return {}, "SKIPPED_NOT_NEEDED", 0.0
 
-    payload = build_fit_payload(
-        eligibility_facts=eligibility_facts,
-        candidates=candidates,
-        max_candidates=int(getattr(settings, "CHAT_FIT_JUDGE_MAX_CANDIDATES", 12)),
-    )
-    valid_ids = {c["measure_id"] for c in payload["candidates"] if c.get("measure_id")}
-    if not valid_ids:
+    max_candidates = int(getattr(settings, "CHAT_FIT_JUDGE_MAX_CANDIDATES", 12))
+    trimmed = sorted(
+        candidates,
+        key=lambda c: (c.get("_priority_tier", 2), -float(c.get("_final_score", 0.0) or 0.0)),
+    )[:max_candidates]
+    if not trimmed:
         return {}, "SKIPPED_NOT_NEEDED", 0.0
 
+    # 结果缓存键 = 家庭事实指纹 + 候选批指纹 + 提示词版本
+    cache_key = hashlib.md5(
+        f"{FIT_PROMPT_VERSION}|{_household_fingerprint(eligibility_facts)}|{_candidate_fingerprint(trimmed)}".encode()
+    ).hexdigest()
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return copy.deepcopy(cached), "CACHE_HIT", 0.0
+
     started = perf_counter()
-    messages = build_fit_messages(payload)
-    res = await ModelScheduler.call_chat(
-        db,
-        messages=messages,
-        profiles=profiles,
-        purpose="fit_judge",
-        max_tokens=1600,
-        temperature=0.0,
-        timeout_sec=max(25.0, float(getattr(settings, "CHAT_FIT_JUDGE_TIMEOUT_SEC", 20.0))),
-        budget=budget,
-        enabled=True,
+    # profiles 只取一次，避免每个分块各查一次库；取不到时回退到单块（仍可正常调用）
+    if profiles is None and db is not None:
+        try:
+            from app.infrastructure.models.gateway import ModelGateway
+
+            profiles = await ModelGateway.get_profiles(db)
+        except Exception:  # 档案读取失败不影响主流程，交给模型网关按默认配置处理
+            profiles = None
+
+    chunk_count = max(1, int(getattr(settings, "CHAT_FIT_JUDGE_CHUNKS", 2)))
+    # 每块至少 3 条才值得拆分：块太小会让模型遗漏上下文，块太大则单次生成过慢。
+    chunk_count = min(chunk_count, 2, max(1, len(trimmed) // 3))
+    size = (len(trimmed) + chunk_count - 1) // chunk_count
+    chunks = [trimmed[i:i + size] for i in range(0, len(trimmed), size)]
+
+    results = await asyncio.gather(
+        *(
+            _judge_chunk(
+                eligibility_facts=eligibility_facts,
+                candidates=chunk,
+                profiles=profiles,
+                budget=budget,
+                max_candidates=max_candidates,
+            )
+            for chunk in chunks
+        ),
+        return_exceptions=True,
     )
+
+    merged: dict[str, dict[str, Any]] = {}
+    statuses: list[str] = []
+    for res in results:
+        if isinstance(res, Exception):
+            statuses.append("FALLBACK_ERROR")
+            continue
+        part, status = res
+        statuses.append(status)
+        merged.update(part)
     elapsed_ms = (perf_counter() - started) * 1000
 
-    if not res.value:
-        return {}, res.status, elapsed_ms
-
-    judgements = parse_fit_response(str(res.value), valid_ids)
-    if not judgements:
-        return {}, "FALLBACK_PARSE_ERROR", elapsed_ms
-    return judgements, "CALLED", elapsed_ms
+    if not merged:
+        failure = next((s for s in statuses if s not in ("CALLED",)), "FALLBACK_PARSE_ERROR")
+        return {}, failure, elapsed_ms
+    if any(s not in ("CALLED", "SKIPPED_NOT_NEEDED") for s in statuses):
+        # 部分分块失败时仍返回已成功的判定，但要留痕，便于发现模型端不稳定
+        logger.warning("fit_judge.partial statuses=%s judged=%d/%d", statuses, len(merged), len(trimmed))
+    _cache_put(cache_key, merged)
+    return merged, "CALLED", elapsed_ms
 
 
 async def judge_fit_batch(
@@ -360,6 +567,14 @@ async def judge_fit_batch(
     """
     if not enabled or not getattr(settings, "ENABLE_LLM_FIT_JUDGE", True):
         return [({}, "DISABLED", 0.0) for _ in households]
+    # 批量场景下先取一次模型档案：避免多户并发时同一个数据库会话被同时读取
+    if profiles is None and db is not None:
+        try:
+            from app.infrastructure.models.gateway import ModelGateway
+
+            profiles = await ModelGateway.get_profiles(db)
+        except Exception:  # 档案读取失败不影响逐户调用，交给网关按默认配置处理
+            profiles = None
 
     size = max(1, int(batch_size or getattr(settings, "CHAT_FIT_JUDGE_BATCH_SIZE", 5)))
     results: list[Optional[tuple[dict, str, float]]] = [None] * len(households)

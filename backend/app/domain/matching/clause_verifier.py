@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -15,9 +16,14 @@ from typing import Any, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.domain.matching.llm_cache import TTLCache
 from app.infrastructure.models.scheduler import ExecutionBudget, ModelCallResult, ModelScheduler
 
 logger = logging.getLogger(__name__)
+
+# 条款核验结果缓存：同一家庭证据 + 同一候选条款清单，模型结论可直接复用。
+# 缓存的是模型原始输出文本，命中后仍走原有解析与落位逻辑，保证行为一致。
+_CLAUSE_CACHE = TTLCache(max_entries=64, ttl_sec=900.0)
 
 CLAUSE_VERIFY_SYSTEM_PROMPT = """你是江西省智能帮扶系统的「政策条款逐条证据核验专家」。
 请将提供的 <家庭事实与原文证据> 与 <候选政策条款清单> 逐条比对核验，并严格遵守以下要求：
@@ -300,19 +306,32 @@ async def verify_candidates_with_llm(
         },
     ]
 
-    res = await ModelScheduler.call_chat(
-        db,
-        messages=messages,
-        profiles=profiles,
-        purpose="clause_verify",
-        max_tokens=560,
-        temperature=0.0,
-        timeout_sec=float(getattr(settings, "CHAT_CLAUSE_VERIFY_TIMEOUT_SEC", 15.0)),
-        budget=budget,
-        enabled=True,
-    )
-    elapsed_ms = (perf_counter() - t0) * 1000
-    raw_val = str(res.value or "").strip()
+    # 先查缓存：提示词与家庭/候选清单完全一致时复用上次模型原文，跳过网络调用
+    cache_key = hashlib.md5(
+        (CLAUSE_VERIFY_SYSTEM_PROMPT + "|" + messages[1]["content"]).encode("utf-8")
+    ).hexdigest()
+    cached_raw = _CLAUSE_CACHE.get(cache_key)
+    if cached_raw is not None:
+        raw_val = str(cached_raw)
+        call_status = "CACHE_HIT"
+        elapsed_ms = (perf_counter() - t0) * 1000
+    else:
+        res = await ModelScheduler.call_chat(
+            db,
+            messages=messages,
+            profiles=profiles,
+            purpose="clause_verify",
+            max_tokens=560,
+            temperature=0.0,
+            timeout_sec=float(getattr(settings, "CHAT_CLAUSE_VERIFY_TIMEOUT_SEC", 15.0)),
+            budget=budget,
+            enabled=True,
+        )
+        elapsed_ms = (perf_counter() - t0) * 1000
+        raw_val = str(res.value or "").strip()
+        call_status = res.status
+        if raw_val:
+            _CLAUSE_CACHE.put(cache_key, raw_val)
     parsed_valid_empty = False
     if raw_val:
         try:
@@ -344,7 +363,7 @@ async def verify_candidates_with_llm(
             search_facts=search_facts,
             raw_segment=raw_segment,
         )
-        fallback_status = res.status if res.status != "CALLED" else "FALLBACK_PARSE_ERROR"
+        fallback_status = call_status if call_status != "CALLED" else "FALLBACK_PARSE_ERROR"
         return fallback_status, elapsed_ms, stats
 
     ver_by_mid = {str(v.get("measure_id") or ""): v for v in verifications if v.get("measure_id")}

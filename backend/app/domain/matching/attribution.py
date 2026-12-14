@@ -1,15 +1,21 @@
 """推荐归因话术：模型现场生成 + 批量结构化微批并发生成 + 离线确定性回退。"""
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
 from typing import Any, AsyncGenerator, Callable
 
 from app.config import settings
+from app.domain.matching.llm_cache import TTLCache
 from app.domain.matching.policy_categories import UNCLASSIFIED_LABEL
 from app.infrastructure.models.gateway import ModelGateway
 from app.infrastructure.models.scheduler import ExecutionBudget, ModelCallResult, ModelScheduler
+
+# 推荐说明缓存：同一户、同一批推荐结果生成的说明文本可复用。
+# 说明文本只由“家庭事实 + 推荐条目”决定，重复查看/重复提问可直接命中，省掉一次 1~3 秒的模型调用。
+_ATTRIBUTION_CACHE = TTLCache(max_entries=64, ttl_sec=900.0)
 
 logger = logging.getLogger(__name__)
 
@@ -86,8 +92,17 @@ def _verified_items(family_group: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _lead_items(family_group: dict[str, Any]) -> list[dict[str, Any]]:
-    """取出待核实线索（policy_leads）列表，同样只保留字典类型条目。"""
-    return [x for x in (family_group.get("policy_leads") or []) if isinstance(x, dict)]
+    """取出待核实线索（policy_leads）列表，同样只保留字典类型条目。
+
+    语义判定为“不对症”的条目只是参考（不属缺信息待核验），不进入待核实事项段落，
+    避免出现“家里已明确有就医/就业事实，却提示该政策需要核实”的误导文案。
+    """
+    return [
+        x for x in (family_group.get("policy_leads") or [])
+        if isinstance(x, dict)
+        and x.get("_fit") != "MISFIT"
+        and x.get("eligibility_status") != "SEMANTIC_MISFIT"
+    ]
 
 
 def _clean_reason_text(reason: str) -> str:
@@ -910,6 +925,13 @@ async def generate_attribution(
         return build_deterministic_attribution(family_group), ModelCallResult(None, "DISABLED")
 
     messages = build_attribution_messages(family_group)
+    # 命中缓存直接返回上次已通过校验的说明文本，跳过模型调用与后处理
+    cache_key = hashlib.md5(
+        "|".join(str(m.get("content") or "") for m in messages).encode("utf-8")
+    ).hexdigest()
+    cached_text = _ATTRIBUTION_CACHE.get(cache_key)
+    if cached_text:
+        return str(cached_text), ModelCallResult(str(cached_text), "CACHE_HIT", 0.0)
     res = await ModelScheduler.call_chat(
         db,
         messages=messages,
@@ -928,6 +950,7 @@ async def generate_attribution(
             _hf,
         )
         if _is_valid_attribution_text(cleaned_val):
+            _ATTRIBUTION_CACHE.put(cache_key, cleaned_val)
             return cleaned_val, res
     # 已真实调用但输出为空或未过校验时单独标记 FALLBACK_GUARD，便于区分“模型不可用”与“输出不合格”
     fallback_status = res.status if res.status != "CALLED" else "FALLBACK_GUARD"
@@ -1086,7 +1109,23 @@ async def generate_attributions_batch(
             results_out[g_idx] = (assembled, ok_res)
             await _emit_one(g_idx, assembled, ok_res)
 
-    await asyncio.gather(*(_process_chunk(c) for c in chunks))
+    async def _safe_chunk(chunk: list[tuple[int, dict[str, Any]]]) -> None:
+        """单个微批的异常隔离：失败时该批各户回退确定性说明，不影响其他微批。"""
+        try:
+            await _process_chunk(chunk)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # 兜底：批量归因任何解析/调用异常都不得冒泡到整批
+            logger.exception("attribution.chunk_failed size=%d err=%s", len(chunk), type(exc).__name__)
+            for g_idx, fg in chunk:
+                if results_out[g_idx] is not None:
+                    continue
+                det_txt = build_deterministic_attribution(fg)
+                det_res = ModelCallResult(None, "FALLBACK_ERROR")
+                results_out[g_idx] = (det_txt, det_res)
+                await _emit_one(g_idx, det_txt, det_res)
+
+    await asyncio.gather(*(_safe_chunk(c) for c in chunks))
     return [
         pair if pair is not None else (build_deterministic_attribution(family_groups[i]), ModelCallResult(None, "FALLBACK_GUARD"))
         for i, pair in enumerate(results_out)

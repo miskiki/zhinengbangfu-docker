@@ -140,6 +140,9 @@ class Settings(BaseSettings):
     CHAT_FIT_JUDGE_TIMEOUT_SEC: float = float(os.getenv("CHAT_FIT_JUDGE_TIMEOUT_SEC", "20.0"))
     CHAT_FIT_JUDGE_MAX_CANDIDATES: int = int(os.getenv("CHAT_FIT_JUDGE_MAX_CANDIDATES", "12"))
     CHAT_FIT_JUDGE_BATCH_SIZE: int = int(os.getenv("CHAT_FIT_JUDGE_BATCH_SIZE", "5"))
+    # 对症判断分块并发数：本地模型单次生成受吞吐限制，拆 2 块并发可显著降低时延；
+    # 超过模型并行槽位（实测 2）后继续加块反而互相争抢，默认保持 2。
+    CHAT_FIT_JUDGE_CHUNKS: int = int(os.getenv("CHAT_FIT_JUDGE_CHUNKS", "2"))
 
     # 上下文与智能压缩预算
     DEFAULT_CONTEXT_LIMIT: int = 32768

@@ -78,7 +78,7 @@ from app.domain.matching.recommender_service import (
 )
 from app.domain.matching.recommendations import explicit_policy_reference
 from app.domain.matching.attribution import build_deterministic_attribution, generate_attribution, stream_attribution
-from app.domain.matching.regions import DISTRICT_CITY
+from app.domain.matching.regions import DISTRICT_CITY, is_hierarchy_related
 from app.infrastructure.models.gateway import ModelGateway, embedding_index_key
 
 router = APIRouter(prefix="/api/v1")
@@ -738,11 +738,13 @@ async def delete_policy_file(file_id: str, db: AsyncSession = Depends(get_db)):
                 )
             ).scalars().all()
             m_ids = [v.measure_id for v in pmvs]
-            for m_id in m_ids:
-                m_obj = (
-                    await db.execute(select(PolicyMeasure).where(PolicyMeasure.measure_id == m_id))
-                ).scalar_one_or_none()
-                if m_obj:
+            # 批量一次取出待删除的政策举措，替代逐条 SELECT（原 N+1 查询在大文件上耗时 35-59 秒，
+            # 用户误以为“删除没反应”而反复点击）。查询次数从 N 次降为 1 次，删除语义保持不变。
+            if m_ids:
+                measures_to_delete = (
+                    await db.execute(select(PolicyMeasure).where(PolicyMeasure.measure_id.in_(m_ids)))
+                ).scalars().all()
+                for m_obj in measures_to_delete:
                     await db.delete(m_obj)
 
     docs = (
@@ -887,11 +889,18 @@ async def get_policy_measure_detail(
                                     "difference_summary": rv.get("difference_summary"),
                                 }
                                 for rv in (it.get("regional_versions") or [])
+                                # 历史结果里可能残留其他县区的同名版本，这里再按层级过滤一次：
+                                # 只保留本县、所属设区市与江西省，避免跨县“对照”继续出现在详情页
+                                if is_hierarchy_related(
+                                    pmv.region_text or "江西省", rv.get("region_text") or ""
+                                )
                             ],
                         }
                         break
 
-    # 查询同政策名称下的其他地区/层级已发布对照版本（即使未传 match_task_id 也能完整展示地区对照）
+    # 查询同政策名称下的“本级/上级”已发布版本（本县、所属设区市、江西省）。
+    # 政策按省→市→县逐级向下，一户只属于一个县，其他县区的同名版本对本户没有适用性，
+    # 不再作为“地区对照版本”展示（此前会把跨县版本也列出来，属于无意义对比）。
     sibling_stmt = (
         select(PolicyMeasureVersion, PolicyMeasure)
         .join(PolicyMeasure, PolicyMeasureVersion.measure_id == PolicyMeasure.measure_id)
@@ -901,12 +910,21 @@ async def get_policy_measure_detail(
             PolicyMeasureVersion.status == "PUBLISHED",
         )
         .order_by(PolicyMeasureVersion.region_text)
-        .limit(10)
+        .limit(50)
     )
     sibling_rows = (await db.execute(sibling_stmt)).all()
+    current_scopes = [pmv.region_text] if pmv.region_text else list(pmv.applicable_regions or [])
     db_regional_versions = []
     seen_sib_keys: set[tuple[str, str]] = set()
     for s_pmv, s_pm in sibling_rows:
+        sibling_scopes = [s_pmv.region_text] if s_pmv.region_text else list(s_pmv.applicable_regions or [])
+        if not any(
+            is_hierarchy_related(base, other)
+            for base in current_scopes
+            for other in sibling_scopes
+        ):
+            # 同级其他县区：与本户无隶属关系，直接跳过
+            continue
         sig = (s_pmv.region_text or "江西省", s_pm.measure_id)
         if sig in seen_sib_keys:
             continue
@@ -1897,6 +1915,9 @@ async def match_conversation_message(
             focus_measure_id=body.focus_measure_id,
             progress=progress,
             explicit_matcher=explicit_policy_reference,
+            # 把事实抽取状态透传给条款核验：
+            # 标准四段式/纯结构化输入走快速通道时无需再做逐条条款核验（省掉约 1 秒模型调用）
+            extract_status=str(extract_trace.get("chat_extract_status") or ""),
         )
         reranker_mode_used = eval_out["reranker_mode"]
         eval_trace = eval_out.get("pipeline_trace") or {}
@@ -2495,8 +2516,10 @@ async def delete_model_option(profile_id: str, db: AsyncSession = Depends(get_db
 
 
 async def run_embedding_rebuild(profile_id: str):
-    """后台分批重建政策向量索引：先探活校验，再按小批写入并逐批提交，防止大事务卡死。"""
-    from sqlalchemy import insert
+    """后台分批重建政策向量索引：先探活校验，再按小批 upsert 写入并逐批提交，防止大事务卡死。"""
+    # on_conflict_do_update 是 PostgreSQL 方言专属，必须用 dialects 下的 insert，
+    # 通用 sqlalchemy.insert 没有该方法。
+    from sqlalchemy.dialects.postgresql import insert
     from app.domain.matching.retriever import HybridPolicyRetriever
     from app.infrastructure.db.session import AsyncSessionLocal
 
@@ -2526,11 +2549,12 @@ async def run_embedding_rebuild(profile_id: str):
                 if not probe_vecs or not probe_vecs[0] or sum(abs(v) for v in probe_vecs[0]) <= 1e-6:
                     raise ValueError("embedding probe verification failed")
 
-                # 探活通过后再清空旧向量并独立提交，避免长事务锁表
-                await db.execute(delete(PolicySearchVector))
-                await db.commit()
+                # 不再先删后建：改为逐批 upsert 原地覆盖（见下方写入处）。
+                # 历史缺陷是「先 delete 全表再重建」，一旦中途超时/重启/模型抖动，
+                # 索引会被留空且不可自愈。这里取消删除步骤，重建失败时旧向量仍然可用，
+                # 不会出现“向量检索突然全失效”的空窗。
 
-            # 2. 按 32 条调用嵌入模型，按 8 条小批写入并每 32 条独立 commit，避免 asyncpg 单次超大载荷阻塞
+            # 2. 按 32 条调用嵌入模型，按 8 条小批 upsert 写入并每 32 条独立 commit，避免 asyncpg 单次超大载荷阻塞
             completed = 0
             embed_batch_size = 32
             db_sub_batch = 8
@@ -2553,11 +2577,20 @@ async def run_embedding_rebuild(profile_id: str):
                     }
                     for row, vector in zip(batch, vectors)
                 ]
+                # 主键为 chunk_id，用 upsert 原地覆盖：同 chunk 已有向量直接更新，
+                # 无需先清空，避免重建中途失败导致索引被留空。
+                upsert_stmt = insert(PolicySearchVector).on_conflict_do_update(
+                    index_elements=[PolicySearchVector.chunk_id],
+                    set_={
+                        "index_key": insert(PolicySearchVector).excluded.index_key,
+                        "embedding": insert(PolicySearchVector).excluded.embedding,
+                    },
+                )
                 async with AsyncSessionLocal() as write_db:
                     for sub_start in range(0, len(payload_rows), db_sub_batch):
                         sub_rows = payload_rows[sub_start : sub_start + db_sub_batch]
                         await asyncio.wait_for(
-                            write_db.execute(insert(PolicySearchVector).values(sub_rows)),
+                            write_db.execute(upsert_stmt.values(sub_rows)),
                             timeout=30.0,
                         )
                     await asyncio.wait_for(write_db.commit(), timeout=30.0)

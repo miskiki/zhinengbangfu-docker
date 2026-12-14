@@ -10,7 +10,7 @@ import math
 import re
 import uuid
 from time import perf_counter
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, get_args
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -19,6 +19,7 @@ from app.domain.conversation.extractor import HouseholdFactExtractor
 from app.domain.conversation.fact_admission import admit_household_facts
 from app.domain.conversation.household_validator import (
     RESULT_CODE_CATALOG_EMPTY,
+    RESULT_CODE_ENGINE_ERROR,
     RESULT_CODE_INVALID_BATCH,
     RESULT_CODE_OK,
     validate_batch_household,
@@ -33,9 +34,14 @@ from app.domain.conversation.llm_extractor import (
 from app.domain.matching.attribution import (
     build_deterministic_attribution,
     generate_attribution,
-    generate_attributions_batch,
 )
 from app.domain.matching.clause_verifier import attach_deterministic_dual_evidence, verify_candidates_with_llm
+from app.domain.matching.heuristics import (
+    HIGH_INCOME_MEDICAL_EXCLUSION_YUAN,
+    LOG_SCALE_MAX_WORK,
+    VECTOR_HIT_MIN_SCORE,
+)
+from app.domain.matching.pending_audit import audit_pending_rule
 from app.domain.matching.policy_categories import DEVELOPMENT_CATEGORIES, UNCLASSIFIED_LABEL, normalize_category
 from app.infrastructure.models.scheduler import ExecutionBudget, ModelCallResult, ModelScheduler
 from app.domain.matching.recommendations import (
@@ -62,7 +68,14 @@ from app.domain.matching.policy_taxonomy import (
     extract_member_special_tags,
     infer_member_education_stages,
 )
-from app.domain.matching.regions import DISTRICT_CITY, extract_region, extract_town, is_province_scope
+from app.domain.matching.regions import (
+    DISTRICT_CITY,
+    SCOPE_SEPARATOR,
+    extract_region,
+    extract_town,
+    is_province_scope,
+    is_town_scope,
+)
 from app.domain.matching.rerank_coalescer import RerankCoalescer
 from app.domain.matching.retriever import HybridPolicyRetriever
 from app.domain.matching.rule_engine import DeterministicRuleEngine
@@ -74,9 +87,76 @@ from app.schemas.dto import (
     BatchRecommendationRequest,
     BatchRecommendationResponse,
     BatchRecommendationTableRow,
+    RecommendationItemDTO,
 )
 
+# 允许的资格状态集合直接从 DTO 的 Literal 派生，避免“代码里新增状态、DTO 忘同步”导致整户校验失败。
+_ALLOWED_ELIGIBILITY_STATUSES: set[str] = set(
+    get_args(RecommendationItemDTO.model_fields["eligibility_status"].annotation)
+)
+
+
+def _coerce_eligibility_statuses(rows: list[dict[str, Any]], *, where: str) -> None:
+    """把不在 DTO 白名单内的资格状态降级为 PENDING_FACTS，并记录告警。
+
+    中文说明：历史事故——对症判断新增 SEMANTIC_MISFIT 状态但 DTO 未同步，导致批量构造结果时
+    Pydantic 校验失败、整户被判异常并输出空表。这里做一次兜底收敛：状态未知不丢数据，
+    只降级为“待核验”，后续即便再漏配枚举也不会让用户拿到空表。
+    """
+    for row in rows:
+        status = row.get("eligibility_status")
+        if status in _ALLOWED_ELIGIBILITY_STATUSES:
+            continue
+        logger.warning(
+            "eligibility_status.unknown status=%r measure=%s where=%s -> PENDING_FACTS",
+            status, row.get("measure_id"), where,
+        )
+        row["eligibility_status"] = "PENDING_FACTS"
+
+
+def _drop_invalid_rows(rows: list[dict[str, Any]], dto_cls: type, *, where: str) -> list[dict[str, Any]]:
+    """逐条按 DTO 校验，只丢弃不合规的那一条，绝不因单条脏数据让整户变成空表。
+
+    中文说明：历史事故——批量构造 BatchFamilyRecommendationResult 时，只要 items/policy_leads
+    里任意一条字段不合 DTO（例如新增状态未同步白名单、金额字段为 None），Pydantic 会在
+    构造整户结果时抛 ValidationError，被 _safe_dispatch 收敛成 ENGINE_ERROR 空表，
+    用户看到的是“这一户什么都没有”，而不是“这一户少了一条政策”。
+    这里改为逐条校验、坏行单独丢弃并留痕，好行照常输出，准确率不受影响。
+    """
+    kept: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            dto_cls.model_validate(row)
+        except Exception as exc:  # 单条不合规：记录后丢弃该条，继续保留其余条目
+            logger.warning(
+                "recommendation.row_dropped where=%s measure=%s err=%s",
+                where, row.get("measure_id"), type(exc).__name__,
+            )
+            continue
+        kept.append(row)
+    return kept
+
+# 折叠进 regional_versions 的从属版本需要剥离的内部排序/展示用键。
+# 集中成常量，避免多处各写一份元组、漏改一处就残留内部字段。
+_INTERNAL_ROW_KEYS: tuple[str, ...] = (
+    "_survey_demoted", "_is_province", "_priority_tier", "_final_score",
+    "_explicit", "_conditions_text", "_target_groups_text", "_amount_text",
+)
+
+
+def _strip_internal_keys(row: dict[str, Any], keys: tuple[str, ...] = _INTERNAL_ROW_KEYS) -> None:
+    """就地剥离单行里的内部排序/展示用键，避免它们随 DTO 泄漏到前端或表格。"""
+    for k in keys:
+        row.pop(k, None)
+
+
 logger = logging.getLogger(__name__)
+
+# 冗余身份核实提示的识别正则：困难帮扶户已默认认定为监测对象，这类追问应剔除。
+# 提升为模块常量，避免在每个家庭评估时重复编译。
+_MONITOR_VERIFY_RE = re.compile(
+    r"(?:监测对象|防止返贫|监测户|困难/帮扶身份|帮扶身份认定|脱贫人口|脱贫户)"
+)
 
 
 def _derive_categories_from_facts(facts: dict[str, Any]) -> list[str]:
@@ -582,9 +662,11 @@ def _build_batch_family_facts(fam: BatchFamilyInput) -> tuple[dict[str, Any], di
         "education_stages": fam_edu_stages,
         "industry_crops": fam_industry_crops,
         "members": members,
-        "has_medical_need": bool(fam.has_medical_need or admitted.get("has_medical_need")),
-        "has_housing_need": bool(fam.has_housing_need or admitted.get("has_housing_need")),
-        "has_industry_need": bool(fam.has_industry_need or admitted.get("has_industry_need")),
+        # 中文说明：这三个家庭需求字段保持三态。库里/原文都没有证据时为 None（未知），
+        # 而不是 False——False 会被下游当成“已确认没有该需求”，导致模型补出的结论无法落位。
+        "has_medical_need": True if (fam.has_medical_need or admitted.get("has_medical_need")) else None,
+        "has_housing_need": True if (fam.has_housing_need or admitted.get("has_housing_need")) else None,
+        "has_industry_need": True if (fam.has_industry_need or admitted.get("has_industry_need")) else None,
     }
     if region:
         eligibility_facts["region"] = region
@@ -722,7 +804,7 @@ def _normalize_bucket_scores(values: list[float], *, allow_log_scale: bool = Fal
     if not values:
         return []
     work = [float(v) for v in values]
-    if allow_log_scale and min(work) > 0.0 and max(work) < 1e-2:
+    if allow_log_scale and min(work) > 0.0 and max(work) < LOG_SCALE_MAX_WORK:
         work = [math.log(max(v, 1e-30)) for v in work]
     lo = min(work)
     hi = max(work)
@@ -1150,6 +1232,8 @@ async def evaluate_family_recommendations(
     items_dto: list[dict[str, Any]] = []
     policy_leads: list[dict[str, Any]] = []
     review_candidates: list[dict[str, Any]] = []
+    # 待核验自检缓存：measure_id -> 条件级明细（是否“家庭已有值却判未知”）
+    pending_audit_by_measure: dict[str, list[dict[str, Any]]] = {}
     pending_questions_set: list[str] = list(fact_questions or [])
     seen_versions: set[str] = set()
     clues_map = search_facts.get("retrieval_clues") or {}
@@ -1236,11 +1320,25 @@ async def evaluate_family_recommendations(
             ):
                 # 规则判定通过但属地未确认或缺实质证据时降级为待核验，绝不直接当作已匹配项展示
                 region_pending = version["region_verdict"] != "TRUE"
+                # 待核验提示必须精确指向“真正缺的那一层”：
+                # 家庭已给出区县、只是政策限定了乡镇时，不能再问“家庭所属的市或县”（已读清，属假核验）。
+                scope_texts = [pmv.region_text] if pmv.region_text else (pmv.applicable_regions or [])
+                policy_has_town_scope = any(
+                    is_town_scope(part)
+                    for scope_text in scope_texts
+                    for part in SCOPE_SEPARATOR.split(str(scope_text or ""))
+                    if part.strip()
+                )
+                region_missing_label = (
+                    "家庭所在乡镇/街道（该政策仅适用指定乡镇）"
+                    if policy_has_town_scope
+                    else "家庭所属的市或县"
+                )
                 eval_res.update(
                     verdict="UNKNOWN",
                     eligibility_status="PENDING_FACTS" if region_pending else "POLICY_UNVERIFIED",
                     eligibility_label="待核验" if region_pending else "政策规则待校核",
-                    missing_fields=["家庭所属的市或县"] if region_pending else ["校核原文中的具体适用条件"],
+                    missing_fields=[region_missing_label] if region_pending else ["校核原文中的具体适用条件"],
                     beneficiaries=[],
                 )
             preliminary = eval_res
@@ -1365,6 +1463,12 @@ async def evaluate_family_recommendations(
             ):
                 is_survey_demoted = True
 
+            # 待核验自检（自动执行，无需手工跑脚本）：
+            # 对判为待核验的政策拆到条件叶子，标记“家庭已有值却仍判未知”的字段，
+            # 结果汇总到 pipeline_trace.verification_audit，并在这里按 measure 暂存。
+            if eval_res.get("eligibility_status") == "PENDING_FACTS":
+                pending_audit_by_measure[pm.measure_id] = audit_pending_rule(rule or {}, eval_facts)
+
             bucket = classify_policy_result(
                 eval_res,
                 related=version["related"],
@@ -1393,7 +1497,7 @@ async def evaluate_family_recommendations(
                         continue
 
                 # 行为事实与主观意愿筛查线索（从硬性词表拦截升级为：词表线索 + 主模型意图信号 + 语义相关条款复核）
-                vec_hit = "VECTOR" in (version.get("retrieval_sources") or []) and (version.get("online_vec_score") or 0.0) >= 0.45
+                vec_hit = "VECTOR" in (version.get("retrieval_sources") or []) and (version.get("online_vec_score") or 0.0) >= VECTOR_HIT_MIN_SCORE
                 # 技能鉴定类政策极易被「培训」泛词误触发，这里单独识别并按语义线索分流
                 is_skill_assess_policy = (
                     "技能鉴定" in (pm.canonical_name or "")
@@ -1662,7 +1766,7 @@ async def evaluate_family_recommendations(
                             not (fam_ids_set & {"低保对象", "特困人员", "脱贫户/脱贫人口", "监测对象(防止返贫致贫对象)"})
                             and (
                                 re.search(r"不纳入监测|暂无返贫致贫风险|无需纳入.{0,4}防贫", raw_txt)
-                                or (per_cap_val is not None and per_cap_val >= 15000.0)
+                                or (per_cap_val is not None and per_cap_val >= HIGH_INCOME_MEDICAL_EXCLUSION_YUAN)
                             )
                         ):
                             # 无救助身份且收入明显超线或原文明确不纳入监测时排除，避免高收入户被推医疗倾斜政策
@@ -1919,8 +2023,7 @@ async def evaluate_family_recommendations(
                 if dedup_lv:
                     _annotate_regional_differences(lead, dedup_lv)
                     for lv in dedup_lv:
-                        for k in ("_survey_demoted", "_is_province", "_priority_tier", "_final_score", "_explicit", "_conditions_text", "_target_groups_text", "_amount_text"):
-                            lv.pop(k, None)
+                        _strip_internal_keys(lv)
                     lead["regional_versions"] = dedup_lv
             policy_leads.append(lead)
         if not versions:
@@ -1946,8 +2049,7 @@ async def evaluate_family_recommendations(
             if dedup_rv:
                 diff_notice = _annotate_regional_differences(item, dedup_rv)
                 for rv in dedup_rv:
-                    for k in ("_survey_demoted", "_is_province", "_priority_tier", "_final_score", "_explicit", "_conditions_text", "_target_groups_text", "_amount_text"):
-                        rv.pop(k, None)
+                    _strip_internal_keys(rv)
                 item["regional_versions"] = dedup_rv
                 compared_ids = {version["measure_id"] for version in versions}
                 confirmed_limit = any(
@@ -1983,8 +2085,7 @@ async def evaluate_family_recommendations(
             siblings = list(primary.get("regional_versions") or [])
             for sib in group_items[1:]:
                 _annotate_regional_differences(primary, [sib])
-                for k in ("_survey_demoted", "_is_province", "_priority_tier", "_final_score", "_explicit", "_conditions_text", "_target_groups_text", "_amount_text"):
-                    sib.pop(k, None)
+                _strip_internal_keys(sib)
                 siblings.append(sib)
             primary["regional_versions"] = siblings
             primary["combination_notice"] = f"同属「{group_name}」互斥分档，已折叠其余档次供核对，实际按户情仅享受其中一档。"
@@ -2030,6 +2131,7 @@ async def evaluate_family_recommendations(
             items_dto=items_dto,
             policy_leads=policy_leads,
             judgements=_fit_judgements,
+            eligibility_facts=eval_facts,
         )
     else:
         _fit_stats = {"promoted": 0, "kept": 0, "demoted_to_leads": 0, "missing": 0}
@@ -2111,14 +2213,14 @@ async def evaluate_family_recommendations(
         )
     )
     if not defer_rerank_cleanup:
+        # 最终输出清理：除折叠版本用到的排序键外，还要清掉重排/条款核验/规则判定等内部痕迹
+        _FINAL_CLEAN_KEYS = _INTERNAL_ROW_KEYS + (
+            "_rerank_score", "_rerank_applied",
+            "_needs_clause_review", "_semantic_intent_hit", "_review_reason", "_default_question",
+            "_rule_verdict", "_rule_approved", "_region_verdict",
+        )
         for item in items_dto + policy_leads:
-            for k in (
-                "_survey_demoted", "_is_province", "_priority_tier", "_final_score",
-                "_explicit", "_conditions_text", "_target_groups_text", "_amount_text", "_rerank_score", "_rerank_applied",
-                "_needs_clause_review", "_semantic_intent_hit", "_review_reason", "_default_question",
-                "_rule_verdict", "_rule_approved", "_region_verdict",
-            ):
-                item.pop(k, None)
+            _strip_internal_keys(item, _FINAL_CLEAN_KEYS)
 
     if survey_active and survey_profile:
         logger.info(
@@ -2129,25 +2231,51 @@ async def evaluate_family_recommendations(
             sum(supplement_counts.values()),
             demoted_count,
         )
-    _monitor_verify_re = re.compile(
-        r"(?:监测对象|防止返贫|监测户|困难/帮扶身份|帮扶身份认定|脱贫人口|脱贫户)"
-    )
     if is_aid_target_household:
         # 困难帮扶户默认为已认定监测对象，清理冗余的监测对象/困难身份核实提示
+        # （正则提升为模块常量，避免每户重复编译）
         for _row in items_dto + policy_leads:
             _mf = [
                 f for f in (_row.get("missing_fields") or [])
-                if not _monitor_verify_re.search(str(f))
+                if not _MONITOR_VERIFY_RE.search(str(f))
             ]
             _row["missing_fields"] = _mf
         pending_questions_set = [
             q for q in pending_questions_set
-            if not _monitor_verify_re.search(str(q))
+            if not _MONITOR_VERIFY_RE.search(str(q))
         ]
     for item in policy_leads:
         if item["eligibility_status"] == "PENDING_FACTS":
             pending_questions_set.extend(item["missing_fields"])
     pending_questions_set = list(dict.fromkeys(pending_questions_set))
+
+    # ---- 待核验自检汇总：只统计最终仍处于 PENDING_FACTS 的条目 ----
+    verification_audit: dict[str, Any] = {
+        "pending_policies": 0,
+        "fake_field_count": 0,
+        "fake_samples": [],
+    }
+    for row in [*items_dto, *policy_leads]:
+        if row.get("eligibility_status") != "PENDING_FACTS":
+            continue
+        audited = pending_audit_by_measure.get(str(row.get("measure_id") or "")) or []
+        verification_audit["pending_policies"] += 1
+        fake_fields = sorted({str(d.get("field")) for d in audited if d.get("has_value")})
+        if fake_fields:
+            verification_audit["fake_field_count"] += len(fake_fields)
+            if len(verification_audit["fake_samples"]) < 5:
+                verification_audit["fake_samples"].append({
+                    "measure_id": row.get("measure_id"),
+                    "measure_title": row.get("measure_title"),
+                    "fake_fields": fake_fields,
+                })
+    if verification_audit["fake_field_count"]:
+        # 出现假核验说明代码没读清家庭信息，属于需要修代码的缺陷，必须留痕
+        logger.warning(
+            "verification_audit.fake_pending fields=%s samples=%s",
+            verification_audit["fake_field_count"],
+            verification_audit["fake_samples"][:2],
+        )
 
     pipeline_trace = {
         "policy_profile_revision": PROFILE_REVISION,
@@ -2170,14 +2298,25 @@ async def evaluate_family_recommendations(
         "retrieval_stats": retrieval_stats,
         "exclusion_counts": exclusion_counts,
         "exclusion_samples": exclusion_samples,
+        "verification_audit": verification_audit,
         "stage_timings_ms": {
             "retrieval": round(retrieval_ms, 1),
             "qualification": round(qualification_ms, 1),
             "clause_verify": round(clause_verify_ms, 1),
+            # 对症判断（规则 1 语义判定）耗时单独暴露：它是单户耗时最大的一块，
+            # 此前被藏在 total_eval 里，导致优化无法量化验证。
+            "fit_judge": round(float(_fit_ms or 0.0), 1),
             "rerank": round(rerank_ms, 1),
             "total_eval": round((perf_counter() - t_eval_start) * 1000, 1),
         },
     }
+    # 输出前收敛资格状态，防止未知状态导致 DTO 校验失败（批量空表事故的兜底）
+    _coerce_eligibility_statuses(items_dto, where="evaluate.items")
+    _coerce_eligibility_statuses(policy_leads, where="evaluate.leads")
+    # 再逐条按 DTO 校验，坏行单独丢弃：任何单条脏数据都不得让整户退化为空表
+    items_dto = _drop_invalid_rows(items_dto, RecommendationItemDTO, where="evaluate.items")
+    policy_leads = _drop_invalid_rows(policy_leads, RecommendationItemDTO, where="evaluate.leads")
+
     return {
         "items": items_dto,
         "policy_leads": policy_leads,
@@ -2445,30 +2584,37 @@ async def run_batch_recommendations(
             table_source = list(eval_out["items"])
             if body.include_unverified_leads:
                 table_source.extend(eval_out["policy_leads"])
-            recommendation_table = [
-                BatchRecommendationTableRow(
-                    seq=r_idx,
-                    family_id=fam.family_id,
-                    category=row["category_primary"] or UNCLASSIFIED_LABEL,
-                    measure_id=row["measure_id"],
-                    policy_version_id=row.get("policy_version_id"),
-                    rule_version_id=row.get("rule_version_id"),
-                    beneficiaries=row.get("beneficiaries", []),
-                    measure_title=row["measure_title"],
-                    region_text=row.get("region_text") or "",
-                    amount_display=row.get("amount_display") or "",
-                    policy_attribute=row.get("policy_attribute") or "",
-                    eligibility_status=row["eligibility_status"],
-                    eligibility_label=row["eligibility_label"],
-                    reason=next(
-                        (reason for reason in (row.get("matched_reasons") or []) if "属地符合" not in reason),
-                        (row.get("matched_reasons") or [""])[0],
-                    ),
-                    missing_fields=list(row.get("missing_fields") or []),
-                    implement_department=row.get("implement_department") or "",
-                )
-                for r_idx, row in enumerate(table_source, start=1)
-            ]
+            # 逐行构造并隔离异常：单行字段缺失（如缺 measure_title）只丢该行，
+            # 不能让整张推荐表构造失败进而把整户降级为空表。
+            recommendation_table: list[BatchRecommendationTableRow] = []
+            for row in table_source:
+                try:
+                    recommendation_table.append(BatchRecommendationTableRow(
+                        seq=len(recommendation_table) + 1,
+                        family_id=fam.family_id,
+                        category=row.get("category_primary") or UNCLASSIFIED_LABEL,
+                        measure_id=row["measure_id"],
+                        policy_version_id=row.get("policy_version_id"),
+                        rule_version_id=row.get("rule_version_id"),
+                        beneficiaries=row.get("beneficiaries", []),
+                        measure_title=row["measure_title"],
+                        region_text=row.get("region_text") or "",
+                        amount_display=row.get("amount_display") or "",
+                        policy_attribute=row.get("policy_attribute") or "",
+                        eligibility_status=row["eligibility_status"],
+                        eligibility_label=row["eligibility_label"],
+                        reason=next(
+                            (reason for reason in (row.get("matched_reasons") or []) if "属地符合" not in reason),
+                            (row.get("matched_reasons") or [""])[0],
+                        ),
+                        missing_fields=list(row.get("missing_fields") or []),
+                        implement_department=row.get("implement_department") or "",
+                    ))
+                except Exception as exc:  # 单行构造失败：记录后跳过该行
+                    logger.warning(
+                        "recommendation.table_row_dropped family_id=%s measure=%s err=%s",
+                        fam.family_id, row.get("measure_id"), type(exc).__name__,
+                    )
 
             eval_trace = eval_out.get("pipeline_trace") or {}
             # 合并抽取事实与核准资格事实，确保归因使用带真实姓名的成员列表及已确认的监测对象身份
@@ -2507,29 +2653,77 @@ async def run_batch_recommendations(
                 use_attr_here = not (is_fast_ext and is_clause_skipped and not has_complex)
 
             if on_table_ready is not None:
-                await _notify_table_ready(BatchFamilyRecommendationResult(
-                    family_id=fam.family_id,
-                    family_display_name=fam.family_name or fam.family_id,
-                    status_code=RESULT_CODE_OK,
-                    status_label="OK",
-                    message="政策清单已核验就绪",
-                    extracted_facts_summary=extracted_facts.get("summary_text", ""),
-                    attribution="",
-                    policy_count=len(eval_out["items"]),
-                    items=eval_out["items"],
-                    policy_leads=eval_out["policy_leads"],
-                    recommendation_table=recommendation_table,
-                    pending_questions=eval_out["pending_questions"],
-                    coverage_gaps=eval_out.get("coverage_gaps") or [],
-                ))
+                try:
+                    await _notify_table_ready(BatchFamilyRecommendationResult(
+                        family_id=fam.family_id,
+                        family_display_name=fam.family_name or fam.family_id,
+                        status_code=RESULT_CODE_OK,
+                        status_label="OK",
+                        message="政策清单已核验就绪",
+                        extracted_facts_summary=extracted_facts.get("summary_text", ""),
+                        attribution="",
+                        policy_count=len(eval_out["items"]),
+                        items=eval_out["items"],
+                        policy_leads=eval_out["policy_leads"],
+                        recommendation_table=recommendation_table,
+                        pending_questions=eval_out["pending_questions"],
+                        coverage_gaps=eval_out.get("coverage_gaps") or [],
+                    ))
+                except Exception as exc:  # 流式表格推送失败不得中断该户后续归因与结果落位
+                    logger.warning(
+                        "batch.table_ready_notify_failed family_id=%s err=%s",
+                        fam.family_id, type(exc).__name__,
+                    )
 
-            attribution_text, attr_res = await generate_attribution(
-                db,
-                attr_group,
-                profiles=profiles,
-                budget=budget,
-                enabled=use_attr_here,
-            )
+            # 归因仍逐户调用（不用跨户微批）。
+            # 实测结论：当前模型在多户微批 JSON 输出时会漏掉部分 family_id
+            # （12 户微批仅 5 户解析成功；单户路径 6/6 稳定成功），
+            # 跨户微批在现模型上会牺牲准确率，因此不做。
+            # 归因只产出说明文字、不参与资格判定，失败一律回退确定性说明，
+            # 绝不连带把已算好的推荐表降级成空表。
+            try:
+                attribution_text, attr_res = await generate_attribution(
+                    db,
+                    attr_group,
+                    profiles=profiles,
+                    budget=budget,
+                    enabled=use_attr_here,
+                )
+            except Exception as exc:  # 归因异常：回退确定性说明，保留推荐表
+                logger.warning(
+                    "batch.attribution_failed family_id=%s err=%s -> deterministic fallback",
+                    fam.family_id, type(exc).__name__,
+                )
+                attribution_text = build_deterministic_attribution(attr_group)
+                attr_res = ModelCallResult(None, "FALLBACK_ERROR")
+
+            await _finalize_family({
+                "idx": prep["idx"],
+                "prep": prep,
+                "fam": fam,
+                "extracted_facts": extracted_facts,
+                "eval_out": eval_out,
+                "eval_trace": eval_trace,
+                "recommendation_table": recommendation_table,
+                "attr_group": attr_group,
+                "fam_emb_status": fam_emb_status,
+            }, attribution_text, attr_res)
+
+        async def _finalize_family(
+            rec: dict[str, Any],
+            attribution_text: str,
+            attr_res: ModelCallResult,
+        ) -> None:
+            """用归因结果组装单户最终结果并触发完成回调。
+
+            中文说明：与评估阶段解耦后，归因可能成功、降级或失败，但无论哪种都只影响
+            说明文字，绝不能把已算好的推荐表降级成空表。
+            """
+            fam = rec["fam"]
+            prep = rec["prep"]
+            eval_out = rec["eval_out"]
+            eval_trace = rec["eval_trace"]
+            extracted_facts = rec["extracted_facts"]
 
             stage_timings = {
                 "fact_build": round(prep["fact_ms"], 1),
@@ -2538,7 +2732,7 @@ async def run_batch_recommendations(
             }
             models_used = {
                 "chat_extract": prep["extract_trace"]["chat_extract_status"],
-                "embedding": eval_trace.get("embedding_status", fam_emb_status),
+                "embedding": eval_trace.get("embedding_status", rec["fam_emb_status"]),
                 "clause_verify": eval_trace.get("clause_verify_status", "DISABLED"),
                 "reranker": eval_trace.get("reranker_mode", "HYBRID_RRF_FALLBACK"),
                 "chat_attribution": attr_res.status,
@@ -2570,7 +2764,7 @@ async def run_batch_recommendations(
                 policy_count=len(eval_out["items"]),
                 items=eval_out["items"],
                 policy_leads=eval_out["policy_leads"],
-                recommendation_table=recommendation_table,
+                recommendation_table=rec["recommendation_table"],
                 pending_questions=eval_out["pending_questions"],
                 advisories=_pension_advisories_from_clues(
                     (prep.get("extracted_facts") or {}).get("retrieval_clues")
@@ -2578,7 +2772,7 @@ async def run_batch_recommendations(
                 coverage_gaps=eval_out.get("coverage_gaps") or [],
                 pipeline_trace=family_trace,
             )
-            results_by_idx[prep["idx"]] = res_obj
+            results_by_idx[rec["idx"]] = res_obj
             logger.info(
                 "batch.family_completed batch_task_id=%s family_id=%s items=%d leads=%d models=%s timings_ms=%s",
                 batch_task_id, fam.family_id, len(eval_out["items"]), len(eval_out["policy_leads"]),
@@ -2644,8 +2838,36 @@ async def run_batch_recommendations(
                     emb_statuses.append(l_emb_st)
                     await _run_family_core_unlocked(lp, l_vecs_map.get(id(lp), []), l_emb_st)
 
+        async def _safe_dispatch(entry: dict[str, Any]) -> None:
+            """单户调度兜底：任何未预期异常只影响该户，不中断同批其他家庭。
+
+            中文说明：批量匹配里一户脏数据（超长文本、异常字段、模型返回畸形）不应让整批失败，
+            因此这里捕获异常并写入该户的失败结果占位，同时照常触发完成回调保证进度条正常。
+            """
+            try:
+                await _dispatch_in_order(entry)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # 兜底隔离：记录完整堆栈，返回失败占位
+                logger.exception("batch.family_failed idx=%s err=%s", entry.get("idx"), type(exc).__name__)
+                fam = entry.get("fam")
+                failed = BatchFamilyRecommendationResult(
+                    family_id=str(getattr(fam, "family_id", "") or f"F{entry.get('idx')}"),
+                    family_display_name=str(
+                        getattr(fam, "family_name", "") or getattr(fam, "family_id", "") or "未知家庭"
+                    ),
+                    status_code=RESULT_CODE_ENGINE_ERROR,
+                    status_label="ENGINE_ERROR",
+                    message="该户处理异常，已跳过；请核对该户数据后重试。",
+                )
+                results_by_idx[entry["idx"]] = failed
+                try:
+                    await _notify_family_done(failed)
+                except Exception:  # 通知失败不影响批次收尾
+                    logger.warning("batch.notify_failed idx=%s", entry.get("idx"))
+
         family_tasks: list[asyncio.Task] = [
-            asyncio.create_task(_dispatch_in_order(e))
+            asyncio.create_task(_safe_dispatch(e))
             for e in raw_entries
         ]
         if not llm_entries:

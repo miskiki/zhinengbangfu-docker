@@ -6,7 +6,13 @@
 
 import re
 
-from app.domain.conversation.extractor import HouseholdFactExtractor, MEDICAL_FACT, MEMBER_ROLE, stated
+from app.domain.conversation.extractor import (
+    HouseholdFactExtractor,
+    MEDICAL_FACT,
+    MEMBER_ROLE,
+    medical_expense_stated,
+    stated,
+)
 from app.domain.matching.policy_taxonomy import (
     extract_industry_crops,
     extract_member_special_tags,
@@ -111,6 +117,13 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
                         "wage_income", "business_income", "transfer_income", "property_income"
                     ) else raw_val
                     evidence[field] = sentence
+            # 「刚性支出」后夹带支出构成（如“刚性支出：医疗消费7100元”）时，标签后不紧跟数字，
+            # 上面的正则取不到金额，这里补齐，避免刚性支出整体丢失。
+            if "rigid_expenses" not in facts and "刚性支出" in sentence:
+                rigid_amount = re.search(r"刚性支出[^。；\n]{0,24}?(-?\d+(?:\.\d+)?)\s*元", sentence)
+                if rigid_amount:
+                    facts["rigid_expenses"] = rigid_amount.group(1)
+                    evidence["rigid_expenses"] = sentence
             roles = list(MEMBER_ROLE.finditer(sentence))
             if roles:
                 previous_role = roles[-1].group()
@@ -163,6 +176,11 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
                 if any(stated(part, pattern) for part in re.split(r"[，,]", sentence)):
                     facts[field] = True
                     evidence[field] = sentence
+            # 带金额的医疗支出（如“刚性支出：医疗消费7100元”）视为存在医疗需求证据
+            if not facts.get("has_medical_need"):
+                if any(medical_expense_stated(part) for part in re.split(r"[，,]", sentence)):
+                    facts["has_medical_need"] = True
+                    evidence["has_medical_need"] = sentence
             if re.search(r"不存在饮水安全问题|饮水无问题|水质达标", sentence):
                 facts["has_water_need"] = False
             if re.search(r"自有住房|自建房|商品房|保障房|安置房", sentence) and not re.search(r"无房户|没有自有住房|无自有住房", sentence):

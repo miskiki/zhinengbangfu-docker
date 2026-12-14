@@ -7,6 +7,12 @@ import re
 import unicodedata
 from typing import Any
 
+from app.domain.matching.heuristics import (
+    HIGH_INCOME_PER_CAPITA_YUAN,
+    LOW_INCOME_PER_CAPITA_YUAN,
+    RIGID_EXPENSE_DIFFICULTY_YUAN,
+)
+
 
 IDENTITY_TERMS = {
     "低保对象": r"低保对象|低保户|最低生活保障对象",
@@ -94,7 +100,7 @@ def assess_household_difficulty(
 
     rigid = _to_float(facts.get("rigid_expenses"))
     # 刚性支出达到阈值即视为困难信号（教育/医疗等刚性负担重，即便收入尚可也可能致困）
-    if rigid is not None and rigid >= 1000.0:
+    if rigid is not None and rigid >= RIGID_EXPENSE_DIFFICULTY_YUAN:
         return True, False
 
     per_capita = _to_float(facts.get("annual_per_capita_income"))
@@ -103,7 +109,7 @@ def assess_household_difficulty(
     # 缺少人均收入时用家庭总收入除以人口数推算，避免因字段缺失而漏判低收入家庭
     if per_capita is None and hh_income is not None and hh_size and hh_size > 0:
         per_capita = hh_income / hh_size
-    if per_capita is not None and per_capita <= 10000.0:
+    if per_capita is not None and per_capita <= LOW_INCOME_PER_CAPITA_YUAN:
         return True, False
 
     clean_text = (raw_text or "").strip()
@@ -114,7 +120,7 @@ def assess_household_difficulty(
     if clean_text and _NON_DIFFICULTY_TEXT_RE.search(clean_text):
         return False, True
     # 人均收入较高且无刚性支出时，才可确认为非困难普通家庭
-    if per_capita is not None and per_capita >= 12000.0 and (rigid or 0.0) == 0.0:
+    if per_capita is not None and per_capita >= HIGH_INCOME_PER_CAPITA_YUAN and (rigid or 0.0) == 0.0:
         return False, True
 
     return False, False

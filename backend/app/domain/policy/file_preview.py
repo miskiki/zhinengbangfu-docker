@@ -15,7 +15,8 @@ import openpyxl
 
 _WORKBOOK_CACHE_LOCK = threading.Lock()
 _WORKBOOK_CACHE: OrderedDict[tuple[str, int, int], dict[str, Any]] = OrderedDict()
-_WORKBOOK_CACHE_MAX = 4
+# 政策原件（如 4MB+ 的 Excel）首次解析成本高，扩大缓存上限避免多文件来回切换时反复解析。
+_WORKBOOK_CACHE_MAX = 16
 
 
 def _cell_to_text(value: Any) -> str:

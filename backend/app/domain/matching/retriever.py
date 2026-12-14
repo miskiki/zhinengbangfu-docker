@@ -28,13 +28,25 @@ from app.infrastructure.db.models import (
 from app.infrastructure.models.gateway import ModelGateway, embedding_index_key
 from app.infrastructure.models.scheduler import ExecutionBudget, ModelScheduler
 from app.domain.policy.parser import fast_chinese_tokens, compute_local_feature_vector
+from app.domain.matching.heuristics import (
+    VECTOR_FALLBACK_MIN_FAMILIES_LOCAL,
+    VECTOR_FALLBACK_MIN_FAMILIES_ONLINE,
+    VECTOR_WEAK_SCORE,
+)
 from app.domain.matching.policy_categories import normalize_category
 from app.domain.matching.policy_taxonomy import compute_benefit_family_key
 from app.domain.matching.recommendations import has_substantive_evidence
 from app.domain.matching.rule_engine import DeterministicRuleEngine
 from app.domain.policy.qualification_rules import effective_matching_rule
 from app.domain.policy.validity import policy_is_effective, policy_reference_date
-from app.domain.matching.regions import is_province_scope, is_town_scope, normalize_scope, region_verdict, SCOPE_SEPARATOR
+from app.domain.matching.regions import (
+    SCOPE_SEPARATOR,
+    is_hierarchy_related,
+    is_province_scope,
+    is_town_scope,
+    normalize_scope,
+    region_verdict,
+)
 from app.domain.survey.optimizer import SurveyOptimizer
 
 logger = logging.getLogger(__name__)
@@ -935,10 +947,18 @@ class HybridPolicyRetriever:
         for item in vec_sorted:
             if len(vector_families) >= vec_limit:
                 break
-            # 前 12 个待遇族允许低分兜底，之后仅保留相似度有实质意义的条目，避免尾部噪声挤占名额
-            if item["online_vec_score"] is not None and item["online_vec_score"] <= 0.05 and len(vector_families) >= 12:
+            # 前若干待遇族允许低分兜底，之后仅保留相似度有实质意义的条目，避免尾部噪声挤占名额
+            if (
+                item["online_vec_score"] is not None
+                and item["online_vec_score"] <= VECTOR_WEAK_SCORE
+                and len(vector_families) >= VECTOR_FALLBACK_MIN_FAMILIES_ONLINE
+            ):
                 continue
-            if item["online_vec_score"] is None and item["local_vec_score"] <= 0.0 and len(vector_families) >= 10:
+            if (
+                item["online_vec_score"] is None
+                and item["local_vec_score"] <= 0.0
+                and len(vector_families) >= VECTOR_FALLBACK_MIN_FAMILIES_LOCAL
+            ):
                 continue
             vector_families.add(item["benefit_key"])
             if vec_tag not in item["retrieval_sources"]:
@@ -1013,9 +1033,24 @@ class HybridPolicyRetriever:
         for item in results:
             bk = item["benefit_key"]
             item["retrieval_sources"] = list(sources_by_key.get(bk) or item.get("retrieval_sources") or [])
+            # 只保留“本级/上级”的政策版本（本县、所属设区市、江西省）。
+            # 政策按省→市→县逐级向下，一户只属于一个县，其他县区版本对本户没有适用性，
+            # 既不能作为对照，也不应参与同一待遇族的择优评估。
+            item_pmv = item["pmv"]
+            item_scopes = [item_pmv.region_text] if item_pmv.region_text else list(item_pmv.applicable_regions or [])
             item["regional_versions"] = [
-                version for version in versions_by_benefit[bk]
+                version
+                for version in versions_by_benefit[bk]
                 if version is not item
+                and any(
+                    is_hierarchy_related(base, other)
+                    for base in item_scopes
+                    for other in (
+                        [version["pmv"].region_text]
+                        if version["pmv"].region_text
+                        else list(version["pmv"].applicable_regions or [])
+                    )
+                )
             ]
             for rv in item["regional_versions"]:
                 rv["retrieval_sources"] = list(item["retrieval_sources"])

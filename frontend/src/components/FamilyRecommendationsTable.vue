@@ -63,7 +63,7 @@
           }}
         </h2>
         <span>
-          <template v-if="compact">状态代号：0 · </template>共 {{ recommendationItems(fg).length }} 项<template v-if="verifiedItems(fg).length"> · 符合条件 {{ verifiedItems(fg).length }} 项</template><template v-if="policyLeads(fg).length"> · 待核验 {{ policyLeads(fg).length }} 项</template>
+          <template v-if="compact">状态代号：0 · </template>共 {{ recommendationItems(fg).length }} 项<template v-if="verifiedItems(fg).length"> · 符合条件 {{ verifiedItems(fg).length }} 项</template><template v-if="policyLeads(fg).length"> · 待核验 {{ pendingLeads(fg).length }} 项</template><template v-if="policyLeads(fg).length > pendingLeads(fg).length"> · 参考 {{ policyLeads(fg).length - pendingLeads(fg).length }} 项</template>
         </span>
       </div>
 
@@ -82,15 +82,19 @@
             </td>
           </tr>
           <template
-            v-for="group in groupItemsByCategory(recommendationItems(fg))"
+            v-for="(group, gIdx) in groupItemsByCategory(recommendationItems(fg))"
             :key="group.cat"
           >
             <tr
               v-for="(item, idx) in group.items"
               :key="item.measure_id + idx"
-              :class="{
-                'survey-row-demote': isSurveyDemoted(item),
-              }"
+              :class="[
+                gIdx % 2 === 0 ? 'cat-group-a' : 'cat-group-b',
+                {
+                  'survey-row-demote': isSurveyDemoted(item),
+                  'cat-first': idx === 0,
+                },
+              ]"
               tabindex="0"
               role="button"
               @click="$emit('openPolicy', item.measure_id, matchTaskId, fg.family_ref_id, item.policy_version_id, item)"
@@ -116,7 +120,9 @@
                         : 'gray'
                     "
                   >
-                    {{ item.eligibility_status === 'PENDING_FACTS' ? '待核验' : item.eligibility_label }}
+                    {{ item.eligibility_status === 'PENDING_FACTS'
+                      ? '待核验'
+                      : ((item.fit_verdict || item._fit) === 'MISFIT' ? '参考' : item.eligibility_label) }}
                   </span>
                   <span v-if="isSurveyBoosted(item)" class="pill compact-tag survey-boost">
                     发展意愿增补
@@ -143,7 +149,7 @@
                   待核验：{{ formatPendingSentence(item.missing_fields, item.beneficiaries) }}
                 </div>
                 <div v-if="item.regional_versions?.length" class="policy-desc" style="color: #2c6855; font-size: 12px; font-weight: 500">
-                  另有 {{ item.regional_versions.length }} 个地区对照版本（点击查看对照详情与切换）
+                  另有 {{ item.regional_versions.length }} 个上级政策版本（省/市），点击查看与切换
                 </div>
               </td>
               <td>
@@ -196,7 +202,17 @@ function verifiedItems(group: any) {
 
 function policyLeads(group: any) {
   return group.policy_leads ?? (group.items || []).filter(
-    (item: any) => ['POLICY_UNVERIFIED', 'PENDING_FACTS'].includes(item.eligibility_status),
+    (item: any) => ['POLICY_UNVERIFIED', 'PENDING_FACTS', 'SEMANTIC_MISFIT'].includes(item.eligibility_status),
+  )
+}
+
+// 语义判定“不对症”的条目只是参考，政策侧口径未落地的条目属于政策库待校核，
+// 二者都不属于“家庭缺信息待核验”，不计入待核验数量。
+function pendingLeads(group: any) {
+  return policyLeads(group).filter(
+    (lead: any) =>
+      (lead.fit_verdict || lead._fit) !== 'MISFIT'
+      && !['SEMANTIC_MISFIT', 'POLICY_UNVERIFIED'].includes(lead.eligibility_status),
   )
 }
 

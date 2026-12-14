@@ -10,6 +10,8 @@ RESULT_CODE_OK = 0
 RESULT_CODE_INVALID_HOUSEHOLD = 4001
 RESULT_CODE_INVALID_BATCH = 4002
 RESULT_CODE_CATALOG_EMPTY = 4003
+# 单户处理过程中抛出未预期异常：该户单独标记失败，不影响同批其他家庭。
+RESULT_CODE_ENGINE_ERROR = 5001
 
 HOUSEHOLD_GUIDANCE = (
     "请输入有效的家庭用户信息（建议至少包含：所在地区、帮扶身份如脱贫户/低保户/监测对象、"

@@ -80,7 +80,15 @@ _HTTP_CLIENT_POOL = _LoopHttpClientPool()
 
 
 async def _route_local_model(request: httpx.Request) -> None:
-    """httpx 请求钩子：把指向 127.0.0.1 的 http 请求改写到配置的宿主机地址。"""
+    """httpx 请求钩子：改写本地回环地址，并禁用 keep-alive 连接复用。
+
+    部分 llama.cpp 版本（如 b12847）的 HTTP server 在复用同一条 keep-alive 连接
+    连续处理 POST 请求时，会把后续请求错误路由到静态文件处理器，返回 404
+    File Not Found，表现为模型"无此模型 / 异常"的间歇性故障（200 与 404 交替）。
+    统一附加 Connection: close 强制每次新建连接，规避该问题；模型调用本身为秒级，
+    新建 TCP 连接的开销可忽略。所有模型请求客户端均注册了本钩子，故一处生效、全局覆盖。
+    """
+    request.headers["Connection"] = "close"
     host = settings.MODEL_LOOPBACK_HOST
     if host and request.url.scheme == "http" and request.url.host == "127.0.0.1":  # 只改写本机 127.0.0.1 的 http 请求，便于容器内访问宿主模型服务。
         request.url = request.url.copy_with(host=host)

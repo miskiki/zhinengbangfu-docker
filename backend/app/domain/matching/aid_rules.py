@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Optional
 
 from app.domain.matching.policy_categories import DEVELOPMENT_CATEGORIES, normalize_category
-from app.domain.matching.poverty_causes import normalize_poverty_cause_list
+from app.domain.matching.poverty_causes import CATEGORY_CAUSE_PRIOR, normalize_poverty_cause_list
 
 # 判定"有劳动能力"的关键词：普通/技能/弱/半，四类任一即视为有劳动能力
 _LABOR_KEYWORDS = ("普通劳动", "技能劳动", "弱劳动", "半劳动")
@@ -165,20 +165,33 @@ def detect_coverage_gaps(
     hit_measure_ids = {str(r.get("measure_id") or "") for r in all_items if r.get("measure_id")}
 
     # ---- 规则 1：致贫原因覆盖 ----
+    # 判定口径：一个困难类别只需在其“对应帮扶大类”中命中至少一条帮扶措施即视为覆盖，
+    # 不要求逐条政策与原因一一对应（如因病 → 健康帮扶/综合保障等大类中有一条即可）。
     for cause in normalize_poverty_cause_list(facts.get("poverty_causes") or []):
+        required_cats = tuple(CATEGORY_CAUSE_PRIOR.get(cause, ()))
+        prior_hit = hit & set(required_cats)
+        if prior_hit:
+            # 对应大类已覆盖，不再要求画像逐条命中
+            continue
         profiled = profiles.get(cause) or []
         profiled_ids = {str(p.get("measure_id") or "") for p in profiled if p.get("measure_id")}
+        if profiled_ids & hit_measure_ids:
+            # 画像判定能服务该原因的政策已进入建议/线索
+            continue
+        category_text = "、".join(required_cats) if required_cats else "对应大类"
         if not profiled_ids:
-            # 该原因下没有任何带画像的政策
             gaps.append(CoverageGap(
                 rule="RULE1", reason="NO_CANDIDATE", cause=cause,
-                message=f"该户存在「{cause}」困难，但政策库中暂无可匹配该类困难的政策。",
+                required_categories=required_cats,
+                matched_categories=tuple(sorted(hit)),
+                message=f"该户存在「{cause}」困难，但未匹配到「{category_text}」大类的帮扶措施。",
             ))
-            continue
-        if not (profiled_ids & hit_measure_ids):
+        else:
             gaps.append(CoverageGap(
                 rule="RULE1", reason="NO_ELIGIBLE", cause=cause,
-                message=f"该户存在「{cause}」困难，现有政策经研判均不符合本户条件。",
+                required_categories=required_cats,
+                matched_categories=tuple(sorted(hit)),
+                message=f"该户存在「{cause}」困难，「{category_text}」大类的候选政策经研判均不符合本户条件。",
             ))
 
     # ---- 规则 3：整户无劳动力 ----
