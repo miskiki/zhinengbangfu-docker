@@ -199,9 +199,11 @@ async def verify_candidates_with_llm(
         and len((raw_segment or "").strip()) < 2200
         and not clues.get("conflicts")
     )
+    fit_judge_active = bool(getattr(settings, "ENABLE_LLM_FIT_JUDGE", True))
     if is_fast_track_extract or is_extracted_short_template or (
         not review_candidates and (
-            not has_narrative
+            fit_judge_active
+            or not has_narrative
             or (str(extract_status or "").startswith("CALLED") and not has_unresolved_clues)
         )
     ):

@@ -59,6 +59,47 @@ def test_build_fit_payload_includes_household_and_candidates():
     assert payload["candidates"][0]["profile"]["problem_solved"] == "减轻负担"
 
 
+def test_build_fit_payload_carries_rich_member_and_portrait_details():
+    """对症判断载荷必须透传模型画像、成员学段、病种诊断、务工地点与住房/饮水需求。"""
+    from app.domain.matching.policy_fit_judge import build_fit_payload
+
+    rich = {
+        **_sample_household(),
+        "region": "安义县",
+        "household_portrait": "5人户，户主患口腔癌，两女在读中职",
+        "has_housing_need": True,
+        "has_water_need": True,
+        "members": [
+            {
+                "role_name": "袁志伟（户主）", "age": 41, "health_tags": ["患有大病"],
+                "diagnosis": "口腔癌", "labor_capacity": "弱劳动力或半劳动力",
+                "resident_medicare": True,
+            },
+            {
+                "role_name": "袁梦晨（之女）", "age": 15, "is_student": True,
+                "education_stages": ["中职"], "boarding": False,
+                "labor_capacity": "丧失劳动力,无劳动力",
+            },
+            {
+                "role_name": "张芳芳（配偶）", "age": 38, "labor_capacity": "普通劳动力",
+                "employment_status": "EMPLOYED", "work_location": "省内县外", "work_months": 12,
+            },
+        ],
+    }
+    payload = build_fit_payload(eligibility_facts=rich, candidates=_sample_candidates())
+    hh = payload["household"]
+    assert hh["portrait"] == "5人户，户主患口腔癌，两女在读中职"
+    assert hh["region"] == "安义县"
+    assert hh["has_housing_need"] is True
+    assert hh["has_water_need"] is True
+    assert "口腔癌" in hh["members"][0]["health"]
+    assert hh["members"][0]["medicare"] == "居民医保"
+    assert hh["members"][1]["edu_stages"] == ["中职"]
+    assert hh["members"][1]["boarding"] is False
+    assert hh["members"][2]["work_loc"] == "省内县外"
+    assert hh["members"][2]["work_months"] == 12
+
+
 def test_build_fit_payload_caps_candidates():
     """候选超过上限时必须截断。"""
     from app.domain.matching.policy_fit_judge import build_fit_payload

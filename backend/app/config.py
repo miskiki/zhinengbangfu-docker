@@ -138,11 +138,11 @@ class Settings(BaseSettings):
     # 在线对症判断：让大模型逐条判断"这条政策对该户是否对症"（FIT/PARTIAL/MISFIT）
     ENABLE_LLM_FIT_JUDGE: bool = os.getenv("ENABLE_LLM_FIT_JUDGE", "true").lower() not in ("false", "0", "no")
     CHAT_FIT_JUDGE_TIMEOUT_SEC: float = float(os.getenv("CHAT_FIT_JUDGE_TIMEOUT_SEC", "20.0"))
-    CHAT_FIT_JUDGE_MAX_CANDIDATES: int = int(os.getenv("CHAT_FIT_JUDGE_MAX_CANDIDATES", "12"))
+    CHAT_FIT_JUDGE_MAX_CANDIDATES: int = int(os.getenv("CHAT_FIT_JUDGE_MAX_CANDIDATES", "16"))
     CHAT_FIT_JUDGE_BATCH_SIZE: int = int(os.getenv("CHAT_FIT_JUDGE_BATCH_SIZE", "5"))
-    # 对症判断分块并发数：本地模型单次生成受吞吐限制，拆 2 块并发可显著降低时延；
-    # 超过模型并行槽位（实测 2）后继续加块反而互相争抢，默认保持 2。
-    CHAT_FIT_JUDGE_CHUNKS: int = int(os.getenv("CHAT_FIT_JUDGE_CHUNKS", "2"))
+    # 对症判断分块数：在多户并发（PIPELINE_CONCURRENCY=6）与 6 槽位模型服务下，单户 1 块可与槽位 1:1 对齐，
+    # 避免 6×2=12 路自相争抢与双倍系统提示词预填充开销。
+    CHAT_FIT_JUDGE_CHUNKS: int = int(os.getenv("CHAT_FIT_JUDGE_CHUNKS", "1"))
 
     # 上下文与智能压缩预算
     DEFAULT_CONTEXT_LIMIT: int = 32768

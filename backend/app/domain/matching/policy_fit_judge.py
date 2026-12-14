@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 FIT_VALUES: tuple[str, ...] = ("FIT", "PARTIAL", "MISFIT")
 
 # 提示词语义版本：提示词或判定口径调整时必须 +1，使旧缓存自动失效
-FIT_PROMPT_VERSION = 2
+FIT_PROMPT_VERSION = 3
 
 # 对症判断结果缓存：同一户（事实指纹相同）+ 同一批候选政策可直接复用，
 # 避免用户反复重算/补充信息后再次全量调用模型。容量与 TTL 见 TTLCache 说明。
@@ -39,9 +39,9 @@ def _household_fingerprint(facts: dict[str, Any]) -> str:
     不含展示文案等易变内容，保证同户不同表述能命中同一缓存。
     """
     member_keys = (
-        "role_name", "age", "labor_capacity", "is_student", "education_stages",
-        "health_tags", "employment_status", "employment_stability",
-        "medicare_enrolled", "resident_medicare", "employee_medicare",
+        "role_name", "age", "labor_capacity", "is_student", "education_stages", "boarding",
+        "health_tags", "diagnosis", "disability_level", "employment_status", "employment_stability",
+        "work_location", "work_months", "medicare_enrolled", "resident_medicare", "employee_medicare",
         "pension_insurance_enrolled",
     )
     slim = {
@@ -49,6 +49,7 @@ def _household_fingerprint(facts: dict[str, Any]) -> str:
         "identities": sorted(str(x) for x in (facts.get("identities") or [])),
         "health": sorted(str(x) for x in (facts.get("health_tags") or [])),
         "region": facts.get("region"),
+        "portrait": facts.get("household_portrait") or "",
         "members": [
             {k: m.get(k) for k in member_keys}
             for m in (facts.get("members") or [])
@@ -58,6 +59,8 @@ def _household_fingerprint(facts: dict[str, Any]) -> str:
         "rigid": facts.get("rigid_expenses"),
         "medical": facts.get("has_medical_need"),
         "housing": facts.get("has_housing_need"),
+        "housing_safe": facts.get("housing_safe"),
+        "water": facts.get("has_water_need"),
         "industry": facts.get("has_industry_need"),
     }
     raw = json.dumps(slim, sort_keys=True, ensure_ascii=False, default=str)
@@ -90,47 +93,60 @@ def _cache_put(key: str, value: dict[str, dict[str, Any]]) -> None:
     _FIT_CACHE.put(key, value)
 
 
-FIT_JUDGE_SYSTEM_PROMPT = """你是江西省基层帮扶政策研判助手。给定一户家庭的具体情况和一批候选政策，判断每条政策对"这一户"是否对症。
-
-判断依据（按优先级）：
-1. 该户的致贫原因、成员构成、健康/残疾/就学/就业/收入状况；
-2. 每条政策的语义画像（causes / problem_solved / effect / audience_hint）；
-3. 规则引擎对该政策的判定结果与理由（rule_verdict / rule_reasons）。
+FIT_JUDGE_SYSTEM_PROMPT = """你是江西省基层帮扶政策对症研判助手。结合完整的家庭画像、每位成员具体情况与候选政策画像，逐条判断每条政策对本户是否对症。
 
 三档判定：
-- FIT：该政策能直接缓解该户已明确的致贫原因或核心困难，且受益对象与本户实际成员高度吻合；
-- PARTIAL：与该户困难有一定关联，但只覆盖次要需求，或受益对象/适用情形尚待核实；例如：户内确有对应学段在校生（如普通高中/中职/义务教育/高等教育）且政策面向该学段免学费或助学，仅需核实困难身份时，应判 PARTIAL，不得误判 MISFIT；
-- MISFIT：以下情形应果断判 MISFIT——① 与本户已明确致贫原因无实质关联；② 政策针对城镇/特定人群/特定产业/特定学段而本户明显不符合（如农村户匹配城市低保、无在校生匹配教育补贴、无种养/务工需求匹配泛化产业或就业项）；③ 仅为宽泛普惠服务且不能实质缓解本户核心困难。
-
-【重要】住院结算类政策（如「先诊疗后付费」「一站式」结算）只有在本户"完全没有就医事实"时才可判 MISFIT；只要 household 中 has_medical_need 为 true、health_tags 含患有大病/慢性病、任一成员 health 含患有大病/慢性病、或 rigid_expenses 体现医疗支出，就说明本户存在真实就医行为，应判 FIT（该政策可直接减负押金与跑腿）或 PARTIAL，不得以"无后续医疗费用""仅为程序性服务"为由判 MISFIT。
+- FIT：直接缓解本户明确致贫原因或核心困难，且受益对象与本户实际成员（含学段/病残/务工/低保特困身份）高度吻合。例如：有中职/高中/义务教育在校生且政策面向对应学段助学/免学费/雨露计划，直接判 FIT；有大病/慢病/住院或医疗支出时，基本医保、医疗救助、大病保险、资助参保及「先诊疗后付费/一站式」结算应判 FIT（不得以“无后续费用”或“程序性服务”判 MISFIT）。
+- PARTIAL：与本户困难有一定关联，但只覆盖次要需求，或具体业务条件（如寄宿状态、危房等级）待核实。
+- MISFIT：与本户困难无实质关联；或政策面向城镇/特定人群/特定学段/特定产业而本户明显不符；或仅宽泛普惠服务且不能缓解本户困难。
 
 硬性约束：
-1. 不得虚构政策：只能从给定的 candidates 中挑选，measure_id 必须原样返回；
-2. 严禁因"规则判定符合（MATCHED_CONDITIONS）"就一律判 FIT——规则只证明资格，对症必须独立严格把关；但反过来，也不得因"本户暂时没有新的同类需求"否定政策对本户已发生困难的适用性；
-3. 不得因"政策金额小"就判 MISFIT ——金额大小不代表是否对症；
-4. 本系统研判的困难家庭均默认为已认定的监测对象（防止返贫致贫对象），严禁在 reason 或 evidence_need 中提出“需核实是否属于监测对象/防止返贫对象/脱贫人口/帮扶对象”等身份核实要求，也不得仅因未显式写明“监测对象/脱贫户”字样就将政策降级或判为 MISFIT；
-5. reason 必须写清"对本户起什么作用"或"为什么不对症"，≤30 字，精炼直接；
-6. matched_members 必须是该户实际成员称谓（如"户主""配偶""之子"），无则给 []；
-7. evidence_need 只在该政策需要补充核实具体业务条件（如住院票据、危房等级、在校状态等，不含监测对象/困难帮扶身份）时填写，否则给 ""。
-
-输出严格 JSON（勿用 Markdown 代码块）：
-{"judgements": [{"measure_id": "...", "fit": "FIT|PARTIAL|MISFIT", "reason": "...", "matched_members": ["户主"], "evidence_need": "..."}]}
-"""
+1. 只能从给定 candidates 挑选，measure_id 原样返回，绝不虚构；不得仅因金额小判 MISFIT。
+2. 困难家庭均默认为已认定监测对象（防止返贫致贫对象），严禁要求核实监测对象/脱贫人口/帮扶身份，不得因未显式写明身份而降级或判 MISFIT。
+3. reason 控制在 20 字以内，直说“起什么作用”或“为何不对症”。
+4. 输出紧凑单行合法 JSON（严禁换行缩进与 Markdown 代码块）；matched_members 或 evidence_need 为空时直接省略该键：
+{"judgements":[{"measure_id":"...","fit":"FIT|PARTIAL|MISFIT","reason":"20字内","matched_members":["姓名"],"evidence_need":"缺具体业务条件才写"}]}"""
 
 
 def _household_summary(eligibility_facts: dict[str, Any]) -> dict[str, Any]:
-    """把家庭事实裁剪为对症判断需要的精简结构。"""
+    """把家庭事实整理为高信息密度、全要素的对症判断结构（含画像、成员学段/病种/残疾/务工/住房饮水）。"""
     members = []
     for m in (eligibility_facts.get("members") or [])[:8]:
-        members.append({
+        h_parts = [str(x) for x in (m.get("health_tags") or []) if x]
+        if m.get("diagnosis") and str(m["diagnosis"]) not in h_parts:
+            h_parts.append(str(m["diagnosis"]))
+        if m.get("disability_level"):
+            h_parts.append(f"{m['disability_level']}级残疾")
+        entry: dict[str, Any] = {
             "role": m.get("role_name") or m.get("base_role") or "成员",
-            "age": m.get("age"),
-            "health": "/".join(m.get("health_tags") or []),
-            "labor": m.get("labor_capacity") or "",
-            "is_student": m.get("is_student"),
-            "employment": m.get("employment_status") or "",
-        })
-    return {
+        }
+        if m.get("age") is not None:
+            entry["age"] = m["age"]
+        if h_parts:
+            entry["health"] = "/".join(h_parts)
+        if m.get("labor_capacity"):
+            entry["labor"] = m["labor_capacity"]
+        if m.get("is_student") is True:
+            entry["is_student"] = True
+            if m.get("education_stages"):
+                entry["edu_stages"] = list(m["education_stages"])
+            if m.get("boarding") is not None:
+                entry["boarding"] = m["boarding"]
+        if m.get("employment_status") and m.get("employment_status") != "UNKNOWN":
+            entry["employment"] = m["employment_status"]
+        if m.get("work_location"):
+            entry["work_loc"] = m["work_location"]
+        elif m.get("confirmed_out_of_province_work") is True:
+            entry["work_loc"] = "省外"
+        if m.get("work_months") or m.get("out_of_province_work_months"):
+            entry["work_months"] = m.get("out_of_province_work_months") or m.get("work_months")
+        if m.get("employee_medicare") is True:
+            entry["medicare"] = "职工医保"
+        elif m.get("resident_medicare") is True:
+            entry["medicare"] = "居民医保"
+        members.append(entry)
+
+    out: dict[str, Any] = {
         "poverty_causes": list(eligibility_facts.get("poverty_causes") or []),
         "members": members,
         "health_tags": list(eligibility_facts.get("health_tags") or []),
@@ -143,6 +159,15 @@ def _household_summary(eligibility_facts: dict[str, Any]) -> dict[str, Any]:
         "identities": list(eligibility_facts.get("identities") or []),
         "employment_status": eligibility_facts.get("household_employment_status") or "",
     }
+    if eligibility_facts.get("household_portrait"):
+        out["portrait"] = eligibility_facts["household_portrait"]
+    if eligibility_facts.get("region"):
+        out["region"] = eligibility_facts["region"]
+    if eligibility_facts.get("has_housing_need") is True:
+        out["has_housing_need"] = True
+    if eligibility_facts.get("has_water_need") is True:
+        out["has_water_need"] = True
+    return out
 
 
 def _candidate_summary(item: dict[str, Any]) -> dict[str, Any]:
@@ -448,7 +473,7 @@ async def _judge_chunk(
         messages=build_fit_messages(payload),
         profiles=profiles,
         purpose="fit_judge",
-        max_tokens=1600,
+        max_tokens=1100,
         temperature=0.0,
         timeout_sec=max(25.0, float(getattr(settings, "CHAT_FIT_JUDGE_TIMEOUT_SEC", 20.0))),
         budget=budget,
@@ -484,7 +509,7 @@ async def judge_fit(
     if not candidates:
         return {}, "SKIPPED_NOT_NEEDED", 0.0
 
-    max_candidates = int(getattr(settings, "CHAT_FIT_JUDGE_MAX_CANDIDATES", 12))
+    max_candidates = int(getattr(settings, "CHAT_FIT_JUDGE_MAX_CANDIDATES", 16))
     trimmed = sorted(
         candidates,
         key=lambda c: (c.get("_priority_tier", 2), -float(c.get("_final_score", 0.0) or 0.0)),
@@ -510,9 +535,9 @@ async def judge_fit(
         except Exception:  # 档案读取失败不影响主流程，交给模型网关按默认配置处理
             profiles = None
 
-    chunk_count = max(1, int(getattr(settings, "CHAT_FIT_JUDGE_CHUNKS", 2)))
-    # 每块至少 3 条才值得拆分：块太小会让模型遗漏上下文，块太大则单次生成过慢。
-    chunk_count = min(chunk_count, 2, max(1, len(trimmed) // 3))
+    chunk_count = max(1, int(getattr(settings, "CHAT_FIT_JUDGE_CHUNKS", 1)))
+    # 仅在显式配置多分块且候选足够多时拆分，避免多户并发下自相争抢模型槽位
+    chunk_count = min(chunk_count, 2, max(1, len(trimmed) // 6))
     size = (len(trimmed) + chunk_count - 1) // chunk_count
     chunks = [trimmed[i:i + size] for i in range(0, len(trimmed), size)]
 
