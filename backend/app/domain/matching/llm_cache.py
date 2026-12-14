@@ -25,6 +25,7 @@ class TTLCache:
     """
 
     def __init__(self, max_entries: int, ttl_sec: float) -> None:
+        """初始化有界 TTL 缓存，设置最大容量与过期秒数。"""
         self._data: "OrderedDict[str, tuple[float, Any]]" = OrderedDict()
         self._max = max(1, int(max_entries))
         self._ttl = float(ttl_sec)

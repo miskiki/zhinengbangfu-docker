@@ -15,10 +15,10 @@ from app.domain.survey.interpreter import SurveyInterpreter
 CLAUSE_SPLIT = re.compile(r"[，,。；;！!\n]+")
 NEGATED_OR_PLANNED = re.compile(r"不存在|没有|并非|不是|未曾|尚未|未|无|不需要|计划|打算|准备|能否|是否")
 MEMBER_ROLE = re.compile(
-    r"成员[0-9一二三四五六七八九十]+|之兄弟姐妹|兄弟姐妹|之外孙女|之外孙子|之外孙|之儿媳|之女婿|之孙女|之孙子|之孙|之父|之母|之子|之女|户主|本人|配偶|父亲|母亲|爷爷|奶奶|丈夫|妻子|长子|次子|长女|次女|外孙女|外孙|孙子|孙女|儿媳|女婿|儿子|女儿|孩子|老人"
+    r"成员[0-9一二三四五六七八九十]+|之兄弟姐妹|兄弟姐妹|之外祖母|之外祖父|之外孙女|之外孙子|之外孙|之祖母|之祖父|之岳母|之岳父|之公公|之婆婆|之儿媳|之女婿|之孙女|之孙子|之孙|之父|之母|之子|之女|户主|本人|配偶|外祖父|外祖母|祖父|祖母|外公|外婆|岳父|岳母|公公|婆婆|父亲|母亲|爷爷|奶奶|丈夫|妻子|长子|次子|长女|次女|外孙女|外孙|孙子|孙女|儿媳|女婿|儿子|女儿|孩子|老人"
 )
 NAME_WITH_ROLE_PREFIX = re.compile(
-    r"^\s*((?!某某)[\u4e00-\u9fa5]{2,4})\s*[,，]\s*(之兄弟姐妹|兄弟姐妹|之外孙女|之外孙子|之外孙|之儿媳|之女婿|之孙女|之孙子|之孙|之父|之母|之子|之女|户主|配偶|父亲|母亲|爷爷|奶奶|丈夫|妻子|长子|次子|长女|次女|外孙女|外孙|孙子|孙女|儿媳|女婿|儿子|女儿|其他)\s*(?:[,，]|(?=\d+\s*岁))"
+    r"^\s*((?!某某)[\u4e00-\u9fa5]{2,4})\s*[,，]\s*(之兄弟姐妹|兄弟姐妹|之外祖母|之外祖父|之外孙女|之外孙子|之外孙|之祖母|之祖父|之岳母|之岳父|之公公|之婆婆|之儿媳|之女婿|之孙女|之孙子|之孙|之父|之母|之子|之女|户主|配偶|外祖父|外祖母|祖父|祖母|外公|外婆|岳父|岳母|公公|婆婆|父亲|母亲|爷爷|奶奶|丈夫|妻子|长子|次子|长女|次女|外孙女|外孙|孙子|孙女|儿媳|女婿|儿子|女儿|其他)\s*(?:[,，]|(?=\d+\s*岁))"
 )
 MEDICAL_FACT = re.compile(r"患(?:有)?(?:慢性肾衰竭|肾衰竭|尿毒症|癌症|大病(?!保险)|重病)|长期慢性病|慢性病|透析(?:治疗)?|瘫痪|患病|住院|确诊|诊断为")
 SERIOUS_ILLNESS = re.compile(r"慢性肾衰竭|肾衰竭|尿毒症|癌症|大病(?!保险|报销|救助|政策|补贴)|重病|透析|瘫痪")
@@ -336,7 +336,10 @@ class HouseholdFactExtractor:
         if employment and "就业帮扶" not in facts["need_categories"]:
             facts["need_categories"].append("就业帮扶")
 
-        if any(stated(clause, re.compile(r"危房|房屋漏雨|房屋开裂|住房安全.{0,4}(?:隐患|问题)|申请.{0,5}(?:修房|危房改造)")) for clause in clauses):
+        if (
+            any(stated(clause, re.compile(r"危房|房屋漏雨|房屋开裂|住房安全.{0,4}(?:隐患|问题)|申请.{0,5}(?:修房|危房改造)")) for clause in clauses)
+            or re.search(r"非安全住房|简易房|鉴定为[CDＣＤ]级危房", text_for_archive)
+        ):
             facts["has_housing_need"] = True
             if "住房安全保障" not in facts["need_categories"]:
                 facts["need_categories"].append("住房安全保障")
@@ -452,10 +455,13 @@ class HouseholdFactExtractor:
             for _lit in _all_cause_literals:
                 if _lit in _clause_body:
                     _found_causes.append(_lit)
-        # 其余 9 项具体致贫原因（不含"其他"）允许从全文显式出现中兜底补抽
+        # 其余 9 项具体致贫原因（不含"其他"）允许从全文显式出现中兜底补抽（排除“四、因灾损失：无”栏目头）
+        _clean_cause_text = re.sub(r"[一二三四五六七八九十]+、因灾损失[：:]?\s*(?:\n\s*)?无[。.]?", "", text_for_archive)
         _specific_literals = tuple(c for c in _all_cause_literals if c != "其他")
         for _lit in _specific_literals:
-            if _lit in text_for_archive:
+            if _lit == "因灾" and not re.search(r"因灾(?!损失[：:]?\s*(?:\n\s*)?无)", _clean_cause_text):
+                continue
+            if _lit in _clean_cause_text:
                 _found_causes.append(_lit)
         if _found_causes:
             facts["poverty_causes"] = normalize_poverty_cause_list(
@@ -606,7 +612,7 @@ class HouseholdFactExtractor:
             mem["health_tags"].append("患有大病")
         if stated(clause, CHRONIC_ILLNESS) and "患长期慢性病" not in mem["health_tags"]:
             mem["health_tags"].append("患长期慢性病")
-        if any(w in clause for w in ("丧失劳动", "无劳动", "无劳力", "重度残疾")):
+        if any(w in clause for w in ("丧失劳动", "无劳动", "无劳力", "重度残疾", "瘫痪", "卧床")):
             mem["labor_capacity"] = "丧失劳动力,无劳动力"
         elif any(w in clause for w in ("弱劳动", "半劳动", "弱劳", "半劳")):
             mem["labor_capacity"] = "弱劳动力或半劳动力"
@@ -676,19 +682,39 @@ class HouseholdFactExtractor:
                 parts.append(f"{label}：{facts[field]}元")
         if facts.get("identities"):
             parts.append(f"身份：{'/'.join(facts['identities'])}")
+        if facts.get("poverty_causes"):
+            parts.append(f"致困原因：{'/'.join(facts['poverty_causes'])}")
+        if facts.get("has_housing_need") is True:
+            parts.append("住房：存在安全隐患")
+        if facts.get("has_water_need") is True:
+            parts.append("饮水：存在饮水问题")
         if facts.get("members"):
             m_strs = []
             for m in facts["members"]:
                 s = m["role_name"]
+                detail_bits = []
                 if m.get("age") is not None:
-                    s += f"({m['age']}岁"
-                    if m.get("health_tags"):
-                        s += f",{'/'.join(m['health_tags'])}"
-                    s += ")"
-                elif m.get("health_tags"):
-                    s += f"({'/'.join(m['health_tags'])})"
+                    detail_bits.append(f"{m['age']}岁")
+                h_bits = list(m.get("health_tags") or [])
+                if m.get("diagnosis") and m["diagnosis"] not in h_bits:
+                    h_bits.append(str(m["diagnosis"]))
+                if h_bits:
+                    detail_bits.append("/".join(h_bits))
+                if m.get("disability_level"):
+                    detail_bits.append(f"{m['disability_level']}级残疾")
+                if m.get("is_student") is True:
+                    st_txt = "/".join(m.get("education_stages") or [])
+                    detail_bits.append(f"在读{st_txt}" if st_txt else "在校生")
+                if detail_bits:
+                    s += f"({','.join(detail_bits)})"
                 if m.get("labor_capacity") == "丧失劳动力,无劳动力":
                     s += "（无劳动力）"
+                elif m.get("labor_capacity") and not m.get("is_student"):
+                    s += f"（{m['labor_capacity']}）"
+                if m.get("work_location"):
+                    s += f"（{m['work_location']}务工）"
+                elif m.get("employment_status") == "UNEMPLOYED":
+                    s += "（未就业）"
                 if m.get("employee_medicare") is True:
                     s += "（职工医保）"
                 elif m.get("resident_medicare") is True:
@@ -700,6 +726,8 @@ class HouseholdFactExtractor:
                     s += f"（已参保，险种待核{'；' + hint if hint else ''}）"
                 m_strs.append(s)
             parts.append(f"成员：{'、'.join(m_strs)}")
+        if facts.get("household_portrait"):
+            parts.append(f"画像：{facts['household_portrait']}")
         if facts.get("labor_capacity") == "丧失劳动力,无劳动力":
             parts.append("劳动能力：无劳动力")
         if facts.get("need_categories"):

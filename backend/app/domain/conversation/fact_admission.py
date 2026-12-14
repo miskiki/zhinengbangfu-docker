@@ -30,7 +30,7 @@ IDENTITIES = {
     "低保对象": r"(?:是|属于|认定为)?低保(?:户|对象)|(?:整户|全家)?享受低保(?:待遇)?|低保金\s*[：:]?\s*[1-9]",
     "脱贫户/脱贫人口": r"(?:是|属于|认定为)?(?:脱贫户|脱贫人口)",
     "监测对象(防止返贫致贫对象)": r"(?:是|属于|认定为|拟纳入|符合纳入)?(?:防止返贫(?:致贫)?(?:监测)?对象|监测户|监测对象|边缘易致贫户|突发严重困难户|脱贫不稳定户)",
-    "特困人员": r"(?:是|属于|认定为)?特困(?:人员|供养户|户)|(?:整户|全家)?享受特困供养",
+    "特困人员": r"(?:是|属于|认定为)?(?:特困(?:人员|供养户|户)|五保户?)|(?:整户|全家)?享受(?:特困供养|五保)|(?:特困(?:供养)?金|五保金)\s*[：:]?\s*[1-9]",
     "残疾人": r"(?:听力|视力|肢体|智力|精神|多重)?残疾[，,]?\s*(?:残疾等级)?[一二三四1234]级残疾|持.{0,3}残疾证",
     "孤儿/困境儿童": r"(?:是|属于)?(?:孤儿|事实无人抚养儿童)",
     "高校毕业生": r"(?:是|属于)?(?:应届)?高校毕业生",
@@ -43,7 +43,7 @@ _POVERTY_CAUSE_RE = re.compile(
     "|".join(re.escape(c) for c in POVERTY_CAUSES)
     + r"|因缺劳力|缺劳动力|缺劳力|因灾|因产业项目失败"
 )
-UNCERTAIN = re.compile(r"想了解|咨询|申请|能否|能不能|可不可以|是否|准备|计划|假设|如果|(?<!随时)可能|不确定|吗[？?]?$")
+UNCERTAIN = re.compile(r"想了解|咨询|申请|能否|能不能|可不可以|是否|准备|(?<!改造)(?<!帮扶)计划|假设|如果|(?<!随时)可能|不确定|吗[？?]?$")
 
 
 def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
@@ -96,9 +96,17 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
                 evidence[key] = sentence
             size = re.search(r"(?:全家|全户|整户|家庭共|家庭人口|户口人数|家庭人数)\s*(?:共|有|为|[：:])?\s*(\d+)\s*人|村民[，,]\s*(\d+)\s*人", sentence)
             if size:
-                household_size = int(size.group(1) or size.group(2))
-                facts["household_size"] = household_size
-                evidence["household_size"] = sentence
+                parsed_size = int(size.group(1) or size.group(2))
+                # 已从首段建档信息解析出户人数且已收满具名成员时，不被后续自主应对能力叙述中的“未迁入亲属”改写户人数
+                if not (
+                    household_size is not None
+                    and len(facts["members"]) == household_size
+                    and all(m.get("person_name") for m in facts["members"])
+                    and re.search(r"户籍未迁入|未迁入|自主应对能力", sentence)
+                ):
+                    household_size = parsed_size
+                    facts["household_size"] = household_size
+                    evidence["household_size"] = sentence
             for field, label in (
                 ("annual_household_income", r"家庭(?:年|总)收入"),
                 ("annual_per_capita_income", r"家庭人均(?:年|纯)?收入"),
@@ -143,10 +151,14 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
                         evidence.pop(f"identity:{identity}", None)
                 elif (
                     (identity == "低保对象" and re.search(r"低保金\s*[：:]?\s*[1-9]|(?:整户|全家|本户|该户)享受低保(?!\s*或)", sentence))
-                    or (identity == "特困人员" and re.search(r"(?:整户|全家|本户|该户)享受特困供养", sentence))
+                    or (identity == "特困人员" and re.search(r"(?:整户|全家|本户|该户)享受(?:特困供养|五保)|(?:特困(?:供养)?金|五保金)\s*[：:]?\s*[1-9]", sentence))
                     or (
                         identity == "监测对象(防止返贫致贫对象)"
-                        and re.search(r"(?:拟纳入|符合纳入|已纳入|属于|认定为|风险类型为)\s*(?:防止返贫(?:致贫)?(?:监测)?对象|监测户|监测对象|边缘易致贫户|突发严重困难户|脱贫不稳定户)", sentence)
+                        and re.search(
+                            r"(?:拟纳入|符合纳入|已纳入|属于|认定为|风险类型为)\s*(?:防止返贫(?:致贫)?(?:监测)?对象|监测户|监测对象|边缘易致贫户|突发严重困难户|脱贫不稳定户)"
+                            r"|(?:^|[，,；;\s])(?:纳入监测|同意监测)(?:$|[，,。；;\s])",
+                            sentence,
+                        )
                         and not re.search(r"不纳入|无需纳入|暂不纳入|不符合纳入", sentence)
                     )
                     or (identity == "残疾人" and re.search(r"(?:[一二三四1234]级.{0,4}残疾|持.{0,3}残疾证)", sentence))
@@ -166,12 +178,24 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
                         [*facts["poverty_causes"], *found_causes]
                     )
                     evidence["poverty_causes"] = sentence
+            else:
+                # 兜底识别自由叙述段（如“五、纳入建议：罗序华因病丧失劳动能力”“刚性支出：因病：53905元”）中的显式致贫原因（排除泛词“其他”与“四、因灾损失”栏目头）
+                if not re.match(r"^[一二三四五六七八九十]+、", sentence) and "因灾损失" not in sentence:
+                    explicit_causes = [
+                        c for c in normalize_poverty_cause_list(_POVERTY_CAUSE_RE.findall(sentence))
+                        if c != "其他"
+                    ]
+                    if explicit_causes and not re.search(r"不存在|无因|没有因|非因", sentence):
+                        facts["poverty_causes"] = normalize_poverty_cause_list(
+                            [*facts["poverty_causes"], *explicit_causes]
+                        )
+                        evidence.setdefault("poverty_causes", sentence)
             for field, pattern in (
                 ("has_medical_need", MEDICAL_FACT),
-                ("has_housing_need", re.compile(r"房屋漏雨|鉴定为[CDＣＤ]级危房|房屋开裂|危房|土坯房|住房安全.{0,4}(?:隐患|问题)")),
+                ("has_housing_need", re.compile(r"房屋漏雨|鉴定为[CDＣＤ]级危房|房屋开裂|危房|非安全住房|简易房|土坯房|住房安全.{0,4}(?:隐患|问题)")),
                 ("has_industry_need", re.compile(r"(?:种植|养殖).{0,16}\d+(?:亩|头|只)|(?:计划|打算|发展).{0,8}(?:种植|养殖|产业)")),
-                ("has_water_need", re.compile(r"饮水困难|水质不达标|饮水安全.{0,4}(?:隐患|问题)|吃水困难")),
-                ("has_disaster_need", re.compile(r"受灾|因灾(?:导致|造成|损失)|洪涝|火灾|台风")),
+                ("has_water_need", re.compile(r"饮水困难|水质不达标|饮水(?:安全)?(?:存在)?(?:隐患|问题)|饮水有问题|吃水困难")),
+                ("has_disaster_need", re.compile(r"受灾|因灾(?:导致|造成)|(?<![一二三四五六七八九十]、)因灾损失(?![：:]?\s*$)|洪涝|火灾|台风")),
             ):
                 if any(stated(part, pattern) for part in re.split(r"[，,]", sentence)):
                     facts[field] = True
@@ -181,12 +205,16 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
                 if any(medical_expense_stated(part) for part in re.split(r"[，,]", sentence)):
                     facts["has_medical_need"] = True
                     evidence["has_medical_need"] = sentence
+            if re.search(r"非安全住房|简易房|鉴定为[CDＣＤ]级危房", sentence):
+                facts["has_housing_need"] = True
+                facts["housing_safe"] = False
+                evidence["has_housing_need"] = sentence
             if re.search(r"不存在饮水安全问题|饮水无问题|水质达标", sentence):
                 facts["has_water_need"] = False
             if re.search(r"自有住房|自建房|商品房|保障房|安置房", sentence) and not re.search(r"无房户|没有自有住房|无自有住房", sentence):
                 facts["has_own_housing"] = True
             has_sent_hazard = bool(
-                re.search(r"危房|漏雨|开裂|倒塌|损坏|土坯房|危旧|修房|[CDＣＤ]级|存在住房(?:安全)?(?:隐患|问题)|住房存在(?:安全)?(?:隐患|问题)|住房困难", sentence)
+                re.search(r"危房|非安全住房|简易房|漏雨|开裂|倒塌|损坏|土坯房|危旧|修房|[CDＣＤ]级|存在住房(?:安全)?(?:隐患|问题)|住房存在(?:安全)?(?:隐患|问题)|住房困难", sentence)
             )
             if (
                 re.search(r"属于安全住房|住房安全稳固|稳固安全住房|不存在住房安全问题|住房饮水无问题|住房无问题|住房安全无问题", sentence)
@@ -384,7 +412,7 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
                     mem["out_of_province_work_months"] = max(mem.get("out_of_province_work_months") or 0, w_months)
 
     has_dibao_money = bool(re.search(r"低保金\s*[：:]?\s*[1-9]", joined_history))
-    has_tek_money = bool(re.search(r"特困(?:供养)?金\s*[：:]?\s*[1-9]", joined_history))
+    has_tek_money = bool(re.search(r"(?:特困(?:供养)?金|五保金)\s*[：:]?\s*[1-9]", joined_history))
     has_wage_income = bool(re.search(r"工资性收入\s*[：:]\s*(?:总收入\s*)?[1-9]", joined_history))
     # 上面三个标志用于消解“低保或特困”这类模板合并表述，金额/工资为 0 时不能作为已享受依据
     # 若整户有低保金，但某成员明确标注“未享受低保”（如部分成员分户/单人保），纳入 member_only_identities 避免误套用至未享受成员
@@ -468,9 +496,24 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
             or "非共同生活法定赡养义务人有赡养能力" in joined_history
             or re.search(r"(?:未|不|没有)(?:享受|纳入)特困|非特困|不是特困", joined_history)
         )
-        and not re.search(r"(?<!未)(?<!不)(?<!没有)(?:享受|纳入)特困|特困(?:供养)?户|是特困人员|特困(?:供养)?金\s*[：:]?\s*[1-9]", joined_history)
+        and not re.search(r"(?<!未)(?<!不)(?<!没有)(?:享受|纳入)(?:特困|五保)|(?:特困(?:供养)?|五保)户|是特困人员|(?:特困(?:供养)?金|五保金)\s*[：:]?\s*[1-9]", joined_history)
     ):
         facts["household_tek_absent"] = True
+    # 末段补充/纳入建议里若明确出现某具名成员“瘫痪在床/丧失劳动能力/脑出血住院”等最新近况，
+    # 同步刷新该成员劳动能力与健康状态，防止旧档“弱劳动力”误触发开发式帮扶（守住规则 3 红线）。
+    for mem in facts["members"]:
+        pname = mem.get("person_name") or ""
+        if not pname:
+            continue
+        for para in re.split(r"[\n。；;]+", joined_history):
+            if pname not in para:
+                continue
+            if re.search(r"瘫痪|卧床|丧失劳动(?:能力)?", para) and not re.search(r"未瘫痪|非丧失", para):
+                mem["labor_capacity"] = "丧失劳动力,无劳动力"
+                HouseholdFactExtractor._finalize_member_employment_status(mem)
+            if re.search(r"脑出血|脑梗|癌症|肿瘤|尿毒症|ICU|重症监护", para) and "患有大病" not in (mem.get("health_tags") or []):
+                mem.setdefault("health_tags", []).append("患有大病")
+                facts["has_medical_need"] = True
     fam_health = list(dict.fromkeys([
         *(facts.get("health_tags") or []),
         *(ht for m in facts["members"] for ht in (m.get("health_tags") or [])),
@@ -478,6 +521,25 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
     # 把成员级健康标签上卷为家庭级，供整户政策条件使用
     if fam_health:
         facts["health_tags"] = fam_health
+    # 对不含“四、突出困难”栏目的标准档案（如“三、家庭收支 + 四、因灾损失”模板），
+    # 若尚未显式写出致贫原因，基于已核实客观困难事实推导官方口径致贫原因，避免规则 1 覆盖检查漏判。
+    if is_archive_doc and not facts.get("poverty_causes"):
+        inferred_causes: list[str] = []
+        if facts.get("has_medical_need") or any(
+            t in ("患有大病", "患长期慢性病") for t in fam_health
+        ):
+            inferred_causes.append("因病")
+        if "残疾人" in facts["identities"] or any("残疾" in t for t in fam_health):
+            inferred_causes.append("因残")
+        if facts.get("has_student") is True and re.search(r"学费|住宿费|教育.{0,8}[1-9]\d*", joined_history):
+            inferred_causes.append("因学")
+        if facts.get("has_housing_need") is True:
+            inferred_causes.append("因安全住房")
+        if facts.get("has_disaster_need") is True:
+            inferred_causes.append("因自然灾害")
+        if inferred_causes:
+            facts["poverty_causes"] = normalize_poverty_cause_list(inferred_causes)
+            evidence.setdefault("poverty_causes", "档案已确认患病/残疾/就学等客观困难事实")
     fam_stages = list(dict.fromkeys([
         *(facts.get("education_stages") or []),
         *(es for m in facts["members"] for es in (m.get("education_stages") or [])),
