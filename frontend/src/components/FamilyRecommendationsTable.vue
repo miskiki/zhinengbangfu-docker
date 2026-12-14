@@ -63,7 +63,7 @@
           }}
         </h2>
         <span>
-          <template v-if="compact">状态代号：0 · </template>共 {{ recommendationItems(fg).length }} 项<template v-if="verifiedItems(fg).length"> · 符合条件 {{ verifiedItems(fg).length }} 项</template><template v-if="policyLeads(fg).length"> · 待核验 {{ pendingLeads(fg).length }} 项</template><template v-if="policyLeads(fg).length > pendingLeads(fg).length"> · 参考 {{ policyLeads(fg).length - pendingLeads(fg).length }} 项</template>
+          <template v-if="compact">状态代号：0 · </template>共 {{ recommendationItems(fg).length }} 项<template v-if="verifiedItems(fg).length"> · 符合条件 {{ verifiedItems(fg).length }} 项</template><template v-if="willingnessItems(fg).length"> · 未来意愿辅助 {{ willingnessItems(fg).length }} 项</template><template v-if="pendingLeads(fg).length"> · 待核验 {{ pendingLeads(fg).length }} 项</template><template v-if="policyLeads(fg).length > pendingLeads(fg).length"> · 参考 {{ policyLeads(fg).length - pendingLeads(fg).length }} 项</template>
         </span>
       </div>
 
@@ -111,6 +111,12 @@
                   <span class="policy-number">{{ item._seq }}</span>
                   <span>{{ item.measure_title }}</span>
                   <span
+                    v-if="subcategoryLabel(item, group.cat)"
+                    class="pill compact-tag gray"
+                  >
+                    {{ subcategoryLabel(item, group.cat) }}
+                  </span>
+                  <span
                     class="pill compact-tag"
                     :class="
                       item.eligibility_status === 'MATCHED_CONDITIONS'
@@ -125,7 +131,7 @@
                       : ((item.fit_verdict || item._fit) === 'MISFIT' ? '参考' : item.eligibility_label) }}
                   </span>
                   <span v-if="isSurveyBoosted(item)" class="pill compact-tag survey-boost">
-                    发展意愿增补
+                    {{ item.willingness_tag || '未来发展意愿辅助' }}
                   </span>
                   <span v-else-if="isSurveyDemoted(item)" class="pill compact-tag survey-demote">
                     意愿后置参考
@@ -134,12 +140,22 @@
                     <svg class="ic ic-sm"><use href="#i-chevron" /></svg>
                   </span>
                 </div>
+                <div v-if="policyMetaLine(item)" class="policy-desc" style="color: #365242; font-size: 12px">
+                  {{ policyMetaLine(item) }}
+                </div>
                 <div v-if="compactSummarySegments(item).length" class="policy-desc">
                   <template v-for="(seg, sIdx) in compactSummarySegments(item)" :key="sIdx">
                     <span v-if="seg.kind === 'boost'" class="survey-tag-inline boost">{{ seg.text }}</span>
                     <span v-else-if="seg.kind === 'demote'" class="survey-tag-inline demote">{{ seg.text }}</span>
                     <template v-else>{{ seg.text }}</template>
                   </template>
+                </div>
+                <div
+                  v-if="item.semantic_reason"
+                  class="policy-desc"
+                  style="color: #2c6855; font-size: 12px"
+                >
+                  对症说明：{{ item.semantic_reason }}<template v-if="item.fit_note">（{{ item.fit_note }}）</template>
                 </div>
                 <div
                   v-if="item.eligibility_status === 'PENDING_FACTS' && item.missing_fields?.length"
@@ -201,9 +217,16 @@ function verifiedItems(group: any) {
 }
 
 function policyLeads(group: any) {
-  return group.policy_leads ?? (group.items || []).filter(
-    (item: any) => ['POLICY_UNVERIFIED', 'PENDING_FACTS', 'SEMANTIC_MISFIT'].includes(item.eligibility_status),
+  const fromLeads = Array.isArray(group.policy_leads) ? group.policy_leads : []
+  const nonMatchedInItems = (group.items || []).filter(
+    (item: any) => item.eligibility_status !== 'MATCHED_CONDITIONS',
   )
+  if (!fromLeads.length) return nonMatchedInItems
+  const seen = new Set(fromLeads.map((x: any) => `${x.measure_id}|${x.policy_version_id || ''}`))
+  const extra = nonMatchedInItems.filter(
+    (x: any) => !seen.has(`${x.measure_id}|${x.policy_version_id || ''}`),
+  )
+  return [...fromLeads, ...extra]
 }
 
 // 语义判定“不对症”的条目只是参考，政策侧口径未落地的条目属于政策库待校核，
@@ -217,7 +240,43 @@ function pendingLeads(group: any) {
 }
 
 function recommendationItems(group: any) {
-  return [...verifiedItems(group), ...policyLeads(group)]
+  const merged = [...verifiedItems(group), ...policyLeads(group)]
+  const seen = new Set<string>()
+  return merged.filter((item: any) => {
+    const key = `${item.measure_id}|${item.policy_version_id || ''}`
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+function willingnessItems(group: any) {
+  return recommendationItems(group).filter((item: any) => isSurveyBoosted(item))
+}
+
+function subcategoryLabel(item: any, primaryCat: string): string {
+  const parts = [item?.category_secondary, item?.category_tertiary]
+    .map((s) => String(s || '').trim())
+    .filter((s) => s && s !== primaryCat)
+  const uniq = Array.from(new Set(parts))
+  return uniq.join(' · ')
+}
+
+function policyMetaLine(item: any): string {
+  const parts: string[] = []
+  const amt = fullAmountDisplay(item?.amount_display)
+  if (amt) parts.push(amt)
+  const bens = Array.from(
+    new Set(
+      (item?.beneficiaries || [])
+        .map((b: any) => String(b?.role_name || '').trim())
+        .filter(Boolean),
+    ),
+  )
+  if (bens.length) parts.push(`对象：${bens.join('、')}`)
+  if (item?.region_text) parts.push(`适用：${item.region_text}`)
+  if (item?.implement_department) parts.push(`实施部门：${item.implement_department}`)
+  return parts.join(' ｜ ')
 }
 
 function isHouseholdPendingField(s: string): boolean {
@@ -260,14 +319,18 @@ function formatPendingSentence(fields?: string[], beneficiaries?: Array<{ role_n
 }
 
 function isSurveyBoosted(item: any): boolean {
+  if (item?.willingness_assisted === true) return true
+  if (String(item?.willingness_tag || '').includes('意愿辅助')) return true
   const reasons = (item?.matched_reasons || []) as string[]
   return (
-    reasons.some((r) => typeof r === 'string' && r.includes('[发展意愿增补]')) ||
-    String(item?.short_summary || '').includes('[发展意愿增补]')
+    reasons.some((r) => typeof r === 'string' && (r.includes('[发展意愿增补]') || r.includes('[未来发展意愿辅助]'))) ||
+    String(item?.short_summary || '').includes('[发展意愿增补]') ||
+    String(item?.short_summary || '').includes('[未来发展意愿辅助]')
   )
 }
 
 function isSurveyDemoted(item: any): boolean {
+  if (String(item?.willingness_tag || '').includes('后置')) return true
   const reasons = (item?.matched_reasons || []) as string[]
   return (
     reasons.some((r) => typeof r === 'string' && r.includes('[发展意愿弱化]')) ||
@@ -278,54 +341,41 @@ function isSurveyDemoted(item: any): boolean {
 function splitSummarySegments(summary: string): Array<{ kind: 'text' | 'boost' | 'demote'; text: string }> {
   const raw = String(summary || '')
   if (!raw) return []
-  const parts = raw.split(/(\[发展意愿增补\]|\[发展意愿弱化\])/g)
+  const parts = raw.split(/(\[发展意愿增补\]|\[未来发展意愿辅助\]|\[发展意愿弱化\])/g)
   return parts
     .filter((p) => p.length > 0)
     .map((p) => {
-      if (p === '[发展意愿增补]') return { kind: 'boost', text: p }
+      if (p === '[发展意愿增补]' || p === '[未来发展意愿辅助]') return { kind: 'boost', text: p }
       if (p === '[发展意愿弱化]') return { kind: 'demote', text: p }
       return { kind: 'text', text: p }
     })
 }
 
-function compactAmountDisplay(rawAmt: unknown): string {
+function fullAmountDisplay(rawAmt: unknown): string {
   const cleaned = String(rawAmt || '')
     .replace(/^(?:原表|补助|补贴|资助|发放|保障)?标准[：:]\s*/u, '')
     .replace(/\s+/gu, ' ')
     .replace(/\/无$/u, '')
     .trim()
   if (!cleaned || cleaned === '查看原文标准' || cleaned === '查阅政策原文') return ''
-  if (cleaned.length <= 32) return cleaned
-  const capMatch = cleaned.match(/（最高限额\s*[^）]+）/u)
-  const capSuffix = capMatch ? capMatch[0] : ''
-  const body = capMatch ? cleaned.slice(0, capMatch.index).trim() : cleaned
-  const firstClause = body.split(/[。；;\n]/u)[0]?.trim() || ''
-  if (firstClause && firstClause.length <= 28 && /\d|%|元/u.test(firstClause)) {
-    return `${firstClause}${capSuffix}`
-  }
-  return `按政策分档核定${capSuffix}`
+  return cleaned
 }
 
 function compactSummarySegments(item: any): Array<{ kind: 'text' | 'boost' | 'demote'; text: string }> {
-  const parts: string[] = []
-  const amt = compactAmountDisplay(item?.amount_display)
-  if (amt) {
-    parts.push(amt)
+  const reasons = ((item?.matched_reasons || []) as string[])
+    .map((r) => String(r || '').trim())
+    .filter(Boolean)
+  const nonRegionReasons = reasons.filter((r) => !r.includes('属地符合'))
+  const displayReasons = nonRegionReasons.length ? nonRegionReasons : reasons
+  if (displayReasons.length) {
+    return splitSummarySegments(`依据：${displayReasons.join('；')}`)
   }
-  const reasons = (item?.matched_reasons || []) as string[]
-  const mainReason = reasons.find((r) => typeof r === 'string' && r.trim() && !r.includes('属地符合'))
-    || reasons.find((r) => typeof r === 'string' && r.trim())
-  if (mainReason) {
-    parts.push(mainReason.trim())
-  } else {
-    const raw = String(item?.short_summary || '')
-      .replace(/^适用：[^｜]+｜\s*/u, '')
-      .replace(/原表标准：[^｜]+｜\s*/u, '')
-      .replace(/依据：/u, '')
-      .trim()
-    if (raw) parts.push(raw)
-  }
-  return splitSummarySegments(parts.join(' · '))
+  const raw = String(item?.short_summary || '')
+    .replace(/^适用：[^｜]+｜\s*/u, '')
+    .replace(/原表标准：[^｜]+｜\s*/u, '')
+    .replace(/依据：/u, '')
+    .trim()
+  return raw ? splitSummarySegments(raw) : []
 }
 
 // 与后端 POLICY_CATEGORIES 保持完全一致的 15 类固定展示顺序

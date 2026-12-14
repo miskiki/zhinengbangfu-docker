@@ -1,7 +1,7 @@
 """接口层数据传输对象（DTO）：定义前后端交互的请求体与响应体结构，均由 Pydantic 校验。"""
 
 from typing import Any, Optional, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ErrorBody(BaseModel):
@@ -172,6 +172,9 @@ class RecommendationItemDTO(BaseModel):
     fit_note: Optional[str] = None
     # 对症判定档位：FIT/PARTIAL/MISFIT；批量结果经 DTO 校验后仍保留，前端据此显示“参考”标签
     fit_verdict: Optional[Literal["FIT", "PARTIAL", "MISFIT"]] = None
+    # 未来发展意愿辅助推荐标记（由农户发展意愿问卷或自由文本发展意愿触发）
+    willingness_assisted: bool = False
+    willingness_tag: Optional[str] = None
 
 
 class FamilyRecommendationGroupDTO(BaseModel):
@@ -180,6 +183,10 @@ class FamilyRecommendationGroupDTO(BaseModel):
     family_ref_id: str
     family_display_name: str
     extracted_facts_summary: str
+    household_facts: Optional[dict[str, Any]] = None
+    survey_profile: Optional[dict[str, Any]] = None
+    auxiliary_insights: list[str] = Field(default_factory=list)
+    advisories: list[dict[str, Any]] = Field(default_factory=list)
     policy_count: int
     items: list[RecommendationItemDTO]
     policy_leads: list[RecommendationItemDTO] = Field(default_factory=list)
@@ -218,13 +225,16 @@ class CreateConversationRequest(BaseModel):
 
 
 class SendMessageRequest(BaseModel):
-    """发送消息请求，可携带聚焦政策、随消息提交的调研问卷与家庭资源信息。"""
+    """发送消息请求，可携带聚焦政策、随消息提交的调研问卷、家庭资源与外部辅助数据（医保/部门数据等）。"""
+
+    model_config = ConfigDict(extra="allow")
 
     text: str
     request_id: Optional[str] = None
     focus_measure_id: Optional[str] = None
     surveys: list["MemberSurveyInputDTO"] = Field(default_factory=list)
     family_resources: Optional["FamilyResourceInputDTO"] = None
+    auxiliary_data: Optional[dict[str, Any]] = None
 
 
 class SurveyQAItemDTO(BaseModel):
@@ -309,7 +319,9 @@ class BatchMemberInput(BaseModel):
 
 
 class BatchFamilyInput(BaseModel):
-    """批量匹配中的单个家庭输入，聚合户籍、收入、住房、成员与问卷等全部档案事实。"""
+    """批量匹配中的单个家庭输入，聚合户籍、收入、住房、成员、问卷与外部辅助数据（保留扩展字段不丢弃）。"""
+
+    model_config = ConfigDict(extra="allow")
 
     household_jiangxi_hukou: Optional[bool] = None
     same_household_register: Optional[bool] = None
@@ -343,6 +355,7 @@ class BatchFamilyInput(BaseModel):
     members: list[BatchMemberInput] = Field(default_factory=list)
     surveys: list[MemberSurveyInputDTO] = Field(default_factory=list)
     family_resources: Optional[FamilyResourceInputDTO] = None
+    auxiliary_data: Optional[dict[str, Any]] = None
     raw_text: Optional[str] = None
     household_info: Optional[str] = None
     text: Optional[str] = None
@@ -370,28 +383,39 @@ class BatchRecommendationRequest(BaseModel):
 
 
 class BatchRecommendationTableRow(BaseModel):
-    """批量匹配结果表格中的一行，对应某户的某条政策推荐，便于导出为 Excel。"""
+    """批量匹配结果表格中的一行，对应某户的某条政策推荐，保留完整字段便于前端展示与导出。"""
 
     seq: int
     family_id: str
     category: str
+    category_secondary: Optional[str] = None
+    category_tertiary: Optional[str] = None
     measure_id: str
     policy_version_id: Optional[str] = None
     rule_version_id: Optional[str] = None
     beneficiaries: list[dict[str, Optional[str]]] = Field(default_factory=list)
     measure_title: str
+    short_summary: str = ""
     region_text: str
     amount_display: str
     policy_attribute: str
     eligibility_status: str
     eligibility_label: str
     reason: str = ""
+    matched_reasons: list[str] = Field(default_factory=list)
     missing_fields: list[str] = Field(default_factory=list)
     implement_department: str = ""
+    semantic_reason: Optional[str] = None
+    fit_verdict: Optional[str] = None
+    fit_note: Optional[str] = None
+    willingness_assisted: bool = False
+    willingness_tag: Optional[str] = None
+    source_documents: list[str] = Field(default_factory=list)
+    source_ref_ids: list[str] = Field(default_factory=list)
 
 
 class BatchFamilyRecommendationResult(BaseModel):
-    """单户批量匹配结果，含状态码、匹配到的政策条目、表格行与待补充问题。"""
+    """单户批量匹配结果，含状态码、完整家庭识别画像、意愿画像、匹配政策条目、表格行与待补充问题。"""
 
     family_id: str
     family_display_name: str
@@ -399,6 +423,9 @@ class BatchFamilyRecommendationResult(BaseModel):
     status_label: str
     message: str
     extracted_facts_summary: str = ""
+    household_facts: Optional[dict[str, Any]] = None
+    survey_profile: Optional[dict[str, Any]] = None
+    auxiliary_insights: list[str] = Field(default_factory=list)
     attribution: str = ""
     policy_count: int = 0
     items: list[RecommendationItemDTO] = Field(default_factory=list)

@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 FIT_VALUES: tuple[str, ...] = ("FIT", "PARTIAL", "MISFIT")
 
 # 提示词语义版本：提示词或判定口径调整时必须 +1，使旧缓存自动失效
-FIT_PROMPT_VERSION = 4
+FIT_PROMPT_VERSION = 5
 
 # 对症判断结果缓存：同一户（事实指纹相同）+ 同一批候选政策可直接复用，
 # 避免用户反复重算/补充信息后再次全量调用模型。容量与 TTL 见 TTLCache 说明。
@@ -44,12 +44,20 @@ def _household_fingerprint(facts: dict[str, Any]) -> str:
         "work_location", "work_months", "medicare_enrolled", "resident_medicare", "employee_medicare",
         "pension_insurance_enrolled",
     )
+    survey_prof = facts.get("survey_profile") if isinstance(facts.get("survey_profile"), dict) else {}
     slim = {
         "causes": sorted(str(x) for x in (facts.get("poverty_causes") or [])),
         "identities": sorted(str(x) for x in (facts.get("identities") or [])),
         "health": sorted(str(x) for x in (facts.get("health_tags") or [])),
         "region": facts.get("region"),
         "portrait": facts.get("household_portrait") or "",
+        "aux": sorted(str(x) for x in (facts.get("auxiliary_insights") or [])),
+        "survey": {
+            "has": bool(survey_prof.get("has_survey")),
+            "level": survey_prof.get("household_willingness_level") or "",
+            "summary": survey_prof.get("summary_label") or "",
+            "directives": survey_prof.get("directives") or {},
+        } if survey_prof.get("has_survey") else None,
         "members": [
             {k: m.get(k) for k in member_keys}
             for m in (facts.get("members") or [])
@@ -93,18 +101,19 @@ def _cache_put(key: str, value: dict[str, dict[str, Any]]) -> None:
     _FIT_CACHE.put(key, value)
 
 
-FIT_JUDGE_SYSTEM_PROMPT = """你是江西省基层帮扶政策对症研判助手。结合完整的家庭画像、每位成员具体情况与候选政策画像，逐条判断每条政策对本户是否对症。
+FIT_JUDGE_SYSTEM_PROMPT = """你是江西省基层帮扶政策对症研判助手。结合完整的家庭画像、每位成员具体情况、辅助部门数据（如医保险种）与农户未来发展意愿问卷，逐条判断每条政策对本户是否对症。
 
 三档判定：
-- FIT：直接缓解本户明确致贫原因或核心困难，且受益对象与本户实际成员（含学段/病残/务工/低保特困身份）高度吻合。例如：有中职/高中/义务教育在校生且政策面向对应学段助学/免学费/雨露计划，直接判 FIT；有大病/慢病/住院或医疗支出时，基本医保、医疗救助、大病保险、资助参保及「先诊疗后付费/一站式」结算应判 FIT（不得以“无后续费用”或“程序性服务”判 MISFIT）。
-- PARTIAL：与本户困难有一定关联，但只覆盖次要需求，或具体业务条件（如寄宿状态、危房等级）待核实。
-- MISFIT：与本户困难无实质关联；或政策面向城镇/特定人群/特定学段/特定产业而本户明显不符；或仅宽泛普惠服务且不能缓解本户困难。
+- FIT：直接缓解本户明确致贫原因或核心困难，且受益对象与本户实际成员（含学段/病残/务工/医保类型/低保特困身份）高度吻合；或者候选政策属于「未来发展意愿辅助推荐」（willingness_assisted=true），与农户问卷表达的未来种养/技能培训/公益性岗位/小额信贷/创业意愿高度契合且户内有劳动力。例如：有中职/高中/义务教育在校生且政策面向对应学段助学/免学费/雨露计划，直接判 FIT；有大病/慢病/住院或医疗支出时，基本医保、医疗救助、大病保险、资助参保及「先诊疗后付费/一站式」结算应判 FIT（不得以“无后续费用”或“程序性服务”判 MISFIT）。
+- PARTIAL：与本户困难或未来发展意愿有一定关联，但只覆盖次要需求，或具体业务条件（如寄宿状态、危房等级）待核实。
+- MISFIT：与本户困难及未来发展意愿均无实质关联；或政策面向城镇/职工医保/特定人群/特定学段/特定产业而本户成员明确不符；或仅宽泛普惠服务且不能缓解本户困难。
 
 硬性约束：
 1. 必须对 candidates 中的每一条政策都逐一输出判定（返回条数与输入 candidates 完全一致），measure_id 原样返回，绝不遗漏也不虚构；不得仅因金额小判 MISFIT。
 2. 困难家庭均默认为已认定监测对象（防止返贫致贫对象），严禁要求核实监测对象/脱贫人口/帮扶身份，不得因未显式写明身份而降级或判 MISFIT。
-3. reason 控制在 16 字以内，直说“起什么作用”或“为何不对症”。
-4. 输出极简紧凑单行合法 JSON（严禁换行缩进与 Markdown 代码块）；仅在 rule_verdict 为 PENDING_FACTS 且确实缺具体业务条件时填写 evidence_need，否则省略：
+3. 若候选政策标注 willingness_assisted=true（农户发展意愿辅助推荐）且家庭非整户无劳动力，严禁仅因当前致贫原因为因病/因残/因学而误判 MISFIT。
+4. reason 控制在 16 字以内，直说“起什么作用”或“为何不对症”。
+5. 输出极简紧凑单行合法 JSON（严禁换行缩进与 Markdown 代码块）；仅在 rule_verdict 为 PENDING_FACTS 且确实缺具体业务条件时填写 evidence_need，否则省略：
 {"judgements":[{"measure_id":"...","fit":"FIT|PARTIAL|MISFIT","reason":"16字内"}]}"""
 
 
@@ -167,11 +176,27 @@ def _household_summary(eligibility_facts: dict[str, Any]) -> dict[str, Any]:
         out["has_housing_need"] = True
     if eligibility_facts.get("has_water_need") is True:
         out["has_water_need"] = True
+    aux_ins = [str(x) for x in (eligibility_facts.get("auxiliary_insights") or []) if str(x).strip()]
+    if aux_ins:
+        out["auxiliary_insights"] = aux_ins[:6]
+    survey_prof = eligibility_facts.get("survey_profile")
+    if isinstance(survey_prof, dict) and survey_prof.get("has_survey"):
+        dirs = survey_prof.get("directives") or {}
+        compact_dirs = {
+            k: v for k, v in dirs.items()
+            if v not in (None, False, "", [])
+        }
+        out["survey_willingness"] = {
+            "level": survey_prof.get("household_willingness_level") or "",
+            "score": survey_prof.get("household_total_score"),
+            "summary": str(survey_prof.get("summary_label") or "")[:120],
+            "directives": compact_dirs,
+        }
     return out
 
 
 def _candidate_summary(item: dict[str, Any]) -> dict[str, Any]:
-    """把候选政策裁剪为高信噪比紧凑结构（含语义画像），减少冗余提示词开销。"""
+    """把候选政策裁剪为高信噪比紧凑结构（含语义画像与未来意愿辅助标记），减少冗余提示词开销。"""
     profile = item.get("_cause_profile") or {}
     out: dict[str, Any] = {
         "measure_id": item.get("measure_id"),
@@ -181,6 +206,12 @@ def _candidate_summary(item: dict[str, Any]) -> dict[str, Any]:
     }
     if item.get("category_2") or item.get("category_secondary"):
         out["category_2"] = item.get("category_secondary") or item.get("category_2") or ""
+    if item.get("category_tertiary") and item.get("category_tertiary") != out.get("category_2"):
+        out["category_3"] = item.get("category_tertiary")
+    if item.get("willingness_assisted") or item.get("_survey_supplemented"):
+        out["willingness_assisted"] = True
+        if item.get("willingness_tag"):
+            out["willingness_tag"] = item["willingness_tag"]
     if profile:
         out["profile"] = {
             "causes": list(profile.get("causes") or []),
@@ -379,7 +410,20 @@ def apply_fit_verdicts(
             kept_items.append(item)
             continue
         fit = judgement["fit"]
+        is_willingness_item = bool(item.get("willingness_assisted") or item.get("_survey_supplemented"))
         if (
+            fit == "MISFIT"
+            and item.get("_rule_verdict") == "TRUE"
+            and is_willingness_item
+        ):
+            from app.domain.matching.aid_rules import is_whole_household_no_labor
+
+            if not (eligibility_facts and is_whole_household_no_labor(eligibility_facts)):
+                # 未来发展意愿辅助推荐已通过规则核验且家庭非整户无劳动力：不降级为不对症，按部分对症保留
+                fit = "PARTIAL"
+                item["fit_note"] = "未来发展意愿辅助推荐（语义存疑，按部分对症保留）"
+                stats["misfit_overridden"] += 1
+        elif (
             fit == "MISFIT"
             and item.get("_rule_verdict") == "TRUE"
             and str(item.get("category_primary") or "") in _EVIDENCE_GUARDED_CATEGORIES

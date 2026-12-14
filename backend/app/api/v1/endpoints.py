@@ -1820,8 +1820,22 @@ async def match_conversation_message(
                 for previous_text in history:
                     base_facts = HouseholdFactExtractor.extract_facts_from_segment(previous_text, base_facts)
 
+        from app.domain.conversation.llm_extractor import format_auxiliary_and_survey_context
+        from app.domain.matching.recommender_service import (
+            _derive_categories_from_facts,
+            _pension_advisories_from_clues,
+        )
+
+        chat_aux_text, _ = format_auxiliary_and_survey_context(
+            raw_text=seg["raw_segment"],
+            structured_fam=body if len(segments) == 1 else None,
+            auxiliary_data=body.auxiliary_data if len(segments) == 1 else None,
+            surveys=body.surveys if len(segments) == 1 else None,
+            family_resources=body.family_resources if len(segments) == 1 else None,
+        )
+        effective_seg_text = "\n".join(p for p in (seg["raw_segment"], chat_aux_text) if p).strip()
         updated_facts = HouseholdFactExtractor.extract_facts_from_segment(
-            seg["raw_segment"],
+            effective_seg_text,
             base_facts=base_facts,
             structured_surveys=body.surveys if len(segments) == 1 else None,
             structured_resources=body.family_resources if len(segments) == 1 else None,
@@ -1837,7 +1851,6 @@ async def match_conversation_message(
             eligibility_facts["pension_insurance_enrolled"] = updated_facts["pension_insurance_enrolled"]
         if updated_facts.get("confirmed_out_of_province_work") is not None and eligibility_facts.get("confirmed_out_of_province_work") is None:
             eligibility_facts["confirmed_out_of_province_work"] = updated_facts["confirmed_out_of_province_work"]
-        from app.domain.matching.recommender_service import _derive_categories_from_facts
 
         derived_needs = list(dict.fromkeys([
             *updated_facts["need_categories"],
@@ -1858,6 +1871,10 @@ async def match_conversation_message(
             extracted_facts=updated_facts,
             eligibility_facts=eligibility_facts,
             fact_questions=fact_questions,
+            auxiliary_text=chat_aux_text,
+            surveys=body.surveys if len(segments) == 1 else None,
+            family_resources=body.family_resources if len(segments) == 1 else None,
+            is_chat=True,
         )
         logger.info("matching.facts_extracted revision=%d members=%d identities=%d needs=%d chat_extract=%s",
                     FACT_EXTRACTION_REVISION, len(eligibility_facts.get("members") or updated_facts["members"]),
@@ -1923,12 +1940,22 @@ async def match_conversation_message(
         eval_trace = eval_out.get("pipeline_trace") or {}
         eval_trace["chat_extract_status"] = extract_trace.get("chat_extract_status")
 
+        _fg_facts = search_facts if intent != "HYPOTHETICAL" else updated_facts
+        _fg_survey = _fg_facts.get("survey_profile") if isinstance(_fg_facts.get("survey_profile"), dict) else None
+        _fg_aux_insights = list(
+            _fg_facts.get("auxiliary_insights")
+            or ((updated_facts.get("retrieval_clues") or {}).get("auxiliary_insights") if isinstance(updated_facts.get("retrieval_clues"), dict) else [])
+            or []
+        )
         family_groups.append(
             {
                 "family_ref_id": f_ref,
                 "family_display_name": f_name,
                 "extracted_facts_summary": updated_facts.get("summary_text", ""),
-                "household_facts": search_facts if intent != "HYPOTHETICAL" else updated_facts,
+                "household_facts": _fg_facts,
+                "survey_profile": _fg_survey,
+                "auxiliary_insights": _fg_aux_insights,
+                "advisories": _pension_advisories_from_clues(updated_facts.get("retrieval_clues")),
                 "policy_count": len(eval_out["items"]),
                 "items": eval_out["items"],
                 "policy_leads": eval_out["policy_leads"],

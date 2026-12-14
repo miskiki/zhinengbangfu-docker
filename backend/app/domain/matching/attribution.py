@@ -41,19 +41,21 @@ def _cn_seq(index: int) -> str:
 
 ATTRIBUTION_SYSTEM_PROMPT = (
     "你是江西省基层帮扶政策深度研判助手，服务对象是乡镇、村社帮扶干部，输出内容须清晰具体、便于基层逐项落实。"
-    "请结合<家庭情况>与<可推荐帮扶政策>，严格按以下紧凑结构输出因人施策的研判归因（不要多余寒暄、不要空行）：\n"
+    "请结合<家庭情况>（含辅助信息甄别与发展意愿画像）与<可推荐帮扶政策>，严格按以下紧凑结构输出因人施策的研判归因（不要多余寒暄、不要空行）：\n"
     "首行总述模板：\n"
     "该户为【属地】【帮扶身份】，共【人数】人，核心困难【致困原因】，【简述收入、刚性支出、劳动力构成及自主应对能力；若整户无劳动力须写明「整户无劳动力，不适用开发式帮扶」】，综合研判匹配以下【帮扶大类名称，用顿号连接，不含「待核实事项」或「暂无可匹配政策」】帮扶政策，因人施策如下：\n"
     "随后紧接各大类与成员行（行与行之间仅单个换行，严禁出现任何空行）：\n"
     "【大类1名称】\n"
-    "【姓名（称谓）或整户】：【该成员/家庭简要情况】，匹配【政策名称】，【解决的问题】。\n"
+    "【姓名（称谓）或整户】：【该成员/家庭简要情况】，匹配【子类/具体政策名称】，【解决的问题】。\n"
     "【大类2名称】\n"
-    "【姓名（称谓）或整户】：【该成员/家庭简要情况】，匹配【政策名称】，【解决的问题】。\n"
+    "【姓名（称谓）或整户】：【该成员/家庭简要情况】，匹配【子类/具体政策名称】，【解决的问题】。\n"
     "写作硬性约束：\n"
-    "1. 严格只写用户消息末尾指定的「需写大类清单」中的大类，大类标题统一写成「【大类名称】」（不要写「一、」「二、」序号），"
-    "严禁为未推荐政策的大类编造段落或写「无搬迁需求」等无关大类；\n"
+    "1. 【上下严格一一对应】首句总述中列出的帮扶大类清单必须与下方展开的「【大类名称】」区块完全一一对应（数量、名称、顺序严格一致），"
+    "严格只写用户消息末尾指定的「需写大类清单」中的大类，大类标题统一写成「【大类名称】」（不要写「一、」「二、」序号），"
+    "每个大类下必须完整说明该大类内的具体子类帮扶政策，严禁缺少首句提到的任一大类，也严禁为未推荐政策的大类编造段落；\n"
     "2. 严禁出现任何多余空行（所有段落与条目之间仅保留单个换行符）；\n"
-    "3. 每条必须写清「对象（真实姓名或整户）+ 简要情况 + 匹配的具体政策名称 + 解决的问题（依据提供的政策作用描述与对症理由，不得自创）」；"
+    "3. 每条必须写清「对象（真实姓名或整户）+ 简要情况 + 匹配的具体政策名称（若带子类维度可点明子类）+ 解决的问题（依据提供的政策作用描述与对症理由，不得自创）」；"
+    "若政策标注了「未来发展意愿辅助推荐」，须在该条末尾注明「（未来发展意愿辅助推荐）」；"
     "匹配后**只写政策名称本身**，严禁在政策名称后附带任何补贴标准、具体金额、档次比例或繁杂福利细则（例如严禁写「（标准：……）」「（400元/人/年）」「（按月发放……）」）；\n"
     "4. **严禁内容重叠与反复重复同一个人或同一条政策**："
     "同一政策适用于多名成员时必须合并为单行（如「张三、李四：……，匹配XX政策，……」），严禁按人头拆成多行反复书写；"
@@ -72,9 +74,10 @@ ATTRIBUTION_SYSTEM_PROMPT = (
 BATCH_ATTRIBUTION_SYSTEM_PROMPT = (
     "你是江西省基层帮扶政策研判助手，服务对象是乡镇、村社帮扶干部。"
     "请对输入的多户档案逐户独立研判，互不串户，严格按以下紧凑格式说明因人施策理由：\n"
-    "1. risk 写首行总述：「该户为【属地】【身份】，共【人数】人，核心困难【致困原因】，【简述收入/劳动力/自主应对能力】，综合研判匹配以下【大类列表】帮扶政策，因人施策如下：」；\n"
-    "2. sections 只包含本户实际有推荐政策的大类（按 15 类顺序），每个 section 的 category 为大类原文，"
-    "text 按行写「【姓名或整户】：【简要情况】，匹配【政策名称】，【解决的问题】。」（无空行）；"
+    "1. risk 写首行总述：「该户为【属地】【身份】，共【人数】人，核心困难【致困原因】，【简述收入/劳动力/自主应对能力】，综合研判匹配以下【大类列表】帮扶政策，因人施策如下：」，"
+    "其中【大类列表】必须与 sections 中实际展开的帮扶大类完全一一对应（数量、名称、顺序一致，不能缺漏）；\n"
+    "2. sections 必须包含本户全部实际有推荐政策的大类（按 15 类顺序），每个 section 的 category 为大类原文，"
+    "text 按行写「【姓名或整户】：【简要情况】，匹配【具体政策名称】，【解决的问题】。」（无空行，未来发展意愿辅助政策注明「（未来发展意愿辅助推荐）」）；"
     "匹配后只写政策名称本身，严禁在政策名称后附带补贴标准、具体金额、档次或福利细则；"
     "同一政策适用于多人时必须合并为单行或写「整户」，严禁按人头反复拆行或跨大类重复同一政策；\n"
     "3. 本系统匹配家庭均为已认定的监测对象（防止返贫致贫对象），严禁要求核实监测对象/脱贫人口身份；"
@@ -188,12 +191,19 @@ def _format_facts(family_group: dict[str, Any]) -> str:
                     s += "，省外稳定务工" + (f"{months}月" if months else "")
                 if m.get("first_skill_assessment") or m.get("skill_assessment_certificate"):
                     s += "，有考证/技能鉴定记录"
+                if m.get("employee_medicare") is True:
+                    s += "，参保职工医保"
+                elif m.get("resident_medicare") is True:
+                    s += "，参保居民医保"
                 m_strs.append(s)
             parts.append("家庭成员：" + "、".join(m_strs))
         if facts.get("need_categories"):
             parts.append("重点关注方向：" + "/".join(str(x) for x in facts["need_categories"]))
 
         clues = facts.get("retrieval_clues") if isinstance(facts.get("retrieval_clues"), dict) else {}
+        aux_ins = facts.get("auxiliary_insights") or clues.get("auxiliary_insights") or []
+        if aux_ins:
+            parts.append("辅助信息甄别：" + "；".join(str(x) for x in aux_ins[:5] if str(x).strip()))
         if clues.get("already_received_benefits"):
             parts.append("已享待遇（注意去重）：" + "、".join(str(x) for x in clues["already_received_benefits"][:5]))
         if clues.get("ambiguous_identities"):
@@ -262,7 +272,8 @@ def build_attribution_messages(family_group: dict[str, Any]) -> list[dict[str, s
 
     lines.extend(["", "<可推荐帮扶政策>"])
 
-    verified = _select_diverse_verified_items(_verified_items(family_group), max_items=8)
+    # 完整保留全部大类与子类政策（上限放宽到 30 条），避免截断导致首句大类与下文子类漏项
+    verified = _select_diverse_verified_items(_verified_items(family_group), max_items=30)
     leads = _lead_items(family_group)
 
     ordered_section_titles: list[str] = []
@@ -278,6 +289,13 @@ def build_attribution_messages(family_group: dict[str, Any]) -> list[dict[str, s
             lines.append(f"【{cat}】")
             for item in grouped[cat]:
                 title = re.sub(r"[\r\n]+", "", str(item.get("measure_title") or "未命名政策")).strip()
+                sub_cat = str(item.get("category_secondary") or "").strip()
+                sub_tag = f"｜子类：{sub_cat}" if (sub_cat and sub_cat != cat) else ""
+                will_tag = (
+                    f"｜标记：{item.get('willingness_tag') or '未来发展意愿辅助推荐'}"
+                    if item.get("willingness_assisted")
+                    else ""
+                )
                 bens = list(dict.fromkeys(
                     str(b.get("role_name") or "").strip()
                     for b in (item.get("beneficiaries") or [])
@@ -297,7 +315,7 @@ def build_attribution_messages(family_group: dict[str, Any]) -> list[dict[str, s
                     and not any(word in str(r) for word in _TECHNICAL_WORDING[1:])
                 ][:2]
                 rsn_label = f"｜依据：{'、'.join(reasons)[:40]}" if reasons else ""
-                lines.append(f"- {title}{ben_label}{rsn_label}")
+                lines.append(f"- {title}{sub_tag}{will_tag}{ben_label}{rsn_label}")
                 # 注入政策的语义作用与对症理由，供模型写"能解决什么困难"
                 _profile = item.get("_cause_profile") or {}
                 _problem = str(_profile.get("problem_solved") or "").strip()
@@ -384,6 +402,54 @@ def _member_brief(member: dict[str, Any]) -> str:
     return "、".join(bits) if bits else "家庭成员"
 
 
+def _build_category_section_lines(
+    cat: str,
+    cat_items: list[dict[str, Any]],
+    facts: dict[str, Any],
+) -> list[str]:
+    """为单个帮扶大类生成完整的子类/具体政策因人施策明细行，供确定性回退与缺类自动补全复用。"""
+    identities = [str(x) for x in (facts.get("identities") or []) if x]
+    causes = [str(x) for x in (facts.get("poverty_causes") or []) if x]
+    members = [m for m in (facts.get("members") or []) if isinstance(m, dict)]
+    mem_by_name = {str(m.get("role_name") or ""): m for m in members if m.get("role_name")}
+    household_brief = "、".join([*identities[:2], *causes[:2]]) or "符合政策适用条件"
+    member_total = len(members)
+
+    rows: list[str] = []
+    for item in cat_items:
+        title = re.sub(r"[\r\n]+", "", str(item.get("measure_title") or "未命名政策")).strip()
+        sub_cat = str(item.get("category_secondary") or "").strip()
+        bens = [
+            str(b.get("role_name") or "").strip()
+            for b in (item.get("beneficiaries") or [])
+            if isinstance(b, dict) and b.get("role_name")
+        ]
+        uniq_bens = list(dict.fromkeys(bens))
+        if uniq_bens and not (len(uniq_bens) >= 3 or (member_total >= 2 and len(uniq_bens) >= member_total)):
+            person_label = "、".join(uniq_bens[:3])
+            briefs = [_member_brief(mem_by_name[n]) for n in uniq_bens[:2] if n in mem_by_name]
+            brief_txt = "；".join(dict.fromkeys(briefs)) if briefs else household_brief
+        else:
+            person_label = "整户"
+            brief_txt = household_brief
+        _prof = item.get("_cause_profile") or {}
+        _effect_desc = str(_prof.get("problem_solved") or item.get("semantic_reason") or "").strip().rstrip("。；;")
+        _effect_desc = re.sub(r"^(?:该政策|本政策)", "", _effect_desc).strip()
+        if not _effect_desc:
+            reasons = [
+                _clean_reason_text(r) for r in (item.get("matched_reasons") or [])
+                if r and "属地符合" not in str(r) and "家庭依据：" not in str(r)
+            ][:2]
+            _effect_desc = f"落实{'、'.join(reasons)}对应保障" if reasons else "缓解家庭帮扶困难"
+        sub_prefix = f"{sub_cat}子类" if (sub_cat and sub_cat != cat and sub_cat not in title) else ""
+        will_suffix = "（未来发展意愿辅助推荐）" if item.get("willingness_assisted") else ""
+        if sub_prefix:
+            rows.append(f"{person_label}：{brief_txt}，匹配{title}（{sub_prefix}），{_effect_desc}{will_suffix}。")
+        else:
+            rows.append(f"{person_label}：{brief_txt}，匹配{title}，{_effect_desc}{will_suffix}。")
+    return rows
+
+
 def build_deterministic_attribution(family_group: dict[str, Any]) -> str:
     """模型不可用时的确定性回退：按「总述 + 【大类】 + 对象：简要情况，匹配政策，解决问题」紧凑无空行输出。"""
     from app.domain.matching.aid_rules import is_whole_household_no_labor
@@ -451,7 +517,9 @@ def build_deterministic_attribution(family_group: dict[str, Any]) -> str:
         overview_bits.append("，".join(summary_bits))
 
     if ordered_cats:
-        overview_bits.append(f"综合研判匹配以下{'、'.join(ordered_cats)}帮扶政策，因人施策如下：")
+        cat_join = "、".join(ordered_cats)
+        cat_suffix = "等帮扶政策" if cat_join.endswith("帮扶") else "帮扶政策"
+        overview_bits.append(f"综合研判匹配以下{cat_join}{cat_suffix}，因人施策如下：")
     else:
         overview_bits.append("综合研判现有核验情况如下：")
 
@@ -459,38 +527,10 @@ def build_deterministic_attribution(family_group: dict[str, Any]) -> str:
     if whole_no_labor and "该户无劳动力，不适用开发式帮扶" not in out_lines[0]:
         out_lines.append("整户：该户无劳动力，不适用开发式帮扶。")
 
-    # 成员索引，用于反查简要情况
-    mem_by_name = {str(m.get("role_name") or ""): m for m in members if m.get("role_name")}
-    household_brief = "、".join([*identities[:2], *causes[:2]]) or "符合政策适用条件"
-
-    # 2. 各大类 + 因人施策明细行（零空行）
+    # 2. 各大类 + 全部子类因人施策明细行（零空行，与首句大类严格一一对应）
     for cat in ordered_cats:
         out_lines.append(f"【{cat}】")
-        for item in grouped[cat][:4]:
-            title = re.sub(r"[\r\n]+", "", str(item.get("measure_title") or "未命名政策")).strip()
-            bens = [
-                str(b.get("role_name") or "").strip()
-                for b in (item.get("beneficiaries") or [])
-                if isinstance(b, dict) and b.get("role_name")
-            ]
-            uniq_bens = list(dict.fromkeys(bens))
-            if uniq_bens:
-                person_label = "、".join(uniq_bens[:3])
-                briefs = [_member_brief(mem_by_name[n]) for n in uniq_bens[:2] if n in mem_by_name]
-                brief_txt = "；".join(dict.fromkeys(briefs)) if briefs else household_brief
-            else:
-                person_label = "整户"
-                brief_txt = household_brief
-            _prof = item.get("_cause_profile") or {}
-            _effect_desc = str(_prof.get("problem_solved") or item.get("semantic_reason") or "").strip().rstrip("。；;")
-            _effect_desc = re.sub(r"^(?:该政策|本政策)", "", _effect_desc).strip()
-            if not _effect_desc:
-                reasons = [
-                    _clean_reason_text(r) for r in (item.get("matched_reasons") or [])
-                    if r and "属地符合" not in str(r) and "家庭依据：" not in str(r)
-                ][:2]
-                _effect_desc = f"落实{'、'.join(reasons)}对应保障" if reasons else "缓解家庭帮扶困难"
-            out_lines.append(f"{person_label}：{brief_txt}，匹配{title}，{_effect_desc}。")
+        out_lines.extend(_build_category_section_lines(cat, grouped[cat], facts))
 
     # 3. 缺口段（零空行）
     if gaps:
@@ -570,9 +610,12 @@ def _build_compact_group_block(family_group: dict[str, Any], fallback_id: str) -
     verified = _verified_items(family_group)
     if verified:
         lines.append("推荐措施：")
-        for item in verified[:4]:
+        for item in verified[:24]:
             title = re.sub(r"[\r\n]+", "", str(item.get("measure_title") or "未命名政策")).strip()
             cat = item.get("category_primary") or UNCLASSIFIED_LABEL
+            sub_cat = str(item.get("category_secondary") or "").strip()
+            cat_disp = f"{cat}/{sub_cat}" if (sub_cat and sub_cat != cat) else cat
+            will_mark = "·未来意愿辅助" if item.get("willingness_assisted") else ""
             bens = [
                 str(b.get("role_name") or "").strip()
                 for b in (item.get("beneficiaries") or [])
@@ -591,7 +634,7 @@ def _build_compact_group_block(family_group: dict[str, Any], fallback_id: str) -
             _prof = item.get("_cause_profile") or {}
             _prob = str(_prof.get("problem_solved") or "").strip()
             _prob_part = f"｜作用：{_prob[:40]}" if _prob else ""
-            lines.append(f"- [{cat}·{ben_label}] {title}{rsn_part}{_prob_part}")
+            lines.append(f"- [{cat_disp}{will_mark}·{ben_label}] {title}{rsn_part}{_prob_part}")
     else:
         lines.append("推荐措施：暂无明确满足条件的正式措施")
 
@@ -824,11 +867,125 @@ def _dedupe_attribution_lines(text: str) -> str:
     return "\n".join(out_lines)
 
 
-def _enforce_labor_attribution_guard(text: str, facts: dict[str, Any]) -> str:
-    """执行归因后置护栏：剔除繁杂标准、去重防重叠、保证整户无劳动力措辞一致。"""
+def _reconcile_attribution_categories(
+    text: str,
+    family_group: dict[str, Any] | None,
+) -> str:
+    """强制校验并对齐归因首句大类总述与下文【大类】子类明细，确保上下严格一一对应、不缺漏任一已推荐大类。"""
+    if not text or not family_group:
+        return text
+    verified = _verified_items(family_group)
+    if not verified:
+        return text
+    raw_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not raw_lines:
+        return text
+    # 仅对含【大类】分段结构或标准总述句的归因执行对齐，保持纯短句流式测试原貌
+    has_section_headers = any(re.fullmatch(r"【[^】]{2,20}】", ln) for ln in raw_lines)
+    if not has_section_headers and "因人施策如下" not in raw_lines[0] and "综合研判匹配以下" not in raw_lines[0]:
+        return text
+
+    from app.domain.matching.policy_categories import order_index
+
+    facts = family_group.get("household_facts")
+    facts = facts if isinstance(facts, dict) else {}
+
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in verified:
+        cat = str(item.get("category_primary") or "").strip() or "待补分类"
+        grouped.setdefault(cat, []).append(item)
+    expected_cats = sorted(grouped.keys(), key=order_index)
+    expected_set = set(expected_cats)
+
+    overview_lines: list[str] = []
+    regular_sections: dict[str, list[str]] = {}
+    special_sections: list[tuple[str, list[str]]] = []
+    cur_cat: str | None = None
+    cur_rows: list[str] = []
+
+    def _flush() -> None:
+        """把当前解析到的区块归入常规大类映射或尾部特殊区块列表。"""
+        if cur_cat is None or not cur_rows:
+            return
+        if "暂无可匹配" in cur_cat or "待核实" in cur_cat:
+            special_sections.append((cur_cat, list(cur_rows)))
+        elif cur_cat in expected_set:
+            regular_sections.setdefault(cur_cat, []).extend(cur_rows)
+
+    for ln in raw_lines:
+        hdr = re.fullmatch(r"【([^】]{2,20})】", ln)
+        if hdr:
+            _flush()
+            cur_cat = hdr.group(1).strip()
+            cur_rows = []
+        elif cur_cat is None:
+            overview_lines.append(ln)
+        else:
+            cur_rows.append(ln)
+    _flush()
+
+    # 补全遗漏的大类明细，并严格按 15 类顺序排列
+    aligned_sections: list[tuple[str, list[str]]] = []
+    for cat in expected_cats:
+        rows = regular_sections.get(cat)
+        if not rows:
+            rows = _build_category_section_lines(cat, grouped[cat], facts)
+        if rows:
+            aligned_sections.append((cat, rows))
+
+    # 同步首句总述中的大类清单，使首句大类与下方展开大类严格 1:1 对应
+    cat_phrase = "、".join(cat for cat, _ in aligned_sections)
+    if cat_phrase:
+        cat_suffix = "等帮扶政策" if cat_phrase.endswith("帮扶") else "帮扶政策"
+        if not overview_lines:
+            overview_lines = [f"综合研判匹配以下{cat_phrase}{cat_suffix}，因人施策如下："]
+        else:
+            lead = overview_lines[0]
+            if re.search(r"综合研判匹配以下[^，。；：\n]*?帮扶政策", lead):
+                lead = re.sub(
+                    r"综合研判匹配以下[^，。；：\n]*?帮扶政策",
+                    f"综合研判匹配以下{cat_phrase}{cat_suffix}",
+                    lead,
+                    count=1,
+                )
+            elif re.search(r"匹配以下[^，。；：\n]*?政策", lead):
+                lead = re.sub(
+                    r"匹配以下[^，。；：\n]*?政策",
+                    f"匹配以下{cat_phrase}{cat_suffix}",
+                    lead,
+                    count=1,
+                )
+            elif "因人施策如下" in lead:
+                lead = re.sub(
+                    r"[，,]?\s*因人施策如下[：:]?",
+                    f"，综合研判匹配以下{cat_phrase}{cat_suffix}，因人施策如下：",
+                    lead,
+                    count=1,
+                )
+            else:
+                lead = lead.rstrip("。；：:") + f"，综合研判匹配以下{cat_phrase}{cat_suffix}，因人施策如下："
+            overview_lines[0] = lead
+
+    out_lines: list[str] = list(overview_lines)
+    for cat, rows in aligned_sections:
+        out_lines.append(f"【{cat}】")
+        out_lines.extend(rows)
+    for sp_cat, sp_rows in special_sections:
+        out_lines.append(f"【{sp_cat}】")
+        out_lines.extend(sp_rows)
+    return "\n".join(out_lines)
+
+
+def _enforce_labor_attribution_guard(
+    text: str,
+    facts: dict[str, Any],
+    family_group: dict[str, Any] | None = None,
+) -> str:
+    """执行归因后置护栏：剔除繁杂标准、去重防重叠、保证整户无劳动力措辞一致、对齐首句大类与下文子类。"""
     from app.domain.matching.aid_rules import household_has_labor, is_whole_household_no_labor
 
     cleaned = _dedupe_attribution_lines(_strip_policy_standard_parentheticals(text))
+    cleaned = _reconcile_attribution_categories(cleaned, family_group)
     if household_has_labor(facts) and "不适用开发式帮扶" in cleaned:
         cleaned = re.sub(r"[，,；;]?[^，,；;。\n]*不适用开发式帮扶", "", cleaned)
     elif is_whole_household_no_labor(facts) and "不适用开发式帮扶" not in cleaned:
@@ -927,9 +1084,10 @@ async def generate_attribution(
         return build_deterministic_attribution(family_group), ModelCallResult(None, "DISABLED")
 
     messages = build_attribution_messages(family_group)
-    # 命中缓存直接返回上次已通过校验的说明文本，跳过模型调用与后处理
+    # 命中缓存直接返回上次已通过校验的说明文本，跳过模型调用与后处理（键含 family_ref_id 防止跨户串用缓存）
+    fam_cache_id = str(family_group.get("family_ref_id") or "")
     cache_key = hashlib.md5(
-        "|".join(str(m.get("content") or "") for m in messages).encode("utf-8")
+        f"{fam_cache_id}|{'|'.join(str(m.get('content') or '') for m in messages)}".encode("utf-8")
     ).hexdigest()
     cached_text = _ATTRIBUTION_CACHE.get(cache_key)
     if cached_text:
@@ -939,7 +1097,7 @@ async def generate_attribution(
         messages=messages,
         profiles=profiles,
         purpose="attribution",
-        max_tokens=900,
+        max_tokens=1400,
         temperature=0.15,
         timeout_sec=max(25.0, float(settings.CHAT_ATTRIBUTION_TIMEOUT_SEC)),
         budget=budget,
@@ -950,6 +1108,7 @@ async def generate_attribution(
         cleaned_val = _enforce_labor_attribution_guard(
             _normalize_category_layout(_sanitize_technical_wording(str(res.value))),
             _hf,
+            family_group=family_group,
         )
         if _is_valid_attribution_text(cleaned_val):
             _ATTRIBUTION_CACHE.put(cache_key, cleaned_val)
@@ -1085,7 +1244,9 @@ async def generate_attributions_batch(
                 continue
 
             _hf = fg.get("household_facts") if isinstance(fg.get("household_facts"), dict) else {}
-            assembled = _enforce_labor_attribution_guard(_assemble_structured_attribution(entry), _hf)
+            assembled = _enforce_labor_attribution_guard(
+                _assemble_structured_attribution(entry), _hf, family_group=fg
+            )
             own_context_str = _format_facts(fg) + " " + str(fg.get("family_display_name") or "")
             forbidden_names = {
                 nm
@@ -1191,6 +1352,7 @@ async def stream_attribution(
         final_text = _enforce_labor_attribution_guard(
             _normalize_category_layout(_sanitize_technical_wording(text)),
             _hf,
+            family_group=family_group,
         )
         if final_text != text:
             yield final_text

@@ -27,6 +27,7 @@ from app.domain.conversation.household_validator import (
 from app.domain.conversation.llm_extractor import (
     detect_structured_text_conflicts,
     extract_deterministic_clues,
+    format_auxiliary_and_survey_context,
     merge_llm_facts_safely,
     needs_llm_fact_extraction,
     run_llm_fact_extraction,
@@ -475,13 +476,15 @@ def _build_batch_family_facts(fam: BatchFamilyInput) -> tuple[dict[str, Any], di
     fact_questions: list[str] = []
 
     raw_text = _resolve_batch_raw_text(fam)
-    if raw_text or fam.surveys or fam.family_resources:
+    aux_text, _ = format_auxiliary_and_survey_context(raw_text=raw_text, structured_fam=fam)
+    effective_raw = "\n".join(p for p in (raw_text, aux_text) if p).strip()
+    if effective_raw or fam.surveys or fam.family_resources:
         base_extracted = HouseholdFactExtractor.extract_facts_from_segment(
-            raw_text,
+            effective_raw,
             structured_surveys=fam.surveys,
             structured_resources=fam.family_resources,
         )
-        if raw_text:
+        if effective_raw:
             admitted, _, fact_questions = admit_household_facts(base_extracted["raw_history"])
 
     region = extract_region(fam.region or "") if fam.region else None
@@ -961,17 +964,31 @@ async def apply_llm_fact_enrichment(
     use_chat_extract: bool = True,
     precomputed_conflicts: Optional[list[dict[str, Any]]] = None,
     precomputed_trigger: Optional[tuple[bool, list[str]]] = None,
+    auxiliary_text: str = "",
+    surveys: Any = None,
+    family_resources: Any = None,
+    is_chat: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], list[str], str, dict[str, Any]]:
-    """Run on-demand LLM fact extraction & merge with deterministic rules.
+    """Run LLM fact extraction & merge with deterministic rules, preserving all auxiliary data & willingness surveys.
 
-    按需触发大模型事实抽取并与确定性规则结果安全合并，返回（抽取事实、资格事实、待核实问题、查询文本、抽取追踪）。
+    触发大模型对家庭档案、辅助/部门数据与农户发展意愿问卷的统一抽取理解，并与确定性规则安全合并。
     """
+    aux_auto, survey_auto = format_auxiliary_and_survey_context(
+        raw_text=raw_text,
+        structured_fam=fam,
+        surveys=surveys,
+        family_resources=family_resources,
+    )
+    eff_aux = "\n".join(p for p in ((auxiliary_text or "").strip(), aux_auto) if p).strip()
+    eff_survey = survey_auto
+    full_clue_text = "\n".join(p for p in (raw_text, eff_aux, eff_survey) if p).strip()
+
     conflicts = (
         precomputed_conflicts
         if precomputed_conflicts is not None
         else detect_structured_text_conflicts(fam, eligibility_facts)
     )
-    clues = extracted_facts.get("retrieval_clues") or extract_deterministic_clues(raw_text, eligibility_facts, extracted_facts)
+    clues = extracted_facts.get("retrieval_clues") or extract_deterministic_clues(full_clue_text, eligibility_facts, extracted_facts)
     if conflicts:
         clues["conflicts"] = [*clues.get("conflicts", []), *conflicts]
         for c in conflicts:
@@ -989,6 +1006,10 @@ async def apply_llm_fact_enrichment(
             rule_extracted=extracted_facts,
             rule_admitted=eligibility_facts,
             conflicts=conflicts,
+            auxiliary_text=eff_aux,
+            surveys=surveys,
+            family_resources=family_resources,
+            is_chat=is_chat,
         )
     evidence_map: dict[str, Any] = {}
     # 未调用模型时也要给出可读状态码，便于批次追踪区分「无需抽取」与「被关闭」
@@ -1004,13 +1025,15 @@ async def apply_llm_fact_enrichment(
             profiles=profiles,
             budget=budget,
             trigger_reasons=trigger_reasons,
+            auxiliary_text=eff_aux,
+            survey_text=eff_survey,
         )
         chat_extract_status = call_res.status
         chat_extract_ms = call_res.latency_ms
         if llm_payload:
             llm_merged = True
             eligibility_facts, extracted_facts, clues, llm_qs = merge_llm_facts_safely(
-                raw_text=raw_text,
+                raw_text=full_clue_text or raw_text,
                 eligibility_facts=eligibility_facts,
                 extracted_facts=extracted_facts,
                 clues=clues,
@@ -1595,6 +1618,29 @@ async def evaluate_family_recommendations(
                     ),
                 }
 
+            is_willingness_assisted = bool(
+                is_survey_supplemented
+                or (
+                    survey_active
+                    and bucket == "items"
+                    and v_survey_tag in ("AUX_MICRO_LOAN", "AUX_ENTREPRENEURSHIP")
+                )
+            )
+            if is_willingness_assisted and not is_survey_supplemented:
+                will_reason = (
+                    "[未来发展意愿辅助] 依据农户发展意愿问卷（贷款/创业意向），辅助推荐面向未来发展的帮扶政策"
+                )
+                if will_reason not in eval_res["matched_reasons"]:
+                    eval_res = {
+                        **eval_res,
+                        "matched_reasons": [will_reason, *eval_res["matched_reasons"]],
+                    }
+            willingness_tag = (
+                "未来发展意愿辅助推荐"
+                if is_willingness_assisted
+                else ("意愿后置参考" if is_survey_demoted else None)
+            )
+
             is_prov = is_province_scope([pmv.region_text] if pmv.region_text else (pmv.applicable_regions or []))
             target_bucket_list = (
                 versions if bucket == "items" else (lead_versions if bucket == "policy_leads" else review_versions)
@@ -1622,9 +1668,12 @@ async def evaluate_family_recommendations(
                     "retrieval_sources": list(version.get("retrieval_sources") or []),
                     "recommended_action": "点击查看原件溯源与核验条件",
                     "implement_department": str((pmv.workflow_spec or {}).get("implement_department") or ""),
+                    "willingness_assisted": is_willingness_assisted,
+                    "willingness_tag": willingness_tag,
                     "_conditions_text": pmv.conditions_text or "",
                     "_target_groups_text": pmv.target_groups_text or "",
                     "_amount_text": amount,
+                    "_survey_supplemented": is_survey_supplemented,
                     "_survey_demoted": is_survey_demoted,
                     "_is_province": is_prov,
                     "_priority_tier": priority_tier,
@@ -1869,7 +1918,7 @@ async def evaluate_family_recommendations(
     if not defer_rerank_cleanup:
         # 最终输出清理：除折叠版本用到的排序键外，还要清掉重排/条款核验/规则判定等内部痕迹
         _FINAL_CLEAN_KEYS = _INTERNAL_ROW_KEYS + (
-            "_rerank_score", "_rerank_applied",
+            "_rerank_score", "_rerank_applied", "_survey_supplemented",
             "_needs_clause_review", "_semantic_intent_hit", "_review_reason", "_default_question",
             "_rule_verdict", "_rule_approved", "_region_verdict",
         )
@@ -1877,12 +1926,13 @@ async def evaluate_family_recommendations(
             _strip_internal_keys(item, _FINAL_CLEAN_KEYS)
 
     if survey_active and survey_profile:
+        surviving_willingness = sum(1 for it in items_dto if it.get("willingness_assisted"))
         logger.info(
             "matching.survey_applied members=%d household_score=%.1f level=%s supplemented=%d demoted=%d",
             len(survey_profile.get("member_surveys") or []),
             float(survey_profile.get("household_total_score") or 0.0),
             survey_profile.get("household_willingness_level") or "-",
-            sum(supplement_counts.values()),
+            surviving_willingness,
             demoted_count,
         )
     if is_aid_target_household:
@@ -2248,11 +2298,14 @@ async def run_batch_recommendations(
                         seq=len(recommendation_table) + 1,
                         family_id=fam.family_id,
                         category=row.get("category_primary") or UNCLASSIFIED_LABEL,
+                        category_secondary=row.get("category_secondary"),
+                        category_tertiary=row.get("category_tertiary"),
                         measure_id=row["measure_id"],
                         policy_version_id=row.get("policy_version_id"),
                         rule_version_id=row.get("rule_version_id"),
                         beneficiaries=row.get("beneficiaries", []),
                         measure_title=row["measure_title"],
+                        short_summary=row.get("short_summary") or "",
                         region_text=row.get("region_text") or "",
                         amount_display=row.get("amount_display") or "",
                         policy_attribute=row.get("policy_attribute") or "",
@@ -2262,8 +2315,16 @@ async def run_batch_recommendations(
                             (reason for reason in (row.get("matched_reasons") or []) if "属地符合" not in reason),
                             (row.get("matched_reasons") or [""])[0],
                         ),
+                        matched_reasons=list(row.get("matched_reasons") or []),
                         missing_fields=list(row.get("missing_fields") or []),
                         implement_department=row.get("implement_department") or "",
+                        semantic_reason=row.get("semantic_reason"),
+                        fit_verdict=row.get("fit_verdict"),
+                        fit_note=row.get("fit_note"),
+                        willingness_assisted=bool(row.get("willingness_assisted")),
+                        willingness_tag=row.get("willingness_tag"),
+                        source_documents=list(row.get("source_documents") or []),
+                        source_ref_ids=list(row.get("source_ref_ids") or []),
                     ))
                 except Exception as exc:  # 单行构造失败：记录后跳过该行
                     logger.warning(
@@ -2402,6 +2463,16 @@ async def run_batch_recommendations(
                 "exclusion_counts": eval_trace.get("exclusion_counts") or {},
                 "stage_timings_ms": stage_timings,
             }
+            _public_household_facts = {
+                k: v for k, v in (rec["attr_group"].get("household_facts") or {}).items()
+                if not str(k).startswith("_")
+            }
+            _survey_prof = _public_household_facts.get("survey_profile")
+            _aux_insights = list(
+                _public_household_facts.get("auxiliary_insights")
+                or ((extracted_facts.get("retrieval_clues") or {}).get("auxiliary_insights") if isinstance(extracted_facts.get("retrieval_clues"), dict) else [])
+                or []
+            )
             res_obj = BatchFamilyRecommendationResult(
                 family_id=fam.family_id,
                 family_display_name=fam.family_name or fam.family_id,
@@ -2409,6 +2480,9 @@ async def run_batch_recommendations(
                 status_label="OK",
                 message="已完成该户智能帮扶计划匹配",
                 extracted_facts_summary=extracted_facts.get("summary_text", ""),
+                household_facts=_public_household_facts,
+                survey_profile=_survey_prof if isinstance(_survey_prof, dict) else None,
+                auxiliary_insights=_aux_insights,
                 attribution=attribution_text,
                 policy_count=len(eval_out["items"]),
                 items=eval_out["items"],

@@ -24,7 +24,7 @@ from app.infrastructure.models.scheduler import ExecutionBudget, ModelCallResult
 logger = logging.getLogger(__name__)
 
 # 家庭深度理解结果缓存：提示词或契约变更时必须递增版本号使旧缓存自动失效
-EXTRACT_PROMPT_VERSION = 3
+EXTRACT_PROMPT_VERSION = 4
 _EXTRACT_CACHE = TTLCache(max_entries=128, ttl_sec=900.0)
 
 _OTHER_AMBIGUITY_CUES_RE = re.compile(
@@ -75,18 +75,19 @@ _VALID_PENSION_SCHEMES = {
     "城乡居民养老",
 }
 
-LLM_EXTRACT_SYSTEM_PROMPT = """你是江西省智能帮扶系统的「家庭档案深度理解与需求分析助手」。
-请精读家庭原文（含自主应对能力备注与末尾补充说明），提炼核心户情画像、成员关键困难与帮扶需求，严格遵守：
-1. 只提取原文明确事实，严格核对每人的姓名与称谓，绝不张冠李戴或编造；evidence 控制在12字以内。
+LLM_EXTRACT_SYSTEM_PROMPT = """你是江西省智能帮扶系统的「家庭档案深度理解与需求分析助手」，同时负责甄别全部外部辅助数据与农户发展意愿问卷。
+请精读全部传入信息（含<家庭原文>、<辅助与部门数据>及<农户发展意愿问卷（未来发展辅助）>），全面理解并甄别各类数据，绝不把医保/部门数据或发展意愿问卷当作无用信息忽略，严格遵守：
+1. 只提取原文与辅助数据中的明确事实，严格核对每人的姓名与称谓，绝不张冠李戴或编造；evidence 控制在12字以内。
 2. 严禁把“或”（如“享受低保或特困”）、“疑似/打算/想了解/能否”写入 confirmed_identities，必须放 ambiguous_identities；若原文已写明“转移性收入0元/低保金0元/未享受低保或特困”或完整档案未提低保/特困，严禁将低保/特困放入 ambiguous_identities。
 3. 若末段近况写明某成员突发重病瘫痪卧床/丧失劳动能力，必须在 members 中用最新 labor_capacity("丧失劳动力,无劳动力") 与 health_tags 更新该成员。
-4. 必须输出 household_portrait（≤45字一句话总结：人数+谁患病/残疾/在读+劳动力与收支/自主应对能力）。
-5. 仅当原文明确出现帮扶诉求或考证/公益岗/贷款/创业/农机/筛查线索时，输出 intent_signals（仅限：SKILL_ASSESSMENT、SKILL_TRAINING、PUBLIC_JOB、MIGRANT_TRANSPORT、IN_PROV_TRANSPORT、FINANCE_LOAN、ENTREPRENEURSHIP、AGRI_EQUIPMENT、JOB_SEEKING、HEALTH_SCREENING）与 resolved_needs([{need_category,problem,willingness,member,query,evidence}])。
-6. 仅当原文明确写明“原单位为机关/事业/国企/集体企业、退休职工/退休金、职工养老金、缴纳职工养老保险”时才输出 pension_scheme_advisories；严禁凭金额高低或“养老金或离退休金”字段名推断。
-7. 【严格稀疏单行JSON】严禁输出任何值为 false、null、""、[] 的键！members 只写有患病/残疾/在读/丧失劳动/考证或信息需补正的成员（健康普通成员不要写入 members），每名成员只写非空关键字段（如 role_name, diagnosis, health_tags, labor_capacity, education_stages, work_location, first_skill_assessment, evidence）。严禁 Markdown 代码块与换行。
+4. 【辅助数据甄别与医保识别】若传入<辅助与部门数据>或原文含部门明细（如医保参保/报销记录、民政/教育/残联/农业信息），必须甄别其信息类型并将核心结论写入 auxiliary_insights（字符串数组，每项≤28字，如["医保数据：张三参加城镇职工医保，李四参加城乡居民医保"]）；严禁在未传入<农户发展意愿问卷（未来发展辅助）>时编造“发展意愿问卷：...”条目；对明确写明居民医保/职工医保/未参保的成员，必须在 members 中填写 resident_medicare / employee_medicare / medicare_enrolled（居民医保与职工医保互斥，未明确时勿臆测）。
+5. 【未来发展意愿识别】<农户发展意愿问卷（未来发展辅助）>及自由文本中的发展诉求属于面向未来的辅助信息：严禁将未来计划混入当前致贫原因或客观患病/身份事实，而应提炼为 intent_signals（仅限：SKILL_ASSESSMENT、SKILL_TRAINING、PUBLIC_JOB、MIGRANT_TRANSPORT、IN_PROV_TRANSPORT、FINANCE_LOAN、ENTREPRENEURSHIP、AGRI_EQUIPMENT、JOB_SEEKING、HEALTH_SCREENING）、resolved_needs([{need_category,problem,willingness,member,query,evidence}]，未来意愿的 willingness 写"FUTURE") 与 future_willingness_hints（简短中文列表），用于后期辅助推荐未来发展帮扶政策。
+6. 必须输出 household_portrait（≤48字一句话总结：人数+谁患病/残疾/在读+劳动力与收支/自主应对能力+关键医保或发展意愿线索）。
+7. 仅当原文明确写明“原单位为机关/事业/国企/集体企业、退休职工/退休金、职工养老金、缴纳职工养老保险”时才输出 pension_scheme_advisories；严禁凭金额高低或“养老金或离退休金”字段名推断。
+8. 【严格稀疏单行JSON】严禁输出任何值为 false、null、""、[] 的键（明确未参保 medicare_enrolled:false 除外）；members 只写有患病/残疾/在读/丧失劳动/明确医保类型/考证或信息需补正的成员，每名成员只写非空关键字段（如 role_name, diagnosis, health_tags, labor_capacity, education_stages, work_location, resident_medicare, employee_medicare, medicare_enrolled, first_skill_assessment, evidence）。严禁 Markdown 代码块与换行。
 
 输出示例：
-{"household_portrait":"3人户，配偶李某58岁患大病无劳动力，医疗支出2.5万元，户主与之子外出务工年收12.5万元有自主应对能力","poverty_causes":["因病"],"has_medical_need":true,"members":[{"role_name":"李某（配偶）","diagnosis":"恶性肿瘤","health_tags":["患有大病"],"labor_capacity":"丧失劳动力,无劳动力","evidence":"患大病无劳动力"}]}"""
+{"household_portrait":"3人户，配偶李某58岁患大病参居民医保，户主参职工医保并有意愿种植油茶","poverty_causes":["因病"],"has_medical_need":true,"auxiliary_insights":["医保数据：户主参加城镇职工医保、配偶参加城乡居民医保","发展意愿问卷：户主计划发展油茶种植"],"future_willingness_hints":["计划种植油茶"],"members":[{"role_name":"李某（配偶）","diagnosis":"恶性肿瘤","health_tags":["患有大病"],"resident_medicare":true,"labor_capacity":"丧失劳动力,无劳动力","evidence":"患大病参居民医保"}]}"""
 
 
 def _infer_deterministic_intent_signals(raw_text: str) -> list[str]:
@@ -259,7 +260,111 @@ def detect_structured_text_conflicts(
 _EXTRA_NARRATIVE_SECTION_RE = re.compile(
     r"(?:^|\n)\s*(?:[五六七八九十]+、|[^。\n]{0,4}(?:补充说明|入户核查|纳入建议|末尾补充|近况|备注)[：:])"
 )
+_AUXILIARY_DATA_CUE_RE = re.compile(
+    r"(?:医保(?:数据|明细|记录|信息|参保|类型|缴费|报销)|城乡居民(?:基本)?医疗保险|城镇职工(?:基本)?医疗保险|居民医保|职工医保|"
+    r"部门(?:推送|共享|辅助|回流)|民政(?:数据|信息)|教育(?:数据|资助)|残联(?:数据|信息)|卫健(?:数据|信息)|人社(?:数据|信息)|农业(?:数据|信息)|辅助信息|扩展数据)"
+)
 _SECTION1_MEMBER_COUNT_RE = re.compile(r"一、家庭基本情况[^\n]*\n[^\n]*?[，,]\s*(\d+)\s*人")
+
+
+def _extract_model_extra(obj: Any) -> dict[str, Any]:
+    """安全提取 Pydantic 模型上通过 extra='allow' 透传的附加辅助字段，避免忽略外部系统补充数据。"""
+    if obj is None:
+        return {}
+    extra = getattr(obj, "model_extra", None)
+    if not isinstance(extra, dict) or not extra:
+        return {}
+    out: dict[str, Any] = {}
+    for k, v in extra.items():
+        if str(k).startswith("_") or v is None or v == "" or v == [] or v == {}:
+            continue
+        out[str(k)] = v
+    return out
+
+
+def format_auxiliary_and_survey_context(
+    *,
+    raw_text: str = "",
+    structured_fam: Any = None,
+    auxiliary_data: Optional[dict[str, Any]] = None,
+    surveys: Any = None,
+    family_resources: Any = None,
+) -> tuple[str, str]:
+    """将结构化辅助数据、外部扩展字段与农户发展意愿问卷格式化为清晰文本，供大模型统一甄别理解。"""
+    aux_parts: list[str] = []
+    merged_aux: dict[str, Any] = {}
+    fam_aux = getattr(structured_fam, "auxiliary_data", None) if structured_fam is not None else None
+    if isinstance(fam_aux, dict):
+        merged_aux.update({k: v for k, v in fam_aux.items() if v not in (None, "", [], {})})
+    if isinstance(auxiliary_data, dict):
+        merged_aux.update({k: v for k, v in auxiliary_data.items() if v not in (None, "", [], {})})
+    extra_fields = _extract_model_extra(structured_fam)
+    for ek, ev in extra_fields.items():
+        merged_aux.setdefault(ek, ev)
+
+    if merged_aux:
+        for k, v in merged_aux.items():
+            if isinstance(v, (dict, list)):
+                val_str = json.dumps(v, ensure_ascii=False)
+            else:
+                val_str = str(v)
+            val_str = val_str.strip()
+            if val_str:
+                # 将中文分号拆分为独立行，防止不同成员的辅助信息（如各人医保险种）在同一行被误串人
+                sub_lines = [s.strip() for s in re.split(r"[；;]+", val_str[:600]) if s.strip()]
+                if len(sub_lines) > 1:
+                    aux_parts.append(f"{k}：")
+                    aux_parts.extend(sub_lines)
+                else:
+                    aux_parts.append(f"{k}：{val_str[:600]}")
+
+    _, inline_survey = SurveyInterpreter.split_archive_and_survey(raw_text or "")
+    survey_parts: list[str] = []
+    if inline_survey and inline_survey.strip():
+        survey_parts.append(inline_survey.strip())
+
+    struct_surveys = surveys if surveys is not None else (getattr(structured_fam, "surveys", None) if structured_fam is not None else None)
+    if struct_surveys and not survey_parts:
+        for sv in struct_surveys:
+            if isinstance(sv, dict):
+                m_name = sv.get("member_name") or "家庭成员"
+                qa_pairs = sv.get("qa_pairs") or []
+                sv_raw = sv.get("raw_text") or ""
+                structured_bits = [
+                    f"{k}={sv.get(k)}"
+                    for k in ("q1_income_way", "q2_farming_type", "q3_plant_types", "q4_breed_types", "q5_loan_intent", "q6_work_location", "q7_skill_intent", "q7_skill_types", "q8_public_job_intent")
+                    if sv.get(k) not in (None, "", [])
+                ]
+            else:
+                m_name = getattr(sv, "member_name", None) or "家庭成员"
+                qa_pairs = getattr(sv, "qa_pairs", None) or []
+                sv_raw = getattr(sv, "raw_text", None) or ""
+                structured_bits = [
+                    f"{k}={getattr(sv, k, None)}"
+                    for k in ("q1_income_way", "q2_farming_type", "q3_plant_types", "q4_breed_types", "q5_loan_intent", "q6_work_location", "q7_skill_intent", "q7_skill_types", "q8_public_job_intent")
+                    if getattr(sv, k, None) not in (None, "", [])
+                ]
+            lines_sv: list[str] = []
+            for qa in qa_pairs:
+                q_t = qa.get("question") if isinstance(qa, dict) else getattr(qa, "question", "")
+                a_t = qa.get("answer") if isinstance(qa, dict) else getattr(qa, "answer", "")
+                if q_t or a_t:
+                    lines_sv.append(f"问：{q_t} 答：{a_t}")
+            if structured_bits and not lines_sv:
+                lines_sv.append("；".join(structured_bits))
+            if sv_raw:
+                lines_sv.append(str(sv_raw).strip())
+            if lines_sv:
+                survey_parts.append(f"{m_name}：" + " ｜ ".join(lines_sv))
+
+    res_obj = family_resources if family_resources is not None else (getattr(structured_fam, "family_resources", None) if structured_fam is not None else None)
+    if res_obj:
+        res_dict = res_obj.model_dump(exclude_none=True) if hasattr(res_obj, "model_dump") else (res_obj if isinstance(res_obj, dict) else {})
+        res_clean = {k: v for k, v in res_dict.items() if v not in (None, "", [], {})}
+        if res_clean:
+            survey_parts.append("家庭资源情况：" + json.dumps(res_clean, ensure_ascii=False))
+
+    return "\n".join(aux_parts).strip(), "\n".join(survey_parts).strip()
 
 
 def _is_standard_structured_export(
@@ -314,11 +419,15 @@ def needs_llm_fact_extraction(
     rule_extracted: Optional[dict[str, Any]] = None,
     rule_admitted: Optional[dict[str, Any]] = None,
     conflicts: Optional[list[dict[str, str]]] = None,
+    auxiliary_text: str = "",
+    surveys: Any = None,
+    family_resources: Any = None,
+    is_chat: bool = False,
 ) -> tuple[bool, list[str]]:
     """
-    模型主导的家庭信息理解调度判断：
-    - 只要存在实质自由叙述文本（自然语言描述、第5节/补充尾注、歧义或矛盾），默认进入主模型理解；
-    - 只有关键字段齐全、无冲突无歧义、且严格属于纯结构化名单或标准四段式模板导出的记录才走快速通道（STRUCTURED_FAST_TRACK）。
+    模型主导的家庭信息与辅助数据理解调度判断：
+    - 对话模式（is_chat）、含辅助/部门数据（医保明细等）、含农户发展意愿问卷、或存在实质自由叙述文本时，一律进入大模型抽取、理解与甄别；
+    - 仅当严格属于纯结构化短模板且无问卷、无辅助数据、无冲突歧义时，保留快速通道兼容（STRICT_LLM_EXTRACT_ALL=True 时全量进模型）。
 
     返回 (是否需要调用模型, 触发原因列表)。
     """
@@ -326,17 +435,30 @@ def needs_llm_fact_extraction(
         return False, ["LLM_EXTRACT_DISABLED"]
 
     text = (raw_text or "").strip()
+    aux_inline, survey_inline = format_auxiliary_and_survey_context(
+        raw_text=text,
+        structured_fam=structured_fam,
+        surveys=surveys,
+        family_resources=family_resources,
+    )
+    eff_aux = "\n".join(p for p in ((auxiliary_text or "").strip(), aux_inline) if p).strip()
     reasons: list[str] = []
     if conflicts:
         reasons.append("STRUCTURED_TEXT_CONFLICT")
+    if is_chat and (len(re.findall(r"[\u4e00-\u9fff]", text)) >= 4 or eff_aux or survey_inline):
+        reasons.append("CONVERSATION_MODE")
+    if eff_aux or _AUXILIARY_DATA_CUE_RE.search(text):
+        reasons.append("AUXILIARY_DATA_PRESENT")
+    if survey_inline:
+        reasons.append("SURVEY_WILLINGNESS_PRESENT")
 
     if not text:
-        # 无原文时不做模型调用，仅凭结构化冲突决定是否需要人工介入
+        # 无原文时若带辅助数据、问卷或冲突，依然交给模型统一抽取与甄别
         return (bool(reasons), reasons or ["STRUCTURED_FAST_TRACK"])
 
-    # 无实质中文内容（如整段占位符/乱码/纯英文符号）时不必调用模型：
-    # 这类输入无法抽出任何家庭事实，调用只会白等一次 10~15 秒的超时。
-    if len(re.findall(r"[\u4e00-\u9fff]", text)) < 4:
+    # 无实质中文内容且无辅助/问卷数据时不必调用模型：
+    # 这类输入无法抽出任何家庭事实，调用只会白等一次超时。
+    if len(re.findall(r"[\u4e00-\u9fff]", text)) < 4 and not eff_aux and not survey_inline:
         return False, ["NO_MEANINGFUL_TEXT"]
 
     if _OTHER_AMBIGUITY_CUES_RE.search(text):
@@ -502,8 +624,10 @@ def _build_extract_messages(
     *,
     segment_index: int = 1,
     segment_total: int = 1,
+    auxiliary_text: str = "",
+    survey_text: str = "",
 ) -> list[dict[str, str]]:
-    """构造抽取用的 system+user 消息；多段时在标签中标明段序号，并附结构化字段摘要作参照。"""
+    """构造抽取用的 system+user 消息；保留家庭原文、辅助/部门数据与农户发展意愿问卷三段完整上下文。"""
     seg_tag = (
         f"<家庭原文 第{segment_index}/{segment_total}段>"
         if segment_total > 1
@@ -511,6 +635,10 @@ def _build_extract_messages(
     )
     end_tag = "</家庭原文>"
     parts = [seg_tag, segment_text, end_tag]
+    if auxiliary_text and segment_index == 1:
+        parts.extend(["", "<辅助与部门数据>", auxiliary_text[:2000], "</辅助与部门数据>"])
+    if survey_text and segment_index == 1:
+        parts.extend(["", "<农户发展意愿问卷（未来发展辅助）>", survey_text[:1800], "</农户发展意愿问卷（未来发展辅助）>"])
     if structured_fam is not None:
         summary = {
             k: v for k, v in {
@@ -554,10 +682,13 @@ def _merge_segment_llm_payloads(payloads: list[dict[str, Any]]) -> dict[str, Any
         "has_housing_need": False,
         "has_water_need": False,
         "has_industry_need": False,
+        "auxiliary_insights": [],
+        "future_willingness_hints": [],
         "uncertain_needs": [],
         "intent_signals": [],
         "resolved_needs": [],
         "already_received_benefits": [],
+        "pension_scheme_advisories": [],
         "conflicts": [],
         "missing_hints": [],
         "evidence": {},
@@ -580,6 +711,8 @@ def _merge_segment_llm_payloads(payloads: list[dict[str, Any]]) -> dict[str, Any
             "ambiguous_identities",
             "poverty_causes",
             "health_tags",
+            "auxiliary_insights",
+            "future_willingness_hints",
             "uncertain_needs",
             "intent_signals",
             "already_received_benefits",
@@ -596,6 +729,10 @@ def _merge_segment_llm_payloads(payloads: list[dict[str, Any]]) -> dict[str, Any
         for rn in p.get("resolved_needs") or []:
             if isinstance(rn, dict) and (rn.get("problem") or rn.get("query")):
                 merged["resolved_needs"].append(rn)
+
+        for adv in p.get("pension_scheme_advisories") or []:
+            if isinstance(adv, dict) and adv not in merged["pension_scheme_advisories"]:
+                merged["pension_scheme_advisories"].append(adv)
 
         for conf in p.get("conflicts") or []:
             if isinstance(conf, dict) and conf.get("detail"):
@@ -646,34 +783,47 @@ async def run_llm_fact_extraction(
     profiles: Optional[dict[str, Any]] = None,
     budget: Optional[ExecutionBudget] = None,
     trigger_reasons: Optional[list[str]] = None,
+    auxiliary_text: str = "",
+    survey_text: str = "",
 ) -> tuple[Optional[dict[str, Any]], ModelCallResult]:
-    """Call Chat model to extract household/member facts, segmenting long materials so tail facts are never truncated.
+    """Call Chat model to extract household/member facts, auxiliary data insights, and future willingness clues.
 
-    中文说明：先压缩再分段调用模型，返回 (合并后的事实字典或 None, 模型调用结果)；无有效段时直接跳过。
+    中文说明：先压缩家庭档案并保留辅助数据与农户发展意愿问卷段落，再分段调用模型，返回 (合并后的事实字典或 None, 模型调用结果)。
     """
-    # 中文说明：长材料先压缩再分段，逐段调用模型，最后合并为一份完整事实；无有效段时返回空结果供上层降级。
+    # 中文说明：长材料先压缩再分段，并完整附带辅助数据（医保/部门数据）与发展意愿问卷，保证不丢弃任何传入信息。
     relevant = condense_relevant_material(raw_text)
+    aux_auto, survey_auto = format_auxiliary_and_survey_context(
+        raw_text=raw_text,
+        structured_fam=structured_fam,
+    )
+    eff_aux = "\n".join(p for p in ((auxiliary_text or "").strip(), aux_auto) if p).strip()
+    eff_survey = (survey_text or "").strip() or survey_auto
     segments = split_material_into_segments(relevant, max_segment_chars=1600)
+    if not segments and (eff_aux or eff_survey):
+        # 即使未传传统家庭档案正文，仅传了辅助数据或意愿问卷也必须交由大模型甄别理解
+        segments = ["（以附带的辅助数据与农户发展意愿问卷为准）"]
     if not segments:
         return None, ModelCallResult(None, "SKIPPED_EMPTY", 0.0)
 
-    # 查进程内抽取缓存：同户同一份压缩原文不重复调用大模型（仅在非强制跳过时命中）
+    # 查进程内抽取缓存：同户同一份压缩原文+辅助数据+问卷不重复调用大模型
     struct_sig = (
         f"{getattr(structured_fam, 'region', '')}|{getattr(structured_fam, 'household_size', '')}|"
         f"{len(getattr(structured_fam, 'members', None) or [])}"
         if structured_fam is not None else ""
     )
-    cache_key = hashlib.md5(f"{EXTRACT_PROMPT_VERSION}|{relevant}|{struct_sig}".encode("utf-8")).hexdigest()
+    cache_key = hashlib.md5(
+        f"{EXTRACT_PROMPT_VERSION}|{relevant}|{eff_aux}|{eff_survey}|{struct_sig}".encode("utf-8")
+    ).hexdigest()
     cached_payload = _EXTRACT_CACHE.get(cache_key)
     if cached_payload is not None:
         return dict(cached_payload), ModelCallResult(dict(cached_payload), "CACHE_HIT", 0.0)
 
     is_hard_case = bool(
         len(segments) > 1
-        or (trigger_reasons and any(r in ("STRUCTURED_TEXT_CONFLICT", "AMBIGUITY_IN_TEXT", "LONG_ARCHIVE_SEGMENTED") for r in trigger_reasons))
-        or len(relevant) >= int(settings.CHAT_HARD_CASE_MIN_CHARS)
+        or (trigger_reasons and any(r in ("STRUCTURED_TEXT_CONFLICT", "AMBIGUITY_IN_TEXT", "LONG_ARCHIVE_SEGMENTED", "AUXILIARY_DATA_PRESENT") for r in trigger_reasons))
+        or (len(relevant) + len(eff_aux) + len(eff_survey)) >= int(settings.CHAT_HARD_CASE_MIN_CHARS)
     )
-    # 疑难档案放宽超时，避免多段或长文本被过早中断
+    # 疑难档案或附带辅助/问卷数据时放宽超时，避免被过早中断
     timeout_sec = float(
         settings.CHAT_HARD_CASE_TIMEOUT_SEC if is_hard_case else settings.CHAT_EXTRACT_TIMEOUT_SEC
     )
@@ -682,8 +832,8 @@ async def run_llm_fact_extraction(
     total_latency_ms = 0.0
     last_res: Optional[ModelCallResult] = None
 
-    # 常规单段档案控制输出 token 上限（480），稀疏模式下实际产出约 120~240 tokens（~0.6s），留足余量杜绝 JSON 截断
-    seg_max_tokens = 480 if (len(segments) == 1 and len(relevant) < 1400) else 640
+    # 常规单段档案控制输出 token 上限（560），含辅助/问卷或长段时放宽到 720，留足余量杜绝 JSON 截断
+    seg_max_tokens = 560 if (len(segments) == 1 and len(relevant) < 1400 and not eff_aux and not eff_survey) else 720
 
     for idx, seg_text in enumerate(segments, start=1):
         messages = _build_extract_messages(
@@ -691,6 +841,8 @@ async def run_llm_fact_extraction(
             structured_fam,
             segment_index=idx,
             segment_total=len(segments),
+            auxiliary_text=eff_aux,
+            survey_text=eff_survey,
         )
         res = await ModelScheduler.call_chat(
             db,
@@ -805,11 +957,40 @@ def merge_llm_facts_safely(
                 if ident not in extracted_facts.setdefault("identities", []):
                     extracted_facts["identities"].append(ident)
 
-    # 0. 保存模型生成的精炼家庭核心画像（透传给对症判断、归因与展示摘要）
+    # 0. 保存模型生成的精炼家庭核心画像与辅助数据甄别结论（透传给对症判断、归因与完整响应）
     portrait = str(llm_payload.get("household_portrait") or "").strip()
     if portrait:
-        eligibility_facts["household_portrait"] = portrait[:80]
-        extracted_facts["household_portrait"] = portrait[:80]
+        eligibility_facts["household_portrait"] = portrait[:100]
+        extracted_facts["household_portrait"] = portrait[:100]
+
+    has_real_survey = bool(
+        (isinstance(eligibility_facts.get("survey_profile"), dict) and eligibility_facts["survey_profile"].get("has_survey"))
+        or re.search(r"发展意愿(?:调研)?问卷|农户发展意愿", raw_text or "")
+    )
+    raw_aux_ins = [
+        str(ins or "").strip()
+        for ins in (llm_payload.get("auxiliary_insights") or [])
+        if str(ins or "").strip()
+        and (has_real_survey or not str(ins or "").strip().startswith(("发展意愿问卷", "意愿问卷")))
+    ]
+    if raw_aux_ins:
+        aux_insights_out = eligibility_facts.setdefault("auxiliary_insights", [])
+        clue_aux_out = clues.setdefault("auxiliary_insights", [])
+        for ins_s in raw_aux_ins:
+            if ins_s[:80] not in aux_insights_out:
+                aux_insights_out.append(ins_s[:80])
+            if ins_s[:80] not in clue_aux_out:
+                clue_aux_out.append(ins_s[:80])
+        extracted_facts["auxiliary_insights"] = list(aux_insights_out)
+
+    raw_future_hints = [str(fh or "").strip() for fh in (llm_payload.get("future_willingness_hints") or []) if str(fh or "").strip()]
+    if raw_future_hints:
+        future_hints = clues.setdefault("future_willingness_hints", [])
+        for fh_s in raw_future_hints:
+            if fh_s[:60] not in future_hints:
+                future_hints.append(fh_s[:60])
+                if fh_s[:40] not in clues["query_terms"]:
+                    clues["query_terms"].append(fh_s[:40])
 
     # 4. Poverty causes / health / needs / resolved_needs / intent_signals
     # 模型产出的致贫原因先按官方 10 项口径归一，原文直接出现或有客观事实锚点即采纳
@@ -888,7 +1069,7 @@ def merge_llm_facts_safely(
         resolved_needs.append({
             "need_category": cat,
             "problem": prob,
-            "willingness": willingness if willingness in ("EXPLICIT", "IMPLICIT", "UNCERTAIN") else "EXPLICIT",
+            "willingness": willingness if willingness in ("EXPLICIT", "IMPLICIT", "UNCERTAIN", "FUTURE") else "EXPLICIT",
             "member": str(rn.get("member") or "整户").strip(),
             "query": q_str,
             "evidence": str(rn.get("evidence") or "").strip(),
@@ -1048,6 +1229,9 @@ def merge_llm_facts_safely(
                             extracted_facts["has_medical_need"] = True
             for bkey in (
                 "disability_certified",
+                "medicare_enrolled",
+                "resident_medicare",
+                "employee_medicare",
                 "pension_insurance_enrolled",
                 "confirmed_out_of_province_work",
                 "first_skill_assessment",
@@ -1056,6 +1240,26 @@ def merge_llm_facts_safely(
             ):
                 if target.get(bkey) is None and isinstance(lm.get(bkey), bool):
                     target[bkey] = lm[bkey]
+            # 兼容模型以字符串形式返回医保险种（如 medicare_type="居民医保" / "职工医保"）
+            lm_med_type = str(lm.get("medicare_type") or lm.get("medicare") or "").strip()
+            if lm_med_type:
+                if "职工" in lm_med_type and target.get("employee_medicare") is None:
+                    target["employee_medicare"] = True
+                    target.setdefault("medicare_enrolled", True)
+                elif "居民" in lm_med_type and target.get("resident_medicare") is None:
+                    target["resident_medicare"] = True
+                    target.setdefault("medicare_enrolled", True)
+                elif any(k in lm_med_type for k in ("未参保", "无医保")) and target.get("medicare_enrolled") is None:
+                    target["medicare_enrolled"] = False
+            if target.get("resident_medicare") is True or target.get("employee_medicare") is True:
+                target.setdefault("medicare_enrolled", True)
+            # 居民医保与职工医保通常互斥：若模型明确仅指出其一且另一项被误标，按模型明确结论纠偏
+            if lm.get("resident_medicare") is True and lm.get("employee_medicare") is not True:
+                target["resident_medicare"] = True
+                target["employee_medicare"] = False
+            elif lm.get("employee_medicare") is True and lm.get("resident_medicare") is not True:
+                target["employee_medicare"] = True
+                target["resident_medicare"] = False
             if target.get("disability_level") is None and isinstance(lm.get("disability_level"), (int, str)) and str(lm["disability_level"]).strip():
                 target["disability_level"] = lm["disability_level"]
             if target.get("out_of_province_work_months") is None and isinstance(lm.get("out_of_province_work_months"), (int, float)):
