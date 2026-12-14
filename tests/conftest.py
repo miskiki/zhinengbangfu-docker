@@ -68,3 +68,21 @@ def _default_auth_for_legacy_tests(request: pytest.FixtureRequest):
         app.dependency_overrides.pop(require_batch_caller, None)
         app.dependency_overrides.pop(require_policy_read_caller, None)
         clear_security_caches()
+
+
+@pytest.fixture(autouse=True)
+def _clear_inprocess_llm_caches():
+    """隔离相邻单元测试之间的进程内 LLM TTL 缓存，避免上一用例的替身结果污染下一用例。"""
+    from app.domain.conversation.llm_extractor import _EXTRACT_CACHE
+    from app.domain.matching.attribution import _ATTRIBUTION_CACHE
+    from app.domain.matching.clause_verifier import _CLAUSE_CACHE
+    from app.domain.matching.policy_fit_judge import _FIT_CACHE
+
+    for cache in (_EXTRACT_CACHE, _FIT_CACHE, _CLAUSE_CACHE, _ATTRIBUTION_CACHE):
+        cache.clear()
+    try:
+        yield
+    finally:
+        for cache in (_EXTRACT_CACHE, _FIT_CACHE, _CLAUSE_CACHE, _ATTRIBUTION_CACHE):
+            cache.clear()
+
