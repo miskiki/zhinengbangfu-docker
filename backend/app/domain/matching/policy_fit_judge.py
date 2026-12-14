@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 FIT_VALUES: tuple[str, ...] = ("FIT", "PARTIAL", "MISFIT")
 
 # 提示词语义版本：提示词或判定口径调整时必须 +1，使旧缓存自动失效
-FIT_PROMPT_VERSION = 3
+FIT_PROMPT_VERSION = 4
 
 # 对症判断结果缓存：同一户（事实指纹相同）+ 同一批候选政策可直接复用，
 # 避免用户反复重算/补充信息后再次全量调用模型。容量与 TTL 见 TTLCache 说明。
@@ -101,11 +101,11 @@ FIT_JUDGE_SYSTEM_PROMPT = """你是江西省基层帮扶政策对症研判助手
 - MISFIT：与本户困难无实质关联；或政策面向城镇/特定人群/特定学段/特定产业而本户明显不符；或仅宽泛普惠服务且不能缓解本户困难。
 
 硬性约束：
-1. 只能从给定 candidates 挑选，measure_id 原样返回，绝不虚构；不得仅因金额小判 MISFIT。
+1. 必须对 candidates 中的每一条政策都逐一输出判定（返回条数与输入 candidates 完全一致），measure_id 原样返回，绝不遗漏也不虚构；不得仅因金额小判 MISFIT。
 2. 困难家庭均默认为已认定监测对象（防止返贫致贫对象），严禁要求核实监测对象/脱贫人口/帮扶身份，不得因未显式写明身份而降级或判 MISFIT。
-3. reason 控制在 20 字以内，直说“起什么作用”或“为何不对症”。
-4. 输出紧凑单行合法 JSON（严禁换行缩进与 Markdown 代码块）；matched_members 或 evidence_need 为空时直接省略该键：
-{"judgements":[{"measure_id":"...","fit":"FIT|PARTIAL|MISFIT","reason":"20字内","matched_members":["姓名"],"evidence_need":"缺具体业务条件才写"}]}"""
+3. reason 控制在 16 字以内，直说“起什么作用”或“为何不对症”。
+4. 输出极简紧凑单行合法 JSON（严禁换行缩进与 Markdown 代码块）；仅在 rule_verdict 为 PENDING_FACTS 且确实缺具体业务条件时填写 evidence_need，否则省略：
+{"judgements":[{"measure_id":"...","fit":"FIT|PARTIAL|MISFIT","reason":"16字内"}]}"""
 
 
 def _household_summary(eligibility_facts: dict[str, Any]) -> dict[str, Any]:
@@ -171,25 +171,26 @@ def _household_summary(eligibility_facts: dict[str, Any]) -> dict[str, Any]:
 
 
 def _candidate_summary(item: dict[str, Any]) -> dict[str, Any]:
-    """把候选政策裁剪为对症判断需要的结构（含语义画像）。"""
+    """把候选政策裁剪为高信噪比紧凑结构（含语义画像），减少冗余提示词开销。"""
     profile = item.get("_cause_profile") or {}
-    return {
+    out: dict[str, Any] = {
         "measure_id": item.get("measure_id"),
         "title": item.get("measure_title") or "",
         "category_1": item.get("category_primary") or "",
-        "category_2": item.get("category_secondary") or "",
-        "category_3": item.get("category_tertiary") or "",
-        "profile": {
-            "causes": list(profile.get("causes") or []),
-            "problem_solved": str(profile.get("problem_solved") or "")[:60],
-            "effect": profile.get("effect") or "",
-            "audience_hint": list(profile.get("audience_hint") or [])[:4],
-        } if profile else None,
         "rule_verdict": item.get("eligibility_status") or "",
-        "rule_reasons": [
-            r for r in (item.get("matched_reasons") or []) if "属地符合" not in str(r)
-        ][:3],
     }
+    if item.get("category_2") or item.get("category_secondary"):
+        out["category_2"] = item.get("category_secondary") or item.get("category_2") or ""
+    if profile:
+        out["profile"] = {
+            "causes": list(profile.get("causes") or []),
+            "problem_solved": str(profile.get("problem_solved") or "")[:40],
+            "effect": profile.get("effect") or "",
+        }
+    reasons = [r for r in (item.get("matched_reasons") or []) if "属地符合" not in str(r)][:2]
+    if reasons:
+        out["rule_reasons"] = reasons
+    return out
 
 
 def build_fit_payload(
@@ -473,7 +474,7 @@ async def _judge_chunk(
         messages=build_fit_messages(payload),
         profiles=profiles,
         purpose="fit_judge",
-        max_tokens=1100,
+        max_tokens=960,
         temperature=0.0,
         timeout_sec=max(25.0, float(getattr(settings, "CHAT_FIT_JUDGE_TIMEOUT_SEC", 20.0))),
         budget=budget,

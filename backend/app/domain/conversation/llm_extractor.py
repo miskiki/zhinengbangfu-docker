@@ -971,6 +971,16 @@ def merge_llm_facts_safely(
                 )
             # 称谓不完全一致时按基础称谓或包含关系兜底匹配，避免同一成员被重复建档
             if target is None:
+                # 若档案已完整解析出全部具名户籍成员（如 7 人户已齐 7 名具名成员），
+                # 禁止再把模型输出的合称/未匹配称谓（如“孙子孙女”“儿媳”）追加为幽灵成员，
+                # 否则缺少 is_student/age 的幽灵成员会引发大量“学段待核验”假核验。
+                hh_size = eligibility_facts.get("household_size")
+                if (
+                    hh_size is not None
+                    and len(existing_members) >= int(hh_size)
+                    and all(m.get("person_name") for m in existing_members)
+                ):
+                    continue
                 target = {
                     "member_ref_id": f"P{len(existing_members) + 1:02d}",
                     "role_name": rname,

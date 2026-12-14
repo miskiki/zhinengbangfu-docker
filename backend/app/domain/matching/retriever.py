@@ -34,7 +34,7 @@ from app.domain.matching.heuristics import (
     VECTOR_WEAK_SCORE,
 )
 from app.domain.matching.policy_categories import normalize_category
-from app.domain.matching.policy_taxonomy import compute_benefit_family_key
+from app.domain.matching.policy_taxonomy import classify_policy_role, compute_benefit_family_key
 from app.domain.matching.recommendations import has_substantive_evidence
 from app.domain.matching.rule_engine import DeterministicRuleEngine
 from app.domain.policy.qualification_rules import effective_matching_rule
@@ -359,6 +359,19 @@ class HybridPolicyRetriever:
                     if vr.embedding:
                         vectors_by_chunk_id[vr.chunk_id] = vr.embedding
 
+        # 一次性预加载全库政策语义画像（避免逐户并发查询数据库引发 N+1 与 AsyncSession 争抢）
+        profile_by_ver: dict[str, dict[str, Any]] = {}
+        if version_ids:
+            try:
+                from app.domain.matching.policy_semantics import load_profile_map
+
+                for offset in range(0, len(version_ids), 500):
+                    batch_vids = version_ids[offset:offset + 500]
+                    profile_by_ver.update(await load_profile_map(db, version_ids=batch_vids))
+            except Exception:
+                # 极简测试库可能未建 policy_cause_profile 表，优雅降级为空映射
+                profile_by_ver = {}
+
         # 预先脱离 ORM session 绑定并一次性计算不可变元数据、指纹与 NumPy 单位化矩阵
         reference_date = policy_reference_date()
         precomputed: dict[str, dict[str, Any]] = {}
@@ -405,6 +418,13 @@ class HybridPolicyRetriever:
                 for d in doc_info_by_ver.get(ver_id, [])
                 if d.get("title")
             ]
+            pol_role = classify_policy_role(
+                pm.canonical_name,
+                pmv.target_groups_text or "",
+                pmv.content_text or "",
+            )
+            if pol_role == "ACTIONABLE_HOUSEHOLD":
+                pol_role = rule.get("policy_role") or pol_role
             precomputed[ver_id] = {
                 "qualification_rule": rule,
                 "doc_text": doc_text,
@@ -418,6 +438,8 @@ class HybridPolicyRetriever:
                 "source_ref_ids": list(src_by_ver.get(ver_id, [])),
                 "source_documents": source_documents,
                 "issue_region": issue_reg_by_ver.get(ver_id),
+                "policy_role": pol_role,
+                "norm_category": normalize_category(pm.category_1),
             }
             if policy_is_effective(getattr(pmv, "valid_from", None), getattr(pmv, "valid_to", None), reference_date):
                 effective_rows.append((pmv, pm, prv))
@@ -467,6 +489,7 @@ class HybridPolicyRetriever:
             "indexed_chunks": len(vectors_by_chunk_id),
             "catalog_revision": catalog_revision,
             "precomputed": precomputed,
+            "profile_by_ver": profile_by_ver,
             "online_vec_matrix": online_vec_matrix,
             "online_pos_by_ver": online_pos_by_ver,
             "local_vec_matrix": local_vec_matrix,
@@ -708,9 +731,11 @@ class HybridPolicyRetriever:
         fam_health = set(family_facts.get("health_tags") or [])
         long_query_tokens = [t for t in query_tokens if len(t) >= 2] if enable_keyword else []
 
-        # 批量加载候选政策版本的语义画像，用于检索打分加权（避免 N+1 查询）
+        # 优先直接复用进程快照中的政策语义画像，消除每户重复查库与并发 session 竞争
         _ret_profile_map: dict[str, dict[str, Any]] = {}
-        if db is not None and fam_causes and filtered_rows:
+        if "profile_by_ver" in snap:
+            _ret_profile_map = snap.get("profile_by_ver") or {}
+        elif db is not None and fam_causes and filtered_rows:
             _ret_vids = [pmv.version_id for pmv, _, _ in filtered_rows if getattr(pmv, "version_id", None)]
             if _ret_vids:
                 try:
@@ -754,6 +779,7 @@ class HybridPolicyRetriever:
                 struct_score += 2.0
 
             # 分类匹配必须先归一化再精确比较，避免"教育帮扶"命中"其他教育帮扶"这类模糊误判
+            norm_cat1 = pre["norm_category"] if pre is not None else normalize_category(pm.category_1)
             if normalize_category(pm.category_1) in inferred_categories:
                 struct_score += 3.2
             if pm.category_2 and any(c in pm.category_2 for c in expanded_terms):
@@ -842,6 +868,8 @@ class HybridPolicyRetriever:
                     "doc_text": doc_text,
                     "source_ref_ids": list(src_refs),
                     "source_documents": list(src_docs),
+                    "policy_role": pre["policy_role"] if pre is not None else None,
+                    "norm_category": norm_cat1,
                     "region_verdict": scope_by_version[ver_id],
                     "struct_score": struct_score if enable_rule_direct else 0.0,
                     "kw_score": kw_score,

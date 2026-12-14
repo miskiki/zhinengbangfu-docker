@@ -36,21 +36,19 @@ from app.domain.matching.attribution import (
     generate_attribution,
 )
 from app.domain.matching.clause_verifier import attach_deterministic_dual_evidence, verify_candidates_with_llm
-from app.domain.matching.heuristics import (
-    HIGH_INCOME_MEDICAL_EXCLUSION_YUAN,
-    LOG_SCALE_MAX_WORK,
-    VECTOR_HIT_MIN_SCORE,
-)
+from app.domain.matching.heuristics import LOG_SCALE_MAX_WORK
 from app.domain.matching.pending_audit import audit_pending_rule
 from app.domain.matching.policy_categories import DEVELOPMENT_CATEGORIES, UNCLASSIFIED_LABEL, normalize_category
+from app.domain.matching.policy_guards import (
+    evaluate_policy_business_guards,
+    filter_development_beneficiaries,
+    resolve_household_aid_context,
+)
 from app.infrastructure.models.scheduler import ExecutionBudget, ModelCallResult, ModelScheduler
 from app.domain.matching.recommendations import (
-    DEFAULT_AID_IDENTITIES,
-    assess_household_difficulty,
     classify_policy_result,
     explicit_policy_reference,
     has_substantive_evidence,
-    is_explicitly_excluded_from_aid,
     restricted_lead_audience,
     source_mentions_identity,
 )
@@ -61,7 +59,6 @@ from app.domain.matching.policy_conditions import (
 from app.domain.policy.amounts import format_policy_amount
 from app.domain.matching.policy_taxonomy import (
     assess_household_farming_facts,
-    classify_policy_intent_gate,
     classify_policy_role,
     detect_mutex_group,
     extract_industry_crops,
@@ -1118,35 +1115,14 @@ async def evaluate_family_recommendations(
     单户端到端评估：三路召回 → 确定性资格核验与业务守卫 → 条款证据复核 → 后置重排，返回推荐项、政策线索与流水线追踪。
     """
     t_eval_start = perf_counter()
-    fam_has_difficulty, fam_confirmed_normal = assess_household_difficulty(
-        eligibility_facts, raw_segment
-    )
-    explicitly_excluded = is_explicitly_excluded_from_aid(raw_segment)
-    is_aid_target_household = not fam_confirmed_normal and not explicitly_excluded
     raw_ambiguous = list((search_facts.get("retrieval_clues") or {}).get("ambiguous_identities") or [])
-    ambiguous_identities = (
-        [i for i in raw_ambiguous if i not in DEFAULT_AID_IDENTITIES]
-        if is_aid_target_household
-        else raw_ambiguous
-    )
-    # 系统中待匹配困难家庭默认具备「监测对象(防止返贫致贫对象)」身份，不再重复要求核实监测对象身份
-    admitted_identities = list(dict.fromkeys([
-        *(eligibility_facts.get("identities") or []),
-        *(("监测对象(防止返贫致贫对象)",) if is_aid_target_household else ()),
-    ]))
-    # 把「普通家庭/帮扶对象/排除监测」等判定结果以内部键注入事实，供规则引擎、对症判断与归因统一引用
-    eval_facts = {
-        **eligibility_facts,
-        "identities": admitted_identities,
-        **({"_is_confirmed_normal": True} if fam_confirmed_normal else {}),
-        **({"_is_aid_target_household": True} if is_aid_target_household else {}),
-        **({"_is_excluded_from_monitoring": True} if explicitly_excluded else {}),
-        **({"_ambiguous_identities": ambiguous_identities} if ambiguous_identities else {}),
-    }
-    effective_identities = list(dict.fromkeys([
-        *admitted_identities,
-        *(DEFAULT_AID_IDENTITIES if is_aid_target_household else ()),
-    ]))
+    aid_ctx = resolve_household_aid_context(eligibility_facts, raw_segment, raw_ambiguous)
+    fam_has_difficulty = aid_ctx.has_difficulty
+    fam_confirmed_normal = aid_ctx.is_confirmed_normal
+    is_aid_target_household = aid_ctx.is_aid_target
+    ambiguous_identities = aid_ctx.ambiguous_identities
+    eval_facts = aid_ctx.eval_facts
+    effective_identities = aid_ctx.effective_identities
 
     eff_use_emb = (
         use_online_embedding
@@ -1182,17 +1158,21 @@ async def evaluate_family_recommendations(
         budget=budget,
     )
     retrieval_ms = (perf_counter() - t_ret_start) * 1000
-    # 批量加载政策语义画像（含主候选与同族地区版本，避免逐条查询）；缺失画像的候选不会因此被排除
+    # 优先直接复用快照缓存的政策语义画像（0 次查库）；仅当快照未预加载时按需批量查库
     from app.domain.matching.policy_semantics import PROFILE_REVISION, causes_profiled_for, load_profile_map
 
-    _version_ids_set: list[str] = []
-    for cand in candidates:
-        for _ver in [cand, *(cand.get("regional_versions") or [])]:
-            _vid = getattr(_ver.get("pmv"), "version_id", "")
-            if _vid:
-                _version_ids_set.append(_vid)
-    _version_ids = list(dict.fromkeys(_version_ids_set))
-    _profile_map = await load_profile_map(db, version_ids=_version_ids) if db is not None and _version_ids else {}
+    _snap_profiles = (snapshot or {}).get("profile_by_ver") if isinstance(snapshot, dict) else None
+    if isinstance(_snap_profiles, dict):
+        _profile_map = _snap_profiles
+    else:
+        _version_ids_set: list[str] = []
+        for cand in candidates:
+            for _ver in [cand, *(cand.get("regional_versions") or [])]:
+                _vid = getattr(_ver.get("pmv"), "version_id", "")
+                if _vid:
+                    _version_ids_set.append(_vid)
+        _version_ids = list(dict.fromkeys(_version_ids_set))
+        _profile_map = await load_profile_map(db, version_ids=_version_ids) if db is not None and _version_ids else {}
     for cand in candidates:
         vid = getattr(cand.get("pmv"), "version_id", "")
         cand["_cause_profile"] = _profile_map.get(vid)
@@ -1265,7 +1245,7 @@ async def evaluate_family_recommendations(
             and (c["region_verdict"] == "TRUE" or not eligibility_facts.get("region"))
             for c in candidates
         )
-    # 规则 2/3 的判定只依赖家庭事实，循环外算一次即可（避免逐候选重复计算）
+    # 规则 2/3 硬性判定显式落位在评估主入口（确保审计可见且不可旁路）
     from app.domain.matching.aid_rules import (
         household_has_labor,
         household_is_unemployed,
@@ -1353,15 +1333,17 @@ async def evaluate_family_recommendations(
                     and not preliminary["missing_fields"]):
                 # 既无缺失字段又无法判定，说明规则本身不可执行，直接跳过避免产生无法追问的空线索
                 continue
-            # 过滤非执行类母文件/程序性办法、面向用人单位/经营主体补贴、无实质性帮扶行政条目（如劝返/控辍保学）及脏编号标题
+            # 过滤非执行类母文件/程序性办法、面向用人单位/经营主体补贴、无实质性帮扶行政条目及脏编号标题（优先复用快照预计算结果）
             if not explicit:
-                policy_role = classify_policy_role(
-                    pm.canonical_name,
-                    pmv.target_groups_text or "",
-                    pmv.content_text or "",
-                )
-                if policy_role == "ACTIONABLE_HOUSEHOLD":
-                    policy_role = rule.get("policy_role") or policy_role
+                policy_role = version.get("policy_role")
+                if not policy_role:
+                    policy_role = classify_policy_role(
+                        pm.canonical_name,
+                        pmv.target_groups_text or "",
+                        pmv.content_text or "",
+                    )
+                    if policy_role == "ACTIONABLE_HOUSEHOLD":
+                        policy_role = rule.get("policy_role") or policy_role
                 if policy_role in ("REFERENCE_POLICY", "EMPLOYER_SIDE", "NON_SUBSTANTIVE_ADMIN"):
                     continue
                 if re.match(r"^[\u4e00-\u9fa5]{1,4}\d+$", (pm.canonical_name or "").strip()):
@@ -1479,354 +1461,39 @@ async def evaluate_family_recommendations(
                 identity_in_source=identity_in_source,
                 ambiguous_lead=ambiguous_lead_hit,
             )
-            needs_clause_review = False
-            semantic_intent_hit = False
-            review_reason = ""
-            default_question = ""
-
-            if (
-                bucket in ("items", "policy_leads")
-                and not explicit
-                and not is_survey_supplemented
-            ):
-                if fam_confirmed_normal and not rule.get("screening_measure"):
-                    # 明确的非困难普通家庭（无困难身份、无致贫原因、收入稳定、无突出困难）：
-                    # 若未通过发展意愿问卷增补，也不属于明确点名咨询的政策，则不自动推送专项帮扶
-                    if only_generic_reasons or "倾斜" in (pm.policy_attribute or "") or pm.category_1 in (
-                        "义务教育保障", "其他教育帮扶", "就业帮扶", "金融帮扶", "综合保障", "健康帮扶", "住房安全保障"
-                    ):
-                        continue
-
-                # 行为事实与主观意愿筛查线索（从硬性词表拦截升级为：词表线索 + 主模型意图信号 + 语义相关条款复核）
-                vec_hit = "VECTOR" in (version.get("retrieval_sources") or []) and (version.get("online_vec_score") or 0.0) >= VECTOR_HIT_MIN_SCORE
-                # 技能鉴定类政策极易被「培训」泛词误触发，这里单独识别并按语义线索分流
-                is_skill_assess_policy = (
-                    "技能鉴定" in (pm.canonical_name or "")
-                    or (pm.category_1 == "就业帮扶" and "生活费补贴" in (pm.canonical_name or ""))
-                )
-                if is_skill_assess_policy and not re.search(r"技能|鉴定|证书|培训|职业资格", raw_segment or ""):
-                    if "SKILL_ASSESSMENT" in intent_signals_set or "SKILL_TRAINING" in intent_signals_set:
-                        needs_clause_review = True
-                        semantic_intent_hit = True
-                        review_reason = "SKILL_ASSESSMENT_SEMANTIC_CLUE"
-                        default_question = "请核实该家庭成员是否已通过初次职业技能鉴定并取得职业资格/技能等级证书？"
-                    elif vec_hit and "就业帮扶" in resolved_need_cats:
-                        bucket = "review"
-                        needs_clause_review = True
-                        review_reason = "VECTOR_SKILL_CLUE"
-                        default_question = "请核实该家庭成员是否参加职业技能培训或初次技能鉴定？"
-                    else:
-                        continue
-
-                title_norm = pm.canonical_name or ""
-                is_in_prov_transport = (
-                    any(k in title_norm for k in ("一次性交通补贴（省内）", "区外省内", "县外省内", "省内县外"))
-                    or ("交通补贴" in title_norm and "省内" in title_norm and "省外" not in title_norm)
-                )
-                if is_in_prov_transport:
-                    # 省内县外交通补贴只认「省内县外」务工成员，先收窄受益人再判断是否具备申领人
-                    in_prov_refs = {
-                        m.get("member_ref_id") or m.get("role_name")
-                        for m in (eligibility_facts.get("members") or [])
-                        if m.get("work_location") == "省内县外"
-                    }
-                    out_prov_refs = {
-                        m.get("member_ref_id") or m.get("role_name")
-                        for m in (eligibility_facts.get("members") or [])
-                        if (
-                            m.get("confirmed_out_of_province_work") is True
-                            or (m.get("out_of_province_work_months") or 0) >= 3
-                            or m.get("work_location") == "省外"
-                        )
-                    }
-                    bens = eval_res.get("beneficiaries") or []
-                    if in_prov_refs and bens:
-                        filtered_bens = [b for b in bens if (b.get("member_ref_id") or b.get("role_name")) in in_prov_refs]
-                        if filtered_bens:
-                            eval_res = {**eval_res, "beneficiaries": filtered_bens}
-                            bens = filtered_bens
-                    has_in_prov = bool(in_prov_refs) and (
-                        not bens or any((b.get("member_ref_id") or b.get("role_name")) in in_prov_refs for b in bens)
-                    )
-                    if not has_in_prov:
-                        if in_prov_refs:
-                            continue
-                        explicit_in_prov_text = bool(re.search(r"省内县外|邻县(?:务工|打工)|本省外县", raw_segment or ""))
-                        if "IN_PROV_TRANSPORT" in intent_signals_set and (explicit_in_prov_text or not out_prov_refs):
-                            bucket = "review"
-                            needs_clause_review = True
-                            semantic_intent_hit = True
-                            review_reason = "IN_PROV_TRANSPORT_SEMANTIC_CLUE"
-                            default_question = "请核实外出务工成员是否在江西省内跨县（市、区）稳定务工满3个月？"
-                        else:
-                            continue
-
-                # 省外务工交通补贴：剔除明确“未连续务工满3个月”或省内务工的成员，防止误推给仅务工1-2个月人员
-                if (
-                    ("交通补贴" in title_norm or "外出务工补贴" in title_norm)
-                    and not is_in_prov_transport
-                    and ("省外" in f"{title_norm} {pmv.conditions_text or ''}" or "跨省" in f"{title_norm} {pmv.conditions_text or ''}")
-                ):
-                    valid_out_refs = {
-                        m.get("member_ref_id") or m.get("role_name")
-                        for m in (eligibility_facts.get("members") or [])
-                        if m.get("confirmed_out_of_province_work") is True
-                        and not m.get("uncontinuous_migrant_work")
-                        and (m.get("out_of_province_work_months") is None or m.get("out_of_province_work_months") >= 3)
-                    }
-                    if bucket == "items":
-                        if not valid_out_refs:
-                            continue
-                        if eval_res.get("beneficiaries"):
-                            eval_res = {
-                                **eval_res,
-                                "beneficiaries": [
-                                    b for b in eval_res["beneficiaries"]
-                                    if (b.get("member_ref_id") or b.get("role_name")) in valid_out_refs
-                                ],
-                            }
-                            if not eval_res["beneficiaries"]:
-                                continue
-
-                # 收入与低保门槛合理性守卫（防止高收入/极低刚性支出或明确非低保家庭被误推低保专属/低保边缘政策）
-                try:
-                    _per_cap_num = float(eligibility_facts.get("annual_per_capita_income")) if eligibility_facts.get("annual_per_capita_income") is not None else None
-                except (TypeError, ValueError):
-                    # 人均收入可能是「约两万」等非数字文本，转换失败按未知处理，交由规则引擎继续核验
-                    _per_cap_num = None
-                try:
-                    _rigid_num = float(eligibility_facts.get("rigid_expenses")) if eligibility_facts.get("rigid_expenses") is not None else None
-                except (TypeError, ValueError):
-                    _rigid_num = None
-                if "低保边缘" in title_norm and _per_cap_num is not None and _per_cap_num >= 22000.0:
-                    # 人均收入明显高于低保边缘线时直接排除，避免仅凭属地匹配误推专项救助
-                    continue
-                if "刚性支出型困难" in title_norm and _per_cap_num is not None and _per_cap_num >= 20000.0 and _rigid_num is not None and _rigid_num < 5000.0:
-                    continue
-                cond_compact = (pmv.conditions_text or "").strip()
-                if (
-                    eligibility_facts.get("household_dibao_absent") is True
-                    and "低保对象" not in (eligibility_facts.get("identities") or [])
-                    and re.search(r"低保老人|城乡低保对象|农村低保对象|享受低保", cond_compact)
-                    and not re.search(r"脱贫|监测|防止返贫|特困|孤儿|重度残疾|一般农户", cond_compact)
-                ):
-                    continue
-
-                if bucket == "policy_leads" and "养老保险" in (pm.canonical_name or "") and "代缴" in (pm.canonical_name or ""):
-                    fam_ids_check = set(effective_identities)
-                    fam_stags_check = set(eligibility_facts.get("special_tags") or [])
-                    if not (fam_ids_check & {"低保对象", "特困人员", "脱贫户/脱贫人口", "监测对象(防止返贫致贫对象)", "残疾人"}) and "重度残疾" not in fam_stags_check:
-                        continue
-
-                intent_gate = classify_policy_intent_gate(
-                    pm.canonical_name, pm.category_1, pmv.conditions_text or ""
-                )
-                if intent_gate:
-                    # 意图闸门：政策必须与本户实际生产/就业/就医诉求对齐，否则降级为待复核或直接排除
-                    fam_causes_set = set(eligibility_facts.get("poverty_causes") or [])
-                    fam_ids_set = set(effective_identities)
-                    fam_stags_set = set(eligibility_facts.get("special_tags") or [])
-                    raw_txt = raw_segment or ""
-                    any_out_prov = (
-                        eligibility_facts.get("confirmed_out_of_province_work") is True
-                        or any(m.get("confirmed_out_of_province_work") is True for m in (eligibility_facts.get("members") or []))
-                    )
-
-                    if intent_gate == "AGRI_EQUIPMENT":
-                        if not fam_has_farming and "AGRI_EQUIPMENT" not in intent_signals_set:
-                            continue
-                        if not fam_has_farming:
-                            # 有主模型意图信号但无种养事实：转条款复核并追问，不直接给出结论
-                            needs_clause_review = True
-                            semantic_intent_hit = True
-                            review_reason = "AGRI_EQUIPMENT_SEMANTIC_CLUE"
-                            default_question = "请核实本户是否有农业种养经营及购置农机具的实际需求？"
-                    elif intent_gate == "FINANCE_LOAN":
-                        has_loan_text = bool(re.search(r"贷款|信贷|启动资金|创业资金|借钱", raw_txt))
-                        has_loan_survey = bool(
-                            survey_directives.get("prefer_micro_loan")
-                            or survey_directives.get("prefer_entrepreneurship")
-                        )
-                        has_farming_capital_need = fam_has_farming and ("缺资金" in fam_causes_set or has_loan_text)
-                        # 规则 2：有劳动力且具备种养基础或因产业项目失败的户，允许小额信贷进入后续对症研判
-                        rule2_loan_open = can_develop and not fam_confirmed_normal and (
-                            fam_has_farming or "因产业失败项目" in fam_causes_set
-                        )
-                        if not (has_loan_survey or has_loan_text or has_farming_capital_need or rule2_loan_open):
-                            if "FINANCE_LOAN" in intent_signals_set or (vec_hit and "金融帮扶" in resolved_need_cats):
-                                bucket = "review"
-                                needs_clause_review = True
-                                semantic_intent_hit = "FINANCE_LOAN" in intent_signals_set
-                                review_reason = "FINANCE_LOAN_SEMANTIC_CLUE"
-                                default_question = "请核实本户是否需要申请小额信贷用于发展生产或创业周转？"
-                            else:
-                                if fam_has_difficulty and fam_has_farming and not survey_active:
-                                    willingness_deferred = True
-                                continue
-                    elif intent_gate == "ENTREPRENEURSHIP":
-                        has_ent = bool(survey_directives.get("prefer_entrepreneurship")) or bool(
-                            re.search(r"创业|开店|办厂|自主经营", raw_txt)
-                        )
-                        if not has_ent:
-                            if "ENTREPRENEURSHIP" in intent_signals_set:
-                                bucket = "review"
-                                needs_clause_review = True
-                                semantic_intent_hit = True
-                                review_reason = "ENTREPRENEURSHIP_SEMANTIC_CLUE"
-                                default_question = "请核实家庭成员是否在省内首次创办小微企业或个体工商户并正常经营满1年？"
-                            else:
-                                if fam_has_difficulty and not survey_active:
-                                    willingness_deferred = True
-                                continue
-                    elif intent_gate == "SKILL_TRAINING":
-                        has_skill = bool(survey_directives.get("supplement_skill")) or bool(
-                            re.search(r"学技能|技能培训|职业培训|培训补贴|学一门技术", raw_txt)
-                        )
-                        # 规则 2：有劳动力未就业/就业不稳或非整户无劳动力兜底户，放行免费技能培训类开发式政策
-                        rule2_skill_open = can_develop and not fam_confirmed_normal
-                        if not (has_skill or rule2_skill_open):
-                            if "SKILL_TRAINING" in intent_signals_set or "SKILL_ASSESSMENT" in intent_signals_set:
-                                bucket = "review"
-                                needs_clause_review = True
-                                semantic_intent_hit = True
-                                review_reason = "SKILL_TRAINING_SEMANTIC_CLUE"
-                                default_question = "请核实该家庭成员是否计划参加或已参加政府补贴性职业技能培训？"
-                            else:
-                                if fam_has_difficulty and not survey_active:
-                                    willingness_deferred = True
-                                continue
-                    elif intent_gate == "PUBLIC_JOB":
-                        has_pub = bool(survey_directives.get("supplement_public_job")) or bool(
-                            re.search(r"公益性岗位|公益岗|护林员|保洁员", raw_txt)
-                        )
-                        # 规则 2（含补充说明）：有劳动力未就业或非整户无劳动力兜底户，放行公益性岗位通道
-                        rule2_pub_open = can_develop and not fam_confirmed_normal
-                        if not (has_pub or rule2_pub_open):
-                            if "PUBLIC_JOB" in intent_signals_set or (vec_hit and "公益岗位帮扶" in resolved_need_cats):
-                                bucket = "review"
-                                needs_clause_review = True
-                                semantic_intent_hit = "PUBLIC_JOB" in intent_signals_set
-                                review_reason = "PUBLIC_JOB_SEMANTIC_CLUE"
-                                default_question = "请核实家庭弱/半劳动力成员是否有就近安置乡村公益性岗位（如护林员、保洁员）的意愿？"
-                            else:
-                                if fam_has_difficulty and not survey_active:
-                                    willingness_deferred = True
-                                continue
-                    elif intent_gate == "MIGRANT_TRANSPORT":
-                        # 正则同时排除「未/没/无…省外务工」的否定表述，防止把明确未外出务工的户误判为有务工事实
-                        has_mig = any_out_prov or bool(
-                            re.search(r"(?:在|赴|去)?省外(?:务工|打工)|外出务工|务工交通补贴", raw_txt)
-                            and not re.search(r"(?:未|没|无|尚未).{0,6}(?:省外|外出)(?:务工|打工)", raw_txt)
-                        )
-                        if not has_mig:
-                            if "MIGRANT_TRANSPORT" in intent_signals_set:
-                                bucket = "review"
-                                needs_clause_review = True
-                                semantic_intent_hit = True
-                                review_reason = "MIGRANT_TRANSPORT_SEMANTIC_CLUE"
-                                default_question = "请核实外出务工成员是否在省外稳定务工满规定月数？"
-                            else:
-                                continue
-                    elif intent_gate == "JOB_SEEKING":
-                        has_grad = (
-                            "高校毕业生" in fam_ids_set
-                            or "高校毕业生" in fam_stags_set
-                            or bool(re.search(r"高校毕业生|毕业学年|求职补贴", raw_txt))
-                        )
-                        if not has_grad:
-                            if "JOB_SEEKING" in intent_signals_set:
-                                bucket = "review"
-                                needs_clause_review = True
-                                semantic_intent_hit = True
-                                review_reason = "JOB_SEEKING_SEMANTIC_CLUE"
-                                default_question = "请核实该成员是否为毕业学年内有就业创业意愿的困难高校毕业生？"
-                            else:
-                                continue
-                    elif intent_gate == "HEALTH_SCREENING":
-                        # 免费疾病筛查/癌症筛查/体检：家庭没有人患病且非因病困难、也未提及筛查诉求时，不建议推送
-                        fam_health_set = set(eligibility_facts.get("health_tags") or []) | {
-                            tag
-                            for m in (eligibility_facts.get("members") or [])
-                            for tag in (m.get("health_tags") or [])
-                        }
-                        has_illness_basis = (
-                            "因病" in fam_causes_set
-                            or bool(fam_health_set & {"患有大病", "慢性病", "大病", "重病"})
-                            or "HEALTH_SCREENING" in intent_signals_set
-                        )
-                        if not has_illness_basis:
-                            continue
-                    elif intent_gate == "TILTED_MEDICAL_AID":
-                        # 高收入且明确不纳入监测、无低保/特困/脱贫/监测身份的家庭，不推荐倾斜医疗救助
-                        per_cap = eligibility_facts.get("annual_per_capita_income")
-                        try:
-                            per_cap_val = float(per_cap) if per_cap is not None else None
-                        except (TypeError, ValueError):
-                            per_cap_val = None
-                        if (
-                            not (fam_ids_set & {"低保对象", "特困人员", "脱贫户/脱贫人口", "监测对象(防止返贫致贫对象)"})
-                            and (
-                                re.search(r"不纳入监测|暂无返贫致贫风险|无需纳入.{0,4}防贫", raw_txt)
-                                or (per_cap_val is not None and per_cap_val >= HIGH_INCOME_MEDICAL_EXCLUSION_YUAN)
-                            )
-                        ):
-                            # 无救助身份且收入明显超线或原文明确不纳入监测时排除，避免高收入户被推医疗倾斜政策
-                            continue
-
-                # 社会救助梯次互斥：已为低保对象或特困人员时，不再推荐“低保边缘家庭”或“刚性支出型困难家庭”
-                fam_ids_cur = set(eligibility_facts.get("identities") or [])
-                if (fam_ids_cur & {"低保对象", "特困人员"}) and any(
-                    k in (pm.canonical_name or "") for k in ("低保边缘", "刚性支出型困难")
-                ):
-                    continue
-
-                if not fam_confirmed_normal and only_generic_reasons and pm.category_1 in ("就业帮扶", "金融帮扶", "公益岗位帮扶"):
-                    fam_causes_set = set(eligibility_facts.get("poverty_causes") or [])
-                    fam_needs_set = set(search_facts.get("need_categories") or []) | resolved_need_cats
-                    has_matching_intent = (
-                        (pm.category_1 == "金融帮扶" and (
-                            "缺资金" in fam_causes_set
-                            or "金融帮扶" in fam_needs_set
-                            or "FINANCE_LOAN" in intent_signals_set
-                            or (can_develop and (fam_has_farming or "因产业失败项目" in fam_causes_set))
-                        ))
-                        or (pm.category_1 in ("就业帮扶", "公益岗位帮扶") and (
-                            can_develop
-                            or eligibility_facts.get("confirmed_out_of_province_work") is True
-                            or "就业帮扶" in fam_needs_set
-                            or "公益岗位帮扶" in fam_needs_set
-                            or bool(intent_signals_set & {"SKILL_ASSESSMENT", "SKILL_TRAINING", "PUBLIC_JOB", "MIGRANT_TRANSPORT", "IN_PROV_TRANSPORT", "ENTREPRENEURSHIP", "JOB_SEEKING"})
-                        ))
-                    )
-                    if not has_matching_intent:
-                        continue
-            elif (
-                not bucket
-                and not explicit
-                and not fam_confirmed_normal
-                and bool(version["source_ref_ids"])
-                and eval_res.get("verdict") != "FALSE"
-                and preliminary.get("verdict") != "FALSE"
-            ):
-                # 规则因缺少条件未直接入桶，但主模型识别出明确帮扶意图（如换了表述的考证/公益岗/小额信贷），送入模型条款核验
-                title_str = pm.canonical_name or ""
-                if (
-                    ("技能鉴定" in title_str and "SKILL_ASSESSMENT" in intent_signals_set)
-                    or (("公益性岗位" in title_str or "公益岗" in title_str) and "PUBLIC_JOB" in intent_signals_set)
-                    or (("小额信贷" in title_str or "贴息" in title_str) and "FINANCE_LOAN" in intent_signals_set)
-                    or ("创业补贴" in title_str and "ENTREPRENEURSHIP" in intent_signals_set)
-                ):
-                    bucket = "review"
-                    needs_clause_review = True
-                    semantic_intent_hit = True
-                    review_reason = "SEMANTIC_INTENT_UNCONFIRMED_CLAUSE"
-                    default_question = (
-                        (preliminary.get("missing_fields") or eval_res.get("missing_fields") or [f"请核实是否满足「{title_str}」的具体申报条件"])[0]
-                    )
+            guard_outcome = evaluate_policy_business_guards(
+                bucket=bucket,
+                pm=pm,
+                pmv=pmv,
+                rule=rule,
+                version=version,
+                eval_res=eval_res,
+                preliminary=preliminary,
+                ctx=aid_ctx,
+                eligibility_facts=eligibility_facts,
+                search_facts=search_facts,
+                raw_segment=raw_segment,
+                explicit=explicit,
+                is_survey_supplemented=is_survey_supplemented,
+                only_generic_reasons=only_generic_reasons,
+                fam_has_farming=fam_has_farming,
+                survey_active=survey_active,
+                survey_directives=survey_directives,
+                intent_signals_set=intent_signals_set,
+                resolved_need_cats=resolved_need_cats,
+            )
+            bucket = guard_outcome.bucket
+            eval_res = guard_outcome.eval_res
+            needs_clause_review = guard_outcome.needs_clause_review
+            semantic_intent_hit = guard_outcome.semantic_intent_hit
+            review_reason = guard_outcome.review_reason
+            default_question = guard_outcome.default_question
+            if guard_outcome.willingness_deferred:
+                willingness_deferred = True
             if not bucket:
                 continue
             # 规则 3：整户无劳动力不安排开发式帮扶（硬过滤，先于规则 2 提权）
-            _norm_cat = normalize_category(pm.category_1)
+            _norm_cat = version.get("norm_category") if version.get("norm_category") is not None else normalize_category(pm.category_1)
             if _norm_cat is None:
                 record_exclusion("CATEGORY_UNCLASSIFIED", pm.measure_id, pm.canonical_name)
             elif is_whole_no_labor and _norm_cat in DEVELOPMENT_CATEGORIES:
@@ -1919,28 +1586,14 @@ async def evaluate_family_recommendations(
 
             # 开发式四类受益人收口：剔除无/丧失劳动力及未成年在校生，避免把公益岗/技能培训挂到儿童或无劳动力老人名下
             if _norm_cat in DEVELOPMENT_CATEGORIES and eval_res.get("beneficiaries"):
-                _mem_by_key: dict[str, dict[str, Any]] = {}
-                for _m in eligibility_facts.get("members") or []:
-                    if _m.get("member_ref_id"):
-                        _mem_by_key[str(_m["member_ref_id"])] = _m
-                    if _m.get("role_name"):
-                        _mem_by_key[str(_m["role_name"])] = _m
-                _is_grad_policy = "高校毕业生" in (pm.canonical_name or "") or "求职补贴" in (pm.canonical_name or "")
-                _labor_bens = []
-                for _b in eval_res["beneficiaries"]:
-                    _m = _mem_by_key.get(str(_b.get("member_ref_id") or "")) or _mem_by_key.get(str(_b.get("role_name") or ""))
-                    if not _m:
-                        _labor_bens.append(_b)
-                        continue
-                    _lab_txt = str(_m.get("labor_capacity") or "")
-                    _age_val = _m.get("age")
-                    if "无劳动" in _lab_txt or "丧失劳动" in _lab_txt:
-                        continue
-                    if not _is_grad_policy and _m.get("is_student") is True and (_age_val is None or _age_val < 18):
-                        continue
-                    _labor_bens.append(_b)
-                if _labor_bens:
-                    eval_res = {**eval_res, "beneficiaries": _labor_bens}
+                eval_res = {
+                    **eval_res,
+                    "beneficiaries": filter_development_beneficiaries(
+                        eval_res["beneficiaries"],
+                        eligibility_facts.get("members") or [],
+                        pm.canonical_name or "",
+                    ),
+                }
 
             is_prov = is_province_scope([pmv.region_text] if pmv.region_text else (pmv.applicable_regions or []))
             target_bucket_list = (
@@ -2619,19 +2272,13 @@ async def run_batch_recommendations(
                     )
 
             eval_trace = eval_out.get("pipeline_trace") or {}
-            # 合并抽取事实与核准资格事实，确保归因使用带真实姓名的成员列表及已确认的监测对象身份
+            # 复用统一家庭上下文构造归因输入，避免重复执行困难判定与身份合并
             _elig_facts = prep["eligibility_facts"]
-            _attr_has_diff, _attr_normal = assess_household_difficulty(_elig_facts, prep["raw_text"])
-            _attr_excl = is_explicitly_excluded_from_aid(prep["raw_text"])
-            _attr_is_aid = not _attr_normal and not _attr_excl
-            _attr_identities = list(dict.fromkeys([
-                *(_elig_facts.get("identities") or []),
-                *(("监测对象(防止返贫致贫对象)",) if _attr_is_aid else ()),
-            ]))
+            _attr_ctx = resolve_household_aid_context(_elig_facts, prep["raw_text"])
             attr_household_facts = {
                 **extracted_facts,
                 **_elig_facts,
-                "identities": _attr_identities,
+                "identities": _attr_ctx.admitted_identities,
                 "need_categories": extracted_facts.get("need_categories") or [],
                 "summary_text": extracted_facts.get("summary_text") or "",
             }

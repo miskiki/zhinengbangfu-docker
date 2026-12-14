@@ -59,7 +59,7 @@ ATTRIBUTION_SYSTEM_PROMPT = (
     "同一政策适用于多名成员时必须合并为单行（如「张三、李四：……，匹配XX政策，……」），严禁按人头拆成多行反复书写；"
     "全户通用政策（如基本医保、医疗救助、临时救助、低保、三重制度保障等）统一以「整户：」单行写明，严禁写完「整户」后再把同一政策按成员逐一重复；"
     "同一条政策只能出现在其所属的唯一大类下，严禁跨大类重复；\n"
-    "5. 第三人称客观陈述，严禁出现「您」「你」「你家」「咱们」「咨询」「求助咨询」「主要诉求」；"
+    "5. 第三人称客观陈述，严格原样引用<家庭情况>中每位成员的真实姓名与称谓（严禁改写姓氏或张冠李戴），严禁出现「您」「你」「你家」「咱们」「咨询」「求助咨询」「主要诉求」；"
     "严禁出现「命中」「召回」「筛中」；严禁编造未列出的政策名称、补贴金额、身份或困难；严禁张冠李戴或把单人患病/残疾泛化给健康成员；"
     "严禁写「已享受」「已认定」「应享受」「已批准」（涉及待遇核验时统一写「匹配」「建议核实」「建议申报」）；\n"
     "6. 本系统研判的困难家庭均为已认定的监测对象（防止返贫致贫对象），严禁提出“需核实是否属于监测对象/防止返贫对象/脱贫人口”的身份核实要求；"
@@ -115,6 +115,8 @@ def _format_facts(family_group: dict[str, Any]) -> str:
     facts = family_group.get("household_facts")
     if isinstance(facts, dict) and facts:
         parts: list[str] = []
+        if facts.get("household_portrait"):
+            parts.append(f"核心画像：{facts['household_portrait']}")
         if facts.get("region"):
             parts.append(f"属地：{facts['region']}")
         if facts.get("household_size"):
@@ -260,7 +262,7 @@ def build_attribution_messages(family_group: dict[str, Any]) -> list[dict[str, s
 
     lines.extend(["", "<可推荐帮扶政策>"])
 
-    verified = _select_diverse_verified_items(_verified_items(family_group), max_items=10)
+    verified = _select_diverse_verified_items(_verified_items(family_group), max_items=8)
     leads = _lead_items(family_group)
 
     ordered_section_titles: list[str] = []
@@ -937,8 +939,8 @@ async def generate_attribution(
         messages=messages,
         profiles=profiles,
         purpose="attribution",
-        max_tokens=1400,
-        temperature=0.2,
+        max_tokens=900,
+        temperature=0.15,
         timeout_sec=max(25.0, float(settings.CHAT_ATTRIBUTION_TIMEOUT_SEC)),
         budget=budget,
         enabled=enabled,

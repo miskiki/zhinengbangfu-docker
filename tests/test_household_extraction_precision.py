@@ -198,3 +198,32 @@ def test_merge_llm_blocks_illness_pollution_on_explicit_healthy_member():
     assert "diagnosis" not in new_elig["members"][0]
 
 
+def test_merge_llm_does_not_append_phantom_member_when_named_roster_full():
+    """具名户籍成员已满 household_size 时，模型输出合称/未匹配称谓不得追加幽灵成员。"""
+    from app.domain.conversation.llm_extractor import merge_llm_facts_safely
+
+    elig = {
+        "region": "新建区",
+        "household_size": 2,
+        "members": [
+            {"member_ref_id": "P01", "role_name": "熊焕银（户主）", "person_name": "熊焕银", "is_student": False},
+            {"member_ref_id": "P02", "role_name": "熊逸凡（之孙子）", "person_name": "熊逸凡", "is_student": True, "education_stages": ["初中"]},
+        ],
+    }
+    clues = {"ambiguous_identities": [], "uncertain_needs": [], "intent_signals": [], "resolved_needs": [], "already_received_benefits": [], "conflicts": [], "query_terms": [], "missing_hints": []}
+    new_elig, _, _, _ = merge_llm_facts_safely(
+        raw_text="熊焕银户主72岁，熊逸凡13岁在读初中。",
+        eligibility_facts=elig,
+        extracted_facts={"need_categories": []},
+        clues=clues,
+        evidence_map={},
+        llm_payload={
+            "members": [
+                {"role_name": "孙子孙女", "evidence": "在读初中"},
+            ],
+        },
+    )
+    assert len(new_elig["members"]) == 2
+
+
+
