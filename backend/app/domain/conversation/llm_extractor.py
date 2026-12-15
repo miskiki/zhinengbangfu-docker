@@ -24,7 +24,7 @@ from app.infrastructure.models.scheduler import ExecutionBudget, ModelCallResult
 logger = logging.getLogger(__name__)
 
 # 家庭深度理解结果缓存：提示词或契约变更时必须递增版本号使旧缓存自动失效
-EXTRACT_PROMPT_VERSION = 8
+EXTRACT_PROMPT_VERSION = 9
 _EXTRACT_CACHE = TTLCache(max_entries=128, ttl_sec=900.0)
 
 _OTHER_AMBIGUITY_CUES_RE = re.compile(
@@ -75,16 +75,21 @@ _VALID_PENSION_SCHEMES = {
     "城乡居民养老",
 }
 
-LLM_EXTRACT_SYSTEM_PROMPT = """你是江西省智能帮扶系统的「家庭档案深度理解与需求分析助手」（支持家庭主档与任意多源数据表联合抽取融合）。请通读全部传入信息（<家庭原文>、<辅助与部门数据>、<农户发展意愿问卷（未来发展辅助）>），按成员姓名/称谓跨表自动拼接对齐事实（不依赖固定表名或列名，未来新增任意业务数据表一律动态抽取融合），严格遵守：
-1. 只抽明确事实，严核姓名称谓防张冠李戴，evidence≤10字；跨表信息（如主档+医保表+教育表+残联表+人社务工表+农业台账等）必须合并到同一成员与户级字段（如 region/household_size/annual_household_income/annual_per_capita_income/rigid_expenses/industry_crops/confirmed_identities/poverty_causes）。
-2. 含“或/疑似/打算/想了解”的身份放 ambiguous_identities（勿放 confirmed_identities）；原文已写未享受低保/特困或转移性收入0元时勿放 ambiguous_identities。
-3. 末段突发重病瘫痪/丧失劳动能力时，在 members 中更新 labor_capacity("丧失劳动力,无劳动力") 与 health_tags。
-4. 传入<辅助与部门数据>（含多源数据表）或明确非基础档案医保/部门表数据时，提炼关键跨表融合结论写入 auxiliary_insights（≤28字/项，未传问卷严禁写“发展意愿问卷：”）；对明确写明居民医保/职工医保/未参保的成员填 resident_medicare/employee_medicare/medicare_enrolled（二者互斥）；对表中查到的在校学段/残疾等级/务工地点月数/种养作物同步写入对应 members 与户级字段。
-5. 问卷及自由发展诉求属未来辅助（问法与选项不固定，务必通读语义动态提炼，切勿写死匹配）：勿混入当前致贫原因，统一提炼到 intent_signals（SKILL_ASSESSMENT/SKILL_TRAINING/PUBLIC_JOB/MIGRANT_TRANSPORT/IN_PROV_TRANSPORT/FINANCE_LOAN/ENTREPRENEURSHIP/AGRI_EQUIPMENT/JOB_SEEKING/HEALTH_SCREENING）、resolved_needs(willingness="FUTURE")、future_willingness_hints，并在出现任何种养/技能/公益岗/贷款/创业/其他未来发展意向时**务必**输出 survey_intent（仅填非空项）：{"planting_items":["具体作物"],"breeding_items":["具体家畜禽水产"],"skill_topics":["技能"],"public_job_intent":true,"loan_intent":true,"entrepreneurship_intent":true,"other_future_topics":["其他未来方向"],"suppress_planting":false}。
-6. 输出 household_portrait（≤42字：人数+病残学/医保+劳动收支/自主应对能力）；仅明确原单位退休/职工养老金时输出 pension_scheme_advisories。
-7. 【极简稀疏单行JSON】省略值为 false/null/""/[] 的键（明确 medicare_enrolled:false 除外）；members 只写患病/残疾/在读/失能/明确医保类型/考证/跨表补充成员，严禁换行与代码块。
-示例1：{"household_portrait":"3人户，配偶李某患大病参居民医保，户主参职工医保","poverty_causes":["因病"],"has_medical_need":true,"members":[{"role_name":"李某（配偶）","diagnosis":"恶性肿瘤","health_tags":["患有大病"],"resident_medicare":true,"labor_capacity":"丧失劳动力,无劳动力","evidence":"患大病参居民医保"}]}
-示例2（含多表拼接与发展意愿）：{"household_portrait":"2人户，均普通劳动力，医保表确认居民医保，计划种养并申贷","auxiliary_insights":["医保表：户主与配偶均参居民医保","农业表：现有耕地5亩"],"intent_signals":["FINANCE_LOAN"],"future_willingness_hints":["种植油茶和中药材","养殖肉牛和蜜蜂"],"survey_intent":{"planting_items":["油茶","中药材"],"breeding_items":["肉牛","蜜蜂"],"loan_intent":true}}"""
+LLM_EXTRACT_SYSTEM_PROMPT = """你是江西省智能帮扶系统的「家庭档案深度理解与需求分析助手」。精读全部传入信息，严核姓名称谓防张冠李戴，只抽明确事实并输出极简稀疏单行JSON（省略 false/null/""/[]，明确 medicare_enrolled:false 除外；严禁换行与代码块）：
+1. 含“或/疑似/打算/想了解”的身份放 ambiguous_identities（勿放 confirmed_identities）；明确未享受低保/特困或转移性收入0元时勿放 ambiguous_identities。
+2. 末段突发重病瘫痪/丧失劳动能力时，在 members 更新 labor_capacity("丧失劳动力,无劳动力") 与 health_tags。
+3. 明确居民医保/职工医保/未参保的成员填 resident_medicare/employee_medicare/medicare_enrolled（前二者互斥）；仅明确原单位退休/职工养老金时输出 pension_scheme_advisories。
+4. household_portrait≤35字（人数+病残学/医保+收支劳动/自主应对）；members 只列患病/残疾/在读/失能/明确医保险种/考证/跨表补充成员（勿列普通健康成员），evidence≤8字。
+示例：{"household_portrait":"3人户，配偶患大病参居民医保，户主参职工医保","poverty_causes":["因病"],"has_medical_need":true,"members":[{"role_name":"李某（配偶）","diagnosis":"恶性肿瘤","health_tags":["患有大病"],"resident_medicare":true,"labor_capacity":"丧失劳动力,无劳动力","evidence":"患大病"}]}"""
+
+_EXTRACT_MULTI_TABLE_ADDON = (
+    "\n[多源数据表融合] 按姓名/称谓将<辅助与部门数据>中的任意业务表与主档拼接对齐，同步写入户级字段（region/household_size/annual_household_income/annual_per_capita_income/rigid_expenses/industry_crops/confirmed_identities）及对应 members，并在 auxiliary_insights 简述跨表要点（≤24字/条，未传的表严禁杜撰）。"
+)
+
+_EXTRACT_SURVEY_ADDON = (
+    '\n[未来发展意愿抽取] 通读意愿表述（不限固定问法），勿混入致贫原因，提炼到 intent_signals、future_willingness_hints，并务必输出 survey_intent（仅填非空项）：'
+    '{"planting_items":["作物"],"breeding_items":["家畜禽水产"],"skill_topics":["技能"],"public_job_intent":true,"loan_intent":true,"entrepreneurship_intent":true,"other_future_topics":["其他方向"],"suppress_planting":false}'
+)
 
 
 def _infer_deterministic_intent_signals(raw_text: str) -> list[str]:
@@ -815,8 +820,13 @@ def _build_extract_messages(
         }
         if summary:
             parts.extend(["", "<结构化字段>", json.dumps(summary, ensure_ascii=False), "</结构化字段>"])
+    sys_prompt = LLM_EXTRACT_SYSTEM_PROMPT
+    if auxiliary_text and segment_index == 1:
+        sys_prompt += _EXTRACT_MULTI_TABLE_ADDON
+    if survey_text and segment_index == 1:
+        sys_prompt += _EXTRACT_SURVEY_ADDON
     return [
-        {"role": "system", "content": LLM_EXTRACT_SYSTEM_PROMPT},
+        {"role": "system", "content": sys_prompt},
         {"role": "user", "content": "\n".join(parts)},
     ]
 
@@ -1021,8 +1031,8 @@ async def run_llm_fact_extraction(
     total_latency_ms = 0.0
     last_res: Optional[ModelCallResult] = None
 
-    # 常规单段档案控制输出 token 上限（480），含多源数据表/问卷或长段时放宽到 768，杜绝截断
-    seg_max_tokens = 480 if (len(segments) == 1 and len(relevant) < 1400 and not eff_aux and not eff_survey) else 768
+    # 常规单段档案控制输出 token 上限（360），含多源数据表/问卷或长段时放宽到 720，减少冗余生成并杜绝截断
+    seg_max_tokens = 360 if (len(segments) == 1 and len(relevant) < 1400 and not eff_aux and not eff_survey) else 720
 
     for idx, seg_text in enumerate(segments, start=1):
         messages = _build_extract_messages(

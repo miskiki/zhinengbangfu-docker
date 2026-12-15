@@ -108,8 +108,8 @@ class Settings(BaseSettings):
     CHAT_CONCURRENCY: int = int(os.getenv("CHAT_CONCURRENCY", "6"))
     EMBEDDING_CONCURRENCY: int = int(os.getenv("EMBEDDING_CONCURRENCY", "4"))
     RERANKER_CONCURRENCY: int = int(os.getenv("RERANKER_CONCURRENCY", "2"))
-    # 批量匹配在途户数：略高于 CHAT_CONCURRENCY（6 槽位 + 2 户重叠缓冲），既让嵌入/检索/重排与对话推理充分重叠，又避免过多在途户引发队列积压
-    PIPELINE_CONCURRENCY: int = int(os.getenv("PIPELINE_CONCURRENCY", "8"))
+    # 批量匹配在途户数：略高于 CHAT_CONCURRENCY（6 槽位 + 4 户重叠缓冲），既让嵌入/检索/重排与对话推理充分重叠消除槽位空转，又避免过度积压
+    PIPELINE_CONCURRENCY: int = int(os.getenv("PIPELINE_CONCURRENCY", "10"))
     # 自动探测 llama.cpp /props 的 total_slots，把并发收敛到服务端真实槽位数；
     # 单槽位服务端自动退化为串行，避免排队把请求拖过超时阈值后静默降级。
     MODEL_SLOT_AUTODETECT: bool = os.getenv("MODEL_SLOT_AUTODETECT", "true").lower() not in ("false", "0", "no")

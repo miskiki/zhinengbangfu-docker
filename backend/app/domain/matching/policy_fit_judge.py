@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 FIT_VALUES: tuple[str, ...] = ("FIT", "PARTIAL", "MISFIT")
 
 # 提示词语义版本：提示词或判定口径调整时必须 +1，使旧缓存自动失效
-FIT_PROMPT_VERSION = 6
+FIT_PROMPT_VERSION = 7
 
 # 对症判断结果缓存：同一户（事实指纹相同）+ 同一批候选政策可直接复用，
 # 避免用户反复重算/补充信息后再次全量调用模型。容量与 TTL 见 TTLCache 说明。
@@ -101,12 +101,12 @@ def _cache_put(key: str, value: dict[str, dict[str, Any]]) -> None:
     _FIT_CACHE.put(key, value)
 
 
-FIT_JUDGE_SYSTEM_PROMPT = """你是江西省基层帮扶政策对症研判助手。结合家庭画像、成员详情、辅助数据（如医保险种）与未来发展意愿问卷，逐条判定候选政策对症档位：
-- FIT：直接缓解本户致贫原因/核心困难且受益对象吻合（如在校生对应学段助学/雨露计划；患大病/慢病/住院时的基本医保、医疗救助、大病保险、资助参保及先诊疗后付费/一站式结算均判 FIT）；或 willingness_assisted=true 且与农户未来发展意愿契合且户内有劳动力。
-- PARTIAL：与困难或未来意愿有一定关联，仅覆盖次要需求或个别业务条件待核实。
-- MISFIT：与困难及未来意愿均无实质关联；或受众/医保险种/学段/产业明显不符；或仅宽泛普惠不能解困。
-约束：1. candidates 逐条输出、measure_id 原样返回、条数一致；2. 困难户默认已认定监测对象，严禁因身份或金额小判 MISFIT；3. 有劳动力户的 willingness_assisted=true 政策勿因当前因病/残/学判 MISFIT；4. reason 限 8 字内；5. 单行紧凑 JSON（无换行无代码块，仅 PENDING_FACTS 缺具体条件时填 evidence_need）：
-{"judgements":[{"measure_id":"...","fit":"FIT|PARTIAL|MISFIT","reason":"8字内"}]}"""
+FIT_JUDGE_SYSTEM_PROMPT = """你是江西省基层帮扶政策对症研判助手。结合户情、成员详情、辅助数据与未来发展意愿，对编号 1..N 的每条候选政策判档：
+- F(FIT)：直接缓解核心困难/致贫原因且对象吻合（患大病/慢病/住院时的医保/医疗救助/大病保险/资助参保/先诊疗后付费/一站式结算均判 F）；或标「意愿辅助」且契合未来意愿且户内有劳动力。
+- P(PARTIAL)：有一定关联、覆盖次要需求或个别业务条件待核实。
+- M(MISFIT)：与困难及意愿均无实质关联；或受众/医保险种/学段/产业明显不符。
+规则：逐号输出不得漏号；困难户默认已认定监测对象，勿因身份或金额小判 M；有劳动力户的「意愿辅助」勿因因病/残/学判 M；理由≤8字；只输出单行紧凑JSON（无换行无代码块，仅待核验缺具体业务条件时加第3项核实问题）：
+{"j":{"1":["F","大病医疗减负"],"2":["P","次要保障"],"3":["M","与户情无关"]}}"""
 
 
 def _household_summary(eligibility_facts: dict[str, Any]) -> dict[str, Any]:
@@ -240,12 +240,98 @@ def build_fit_payload(
     }
 
 
-def build_fit_messages(payload: dict[str, Any]) -> list[dict[str, str]]:
-    """组装对症判断提示词。"""
-    return [
+def _format_compact_fit_user_prompt(payload: dict[str, Any]) -> tuple[str, dict[str, str]]:
+    """把对症判断输入压缩为高信噪比管道文本（较嵌套 JSON 节省 ~75% 字符），并返回编号→measure_id 映射。"""
+    hh = payload.get("household") or {}
+    hh_bits: list[str] = []
+    if hh.get("region"):
+        hh_bits.append(str(hh["region"]))
+    if hh.get("identities"):
+        hh_bits.append("/".join(str(x) for x in hh["identities"][:3]))
+    if hh.get("poverty_causes"):
+        hh_bits.append("致困:" + "/".join(str(x) for x in hh["poverty_causes"]))
+    if hh.get("health_tags"):
+        hh_bits.append("健康:" + "/".join(str(x) for x in hh["health_tags"][:3]))
+    fin = []
+    if hh.get("annual_per_household_income") is not None:
+        fin.append(f"年收{hh['annual_per_household_income']}")
+    if hh.get("annual_per_capita_income") is not None:
+        fin.append(f"人均{hh['annual_per_capita_income']}")
+    if hh.get("rigid_expenses") is not None:
+        fin.append(f"刚性{hh['rigid_expenses']}")
+    if fin:
+        hh_bits.append("/".join(fin))
+    if hh.get("has_housing_need"):
+        hh_bits.append("住房需求")
+    if hh.get("has_water_need"):
+        hh_bits.append("饮水需求")
+    if hh.get("portrait"):
+        hh_bits.append("画像:" + str(hh["portrait"])[:45])
+
+    mem_parts: list[str] = []
+    for m in hh.get("members") or []:
+        if not isinstance(m, dict):
+            continue
+        bits = [str(m.get("role") or "成员")]
+        if m.get("age") is not None:
+            bits.append(f"{m['age']}岁")
+        if m.get("health"):
+            bits.append(str(m["health"])[:18])
+        if m.get("labor"):
+            bits.append(str(m["labor"])[:10])
+        if m.get("is_student"):
+            st = "/".join(str(x) for x in (m.get("edu_stages") or []))
+            bits.append(f"在读{st}" if st else "在读")
+        if m.get("work_loc"):
+            wm = f"{m['work_months']}月" if m.get("work_months") else ""
+            bits.append(f"{m['work_loc']}务工{wm}")
+        if m.get("medicare"):
+            bits.append(str(m["medicare"]))
+        mem_parts.append(f"{bits[0]}({','.join(bits[1:])})" if len(bits) > 1 else bits[0])
+
+    lines = ["户情：" + "｜".join(hh_bits)]
+    if mem_parts:
+        lines.append("成员：" + "、".join(mem_parts))
+    if hh.get("auxiliary_insights"):
+        lines.append("辅助：" + "；".join(str(x)[:28] for x in hh["auxiliary_insights"][:4]))
+    sw = hh.get("survey_willingness")
+    if isinstance(sw, dict) and sw.get("summary"):
+        lines.append("未来意愿：" + str(sw["summary"])[:90])
+
+    lines.append("候选(号|名称|分类|态|作用)：")
+    index_to_id: dict[str, str] = {}
+    for idx, c in enumerate(payload.get("candidates") or [], start=1):
+        mid = str(c.get("measure_id") or "").strip()
+        if not mid:
+            continue
+        k = str(idx)
+        index_to_id[k] = mid
+        title = str(c.get("title") or "")[:30]
+        cpath = str(c.get("category_path") or c.get("category_1") or "")[:30]
+        rv = "核" if c.get("rule_verdict") == "PENDING_FACTS" else "符"
+        will = "·意愿辅助" if c.get("willingness_assisted") else ""
+        prof = c.get("profile") or {}
+        prob = str(prof.get("problem_solved") or "")[:24]
+        if not prob and c.get("rule_reasons"):
+            prob = str(c["rule_reasons"][0])[:24]
+        lines.append(f"{k}|{title}|{cpath}|{rv}{will}|{prob}")
+    return "\n".join(lines), index_to_id
+
+
+def build_fit_messages(
+    payload: dict[str, Any],
+    *,
+    return_index_map: bool = False,
+) -> Any:
+    """组装对症判断提示词（默认使用紧凑管道格式，大幅压缩 Token 开销）。"""
+    user_txt, index_to_id = _format_compact_fit_user_prompt(payload)
+    msgs = [
         {"role": "system", "content": FIT_JUDGE_SYSTEM_PROMPT},
-        {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        {"role": "user", "content": user_txt},
     ]
+    if return_index_map:
+        return msgs, index_to_id
+    return msgs
 
 
 def _strip_code_fence(raw: str) -> str:
@@ -256,8 +342,16 @@ def _strip_code_fence(raw: str) -> str:
     return text
 
 
-def parse_fit_response(raw: str, valid_measure_ids: set[str]) -> dict[str, dict[str, Any]]:
-    """解析对症判断响应。
+_SHORT_FIT_MAP = {"F": "FIT", "FIT": "FIT", "P": "PARTIAL", "PARTIAL": "PARTIAL", "M": "MISFIT", "MISFIT": "MISFIT"}
+
+
+def parse_fit_response(
+    raw: str,
+    valid_measure_ids: set[str],
+    *,
+    index_to_id: Optional[dict[str, str]] = None,
+) -> dict[str, dict[str, Any]]:
+    """解析对症判断响应（兼容紧凑编号格式 {"j":{"1":["F","理由"]}} 与旧版 judgements 数组）。
 
     - 过滤 measure_id 不在候选内的条目（防模型虚构政策）
     - 非法 fit 值按 PARTIAL 兜底（保守：不删除也不强推）
@@ -278,13 +372,62 @@ def parse_fit_response(raw: str, valid_measure_ids: set[str]) -> dict[str, dict[
             except Exception:
                 obj = None
 
+    # 1. 优先解析新版紧凑编号字典 {"j":{"1":["F","理由",可选核实问题], ...}}
+    out: dict[str, dict[str, Any]] = {}
+    idx_map = index_to_id or {}
+    compact_map = obj.get("j") if isinstance(obj, dict) and isinstance(obj.get("j"), dict) else None
+    if compact_map is None and isinstance(obj, dict) and idx_map and any(k in idx_map for k in obj.keys()):
+        compact_map = obj
+    if isinstance(compact_map, dict):
+        for k, val in compact_map.items():
+            mid = idx_map.get(str(k).strip(), str(k).strip())
+            if not mid or mid not in valid_measure_ids:
+                continue
+            if isinstance(val, list) and val:
+                raw_fit = str(val[0] or "").strip().upper()
+                reason = str(val[1] or "")[:40] if len(val) > 1 else ""
+                ev_need = str(val[2] or "")[:80] if len(val) > 2 else ""
+            elif isinstance(val, dict):
+                raw_fit = str(val.get("fit") or val.get("f") or "").strip().upper()
+                reason = str(val.get("reason") or val.get("r") or "")[:40]
+                ev_need = str(val.get("evidence_need") or val.get("e") or "")[:80]
+            elif isinstance(val, str):
+                raw_fit = val.strip().upper()
+                reason = ""
+                ev_need = ""
+            else:
+                continue
+            out[mid] = {
+                "fit": _SHORT_FIT_MAP.get(raw_fit, "PARTIAL"),
+                "reason": reason,
+                "matched_members": [],
+                "evidence_need": ev_need,
+            }
+        if out:
+            return out
+
+    # 2. 容错解析截断的紧凑编号项（如 "1":["F","大病减负"]）
+    if idx_map and '"j"' in text:
+        for m_pair in re.finditer(r'"(\d+)"\s*:\s*\[\s*"([FPM]|FIT|PARTIAL|MISFIT)"\s*(?:,\s*"([^"]*)")?(?:\s*,\s*"([^"]*)")?\s*\]', text, flags=re.IGNORECASE):
+            mid = idx_map.get(m_pair.group(1))
+            if not mid or mid not in valid_measure_ids:
+                continue
+            out[mid] = {
+                "fit": _SHORT_FIT_MAP.get(m_pair.group(2).upper(), "PARTIAL"),
+                "reason": str(m_pair.group(3) or "")[:40],
+                "matched_members": [],
+                "evidence_need": str(m_pair.group(4) or "")[:80],
+            }
+        if out:
+            return out
+
+    # 3. 兼容旧版 {"judgements":[{"measure_id":"...","fit":"...","reason":"..."}]}
     judgements: list[Any] = []
     if isinstance(obj, dict) and isinstance(obj.get("judgements"), list):
         judgements = obj["judgements"]
     elif isinstance(obj, list):
         judgements = obj
     else:
-        # 容错：若整段 JSON 因长度被截断，退化为逐条提取完整的单条裁决对象，避免整批作废
         for obj_match in re.finditer(r'\{[^{}]*"measure_id"\s*:\s*"[^"]+"[^{}]*\}', text):
             try:
                 sub = json.loads(obj_match.group(0))
@@ -295,17 +438,13 @@ def parse_fit_response(raw: str, valid_measure_ids: set[str]) -> dict[str, dict[
     if not judgements:
         return {}
 
-    out: dict[str, dict[str, Any]] = {}
     for entry in judgements:
         if not isinstance(entry, dict):
             continue
         mid = str(entry.get("measure_id") or "").strip()
         if not mid or mid not in valid_measure_ids:
-            # 模型虚构或对不上候选：直接忽略，不写入结果
             continue
-        fit = str(entry.get("fit") or "").upper()
-        if fit not in FIT_VALUES:
-            fit = "PARTIAL"
+        fit = _SHORT_FIT_MAP.get(str(entry.get("fit") or "").upper(), "PARTIAL")
         out[mid] = {
             "fit": fit,
             "reason": str(entry.get("reason") or "")[:40],
@@ -508,12 +647,13 @@ async def _judge_chunk(
     valid_ids = {c["measure_id"] for c in payload["candidates"] if c.get("measure_id")}
     if not valid_ids:
         return {}, "SKIPPED_NOT_NEEDED"
+    msgs, index_to_id = build_fit_messages(payload, return_index_map=True)
     res = await ModelScheduler.call_chat(
         None,
-        messages=build_fit_messages(payload),
+        messages=msgs,
         profiles=profiles,
         purpose="fit_judge",
-        max_tokens=720,
+        max_tokens=360,
         temperature=0.0,
         timeout_sec=max(25.0, float(getattr(settings, "CHAT_FIT_JUDGE_TIMEOUT_SEC", 20.0))),
         budget=budget,
@@ -521,7 +661,7 @@ async def _judge_chunk(
     )
     if not res.value:
         return {}, res.status
-    return parse_fit_response(str(res.value), valid_ids), res.status
+    return parse_fit_response(str(res.value), valid_ids, index_to_id=index_to_id), res.status
 
 
 async def judge_fit(

@@ -414,3 +414,45 @@ def test_model_led_arbitrary_data_tables_serialization_and_cross_table_fusion():
     assert "高职" in kin_out["members"][1]["education_stages"]
     assert kin_out["members"][1]["resident_medicare"] is True
 
+
+def test_compact_fit_judge_indexed_protocol_and_attribution_willingness_guard():
+    """验证紧凑编号对症协议（大幅压缩输入输出 Token）解析准确，且无意愿政策时不误标未来意愿后缀。"""
+    from app.domain.matching.attribution import _enforce_labor_attribution_guard
+    from app.domain.matching.policy_fit_judge import build_fit_messages, build_fit_payload, parse_fit_response
+
+    payload = build_fit_payload(
+        eligibility_facts={
+            "region": "新建区",
+            "poverty_causes": ["因病"],
+            "identities": ["低保对象"],
+            "members": [{"role_name": "张三（户主）", "age": 55, "health_tags": ["患有大病"], "resident_medicare": True}],
+        },
+        candidates=[
+            {"measure_id": "PM_MED_1", "measure_title": "医疗救助", "category_primary": "健康帮扶", "category_path": ["健康帮扶", "医疗救助"], "eligibility_status": "MATCHED_CONDITIONS"},
+            {"measure_id": "PM_OTHER_2", "measure_title": "水库移民补助", "category_primary": "综合保障", "eligibility_status": "MATCHED_CONDITIONS"},
+        ],
+    )
+    msgs, idx_map = build_fit_messages(payload, return_index_map=True)
+    assert idx_map == {"1": "PM_MED_1", "2": "PM_OTHER_2"}
+    assert "1|医疗救助|健康帮扶 > 医疗救助" in msgs[-1]["content"]
+
+    parsed = parse_fit_response(
+        '{"j":{"1":["F","大病医疗减负"],"2":["M","非水库移民"]}}',
+        {"PM_MED_1", "PM_OTHER_2"},
+        index_to_id=idx_map,
+    )
+    assert parsed["PM_MED_1"]["fit"] == "FIT" and parsed["PM_MED_1"]["reason"] == "大病医疗减负"
+    assert parsed["PM_OTHER_2"]["fit"] == "MISFIT" and parsed["PM_OTHER_2"]["reason"] == "非水库移民"
+
+    # 无意愿辅助政策时，护栏必须清除模型误写的「（未来发展意愿辅助推荐）」
+    fg_no_will = {
+        "household_facts": {"members": [{"role_name": "张三（户主）", "labor_capacity": "普通劳动力"}]},
+        "items": [{"measure_title": "医疗救助", "category_primary": "健康帮扶", "willingness_assisted": False}],
+    }
+    guarded = _enforce_labor_attribution_guard(
+        "该户为新建区低保对象，共1人，综合研判匹配以下健康帮扶政策，因人施策如下：\n【健康帮扶】\n整户：患大病，匹配医疗救助，减轻医疗负担（未来发展意愿辅助推荐）。",
+        fg_no_will["household_facts"],
+        family_group=fg_no_will,
+    )
+    assert "未来发展意愿辅助推荐" not in guarded
+
