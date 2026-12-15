@@ -24,7 +24,7 @@ from app.infrastructure.models.scheduler import ExecutionBudget, ModelCallResult
 logger = logging.getLogger(__name__)
 
 # 家庭深度理解结果缓存：提示词或契约变更时必须递增版本号使旧缓存自动失效
-EXTRACT_PROMPT_VERSION = 4
+EXTRACT_PROMPT_VERSION = 5
 _EXTRACT_CACHE = TTLCache(max_entries=128, ttl_sec=900.0)
 
 _OTHER_AMBIGUITY_CUES_RE = re.compile(
@@ -75,19 +75,15 @@ _VALID_PENSION_SCHEMES = {
     "城乡居民养老",
 }
 
-LLM_EXTRACT_SYSTEM_PROMPT = """你是江西省智能帮扶系统的「家庭档案深度理解与需求分析助手」，同时负责甄别全部外部辅助数据与农户发展意愿问卷。
-请精读全部传入信息（含<家庭原文>、<辅助与部门数据>及<农户发展意愿问卷（未来发展辅助）>），全面理解并甄别各类数据，绝不把医保/部门数据或发展意愿问卷当作无用信息忽略，严格遵守：
-1. 只提取原文与辅助数据中的明确事实，严格核对每人的姓名与称谓，绝不张冠李戴或编造；evidence 控制在12字以内。
-2. 严禁把“或”（如“享受低保或特困”）、“疑似/打算/想了解/能否”写入 confirmed_identities，必须放 ambiguous_identities；若原文已写明“转移性收入0元/低保金0元/未享受低保或特困”或完整档案未提低保/特困，严禁将低保/特困放入 ambiguous_identities。
-3. 若末段近况写明某成员突发重病瘫痪卧床/丧失劳动能力，必须在 members 中用最新 labor_capacity("丧失劳动力,无劳动力") 与 health_tags 更新该成员。
-4. 【辅助数据甄别与医保识别】若传入<辅助与部门数据>或原文含部门明细（如医保参保/报销记录、民政/教育/残联/农业信息），必须甄别其信息类型并将核心结论写入 auxiliary_insights（字符串数组，每项≤28字，如["医保数据：张三参加城镇职工医保，李四参加城乡居民医保"]）；严禁在未传入<农户发展意愿问卷（未来发展辅助）>时编造“发展意愿问卷：...”条目；对明确写明居民医保/职工医保/未参保的成员，必须在 members 中填写 resident_medicare / employee_medicare / medicare_enrolled（居民医保与职工医保互斥，未明确时勿臆测）。
-5. 【未来发展意愿识别】<农户发展意愿问卷（未来发展辅助）>及自由文本中的发展诉求属于面向未来的辅助信息：严禁将未来计划混入当前致贫原因或客观患病/身份事实，而应提炼为 intent_signals（仅限：SKILL_ASSESSMENT、SKILL_TRAINING、PUBLIC_JOB、MIGRANT_TRANSPORT、IN_PROV_TRANSPORT、FINANCE_LOAN、ENTREPRENEURSHIP、AGRI_EQUIPMENT、JOB_SEEKING、HEALTH_SCREENING）、resolved_needs([{need_category,problem,willingness,member,query,evidence}]，未来意愿的 willingness 写"FUTURE") 与 future_willingness_hints（简短中文列表），用于后期辅助推荐未来发展帮扶政策。
-6. 必须输出 household_portrait（≤48字一句话总结：人数+谁患病/残疾/在读+劳动力与收支/自主应对能力+关键医保或发展意愿线索）。
-7. 仅当原文明确写明“原单位为机关/事业/国企/集体企业、退休职工/退休金、职工养老金、缴纳职工养老保险”时才输出 pension_scheme_advisories；严禁凭金额高低或“养老金或离退休金”字段名推断。
-8. 【严格稀疏单行JSON】严禁输出任何值为 false、null、""、[] 的键（明确未参保 medicare_enrolled:false 除外）；members 只写有患病/残疾/在读/丧失劳动/明确医保类型/考证或信息需补正的成员，每名成员只写非空关键字段（如 role_name, diagnosis, health_tags, labor_capacity, education_stages, work_location, resident_medicare, employee_medicare, medicare_enrolled, first_skill_assessment, evidence）。严禁 Markdown 代码块与换行。
-
-输出示例：
-{"household_portrait":"3人户，配偶李某58岁患大病参居民医保，户主参职工医保并有意愿种植油茶","poverty_causes":["因病"],"has_medical_need":true,"auxiliary_insights":["医保数据：户主参加城镇职工医保、配偶参加城乡居民医保","发展意愿问卷：户主计划发展油茶种植"],"future_willingness_hints":["计划种植油茶"],"members":[{"role_name":"李某（配偶）","diagnosis":"恶性肿瘤","health_tags":["患有大病"],"resident_medicare":true,"labor_capacity":"丧失劳动力,无劳动力","evidence":"患大病参居民医保"}]}"""
+LLM_EXTRACT_SYSTEM_PROMPT = """你是江西省智能帮扶系统的「家庭档案深度理解与需求分析助手」。精读全部传入信息（<家庭原文>、<辅助与部门数据>、<农户发展意愿问卷（未来发展辅助）>），全面甄别不遗漏，遵守：
+1. 只抽明确事实，严核姓名称谓防张冠李戴，evidence≤10字。
+2. 含“或/疑似/打算/想了解”的身份放 ambiguous_identities（勿放 confirmed_identities）；原文已写未享受低保/特困或转移性收入0元时勿放 ambiguous_identities。
+3. 末段突发重病瘫痪/丧失劳动能力时，在 members 中更新 labor_capacity("丧失劳动力,无劳动力") 与 health_tags。
+4. 仅当传入<辅助与部门数据>或明确非基础档案医保/部门明细时输出 auxiliary_insights（≤24字/项，未传问卷严禁写“发展意愿问卷：”）；对明确写明居民医保/职工医保/未参保的成员填 resident_medicare/employee_medicare/medicare_enrolled（二者互斥）。
+5. 问卷及自由发展诉求属未来辅助：勿混入当前致贫原因，提炼到 intent_signals（SKILL_ASSESSMENT/SKILL_TRAINING/PUBLIC_JOB/MIGRANT_TRANSPORT/IN_PROV_TRANSPORT/FINANCE_LOAN/ENTREPRENEURSHIP/AGRI_EQUIPMENT/JOB_SEEKING/HEALTH_SCREENING）、resolved_needs(willingness="FUTURE") 与 future_willingness_hints。
+6. 输出 household_portrait（≤42字：人数+病残学/医保+劳动收支/自主应对能力）；仅明确原单位退休/职工养老金时输出 pension_scheme_advisories。
+7. 【极简稀疏单行JSON】省略值为 false/null/""/[] 的键（明确 medicare_enrolled:false 除外）；members 只写患病/残疾/在读/失能/明确医保类型/考证成员，严禁换行与代码块。
+示例：{"household_portrait":"3人户，配偶李某患大病参居民医保，户主参职工医保","poverty_causes":["因病"],"has_medical_need":true,"members":[{"role_name":"李某（配偶）","diagnosis":"恶性肿瘤","health_tags":["患有大病"],"resident_medicare":true,"labor_capacity":"丧失劳动力,无劳动力","evidence":"患大病参居民医保"}]}"""
 
 
 def _infer_deterministic_intent_signals(raw_text: str) -> list[str]:
@@ -832,8 +828,8 @@ async def run_llm_fact_extraction(
     total_latency_ms = 0.0
     last_res: Optional[ModelCallResult] = None
 
-    # 常规单段档案控制输出 token 上限（560），含辅助/问卷或长段时放宽到 720，留足余量杜绝 JSON 截断
-    seg_max_tokens = 560 if (len(segments) == 1 and len(relevant) < 1400 and not eff_aux and not eff_survey) else 720
+    # 常规单段档案控制输出 token 上限（480），含辅助/问卷或长段时放宽到 640，减少冗余生成并杜绝截断
+    seg_max_tokens = 480 if (len(segments) == 1 and len(relevant) < 1400 and not eff_aux and not eff_survey) else 640
 
     for idx, seg_text in enumerate(segments, start=1):
         messages = _build_extract_messages(

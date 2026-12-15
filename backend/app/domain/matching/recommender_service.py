@@ -37,6 +37,7 @@ from app.domain.matching.attribution import (
     generate_attribution,
 )
 from app.domain.matching.clause_verifier import attach_deterministic_dual_evidence, verify_candidates_with_llm
+from app.domain.matching.embedding_coalescer import EmbeddingCoalescer
 from app.domain.matching.heuristics import LOG_SCALE_MAX_WORK
 from app.domain.matching.pending_audit import audit_pending_rule
 from app.domain.matching.policy_categories import DEVELOPMENT_CATEGORIES, UNCLASSIFIED_LABEL, normalize_category
@@ -2094,11 +2095,12 @@ async def run_batch_recommendations(
     matched_count = 0
     invalid_count = 0
 
-    # 批次级重排合并器：把并发流水线里同期到达的多户重排请求合并成一次模型调用，
-    # 消除逐户 HTTP 往返（50 户约 50 次 -> 个位数）。离线/异常时逐户安全回退。
+    # 批次级重排与嵌入合并器：把并发流水线里同期到达的多户重排/嵌入请求合并成单次批量模型调用，
+    # 消除全局 50 户大栅栏（首户产出 ~35s -> ~6s），同时避免逐户零散 HTTP 往返。
     rerank_coalescer: Optional[RerankCoalescer] = None
     if eff_online_rerank and getattr(settings, "RERANK_COALESCE_ENABLED", True):
         rerank_coalescer = RerankCoalescer(db, profiles=profiles)
+    embed_coalescer: Optional[EmbeddingCoalescer] = None
 
     try:
         if not snapshot["rows"]:
@@ -2125,44 +2127,23 @@ async def run_batch_recommendations(
                 results=results,
             )
 
-        # 逐户独立端到端流式管线（去除全局四阶段同步等待栅栏）：
-        # 1) 结构化快速户一次性预生成查询向量（~1.5s），无需等待少数复杂叙述户；
-        # 2) 每户独立完成「检索+规则核验 → 可选重排 → 按帮扶大类单户归因」，完结一户即刻推送 `on_family_done`（1/50 → 2/50 → ... → 50/50）。
-        t_fact_start = perf_counter()
-        raw_entries: list[dict[str, Any]] = []
-        for idx, fam in enumerate(families):
-            t_f0 = perf_counter()
-            raw_text = _resolve_batch_raw_text(fam)
-            extracted_facts, eligibility_facts, fact_questions, query_text = _build_batch_family_facts(fam)
-            conflicts = detect_structured_text_conflicts(fam, eligibility_facts)
-            should_call, trigger_reasons = needs_llm_fact_extraction(
-                raw_text,
-                structured_fam=fam,
-                rule_extracted=extracted_facts,
-                rule_admitted=eligibility_facts,
-                conflicts=conflicts,
-            )
-            raw_entries.append({
-                "idx": idx,
-                "fam": fam,
-                "raw_text": raw_text,
-                "extracted_facts": extracted_facts,
-                "eligibility_facts": eligibility_facts,
-                "fact_questions": fact_questions,
-                "query_text": query_text,
-                "conflicts": conflicts,
-                "trigger": (should_call, trigger_reasons),
-                "t_f0": t_f0,
-                "needs_llm": bool(should_call and eff_chat_extract),
-            })
+        embed_enabled = bool(eff_online_emb and snapshot.get("vectors_by_chunk_id"))
+        embed_disabled_st = "DISABLED" if not eff_online_emb else "INDEX_NOT_READY"
+        embed_coalescer = EmbeddingCoalescer(
+            db,
+            profiles=profiles,
+            budget=budget,
+            enabled=embed_enabled,
+            disabled_status=embed_disabled_st,
+        )
 
-        fast_entries = [e for e in raw_entries if not e["needs_llm"]]
-        llm_entries = [e for e in raw_entries if e["needs_llm"]]
+        # 全流式逐户端到端管线（彻底消除 50 户全局大栅栏）：
+        # 每户独立按序执行「规则预解析 → 模型深度理解 → 跨户合并嵌入 → 检索与核验 → 对症判断 → 合并重排 → 归因」，
+        # 完结一户即刻推送 `on_family_done`，同时保持 6 个 Chat GPU 槽位满载且与其他阶段充分重叠。
+        t_fact_start = perf_counter()
         results_by_idx: list[Optional[BatchFamilyRecommendationResult]] = [None] * len(families)
         tables_ready_count = 0
         completed_families = 0
-        emb_statuses: list[str] = []
-        emb_ms_total = 0.0
         fact_stage_ms = 0.0
 
         async def _notify_table_ready(res_obj: BatchFamilyRecommendationResult) -> None:
@@ -2184,22 +2165,31 @@ async def run_batch_recommendations(
                     await maybe
             return res_obj
 
-        async def _finish_prep(entry: dict[str, Any]) -> dict[str, Any]:
-            """完成单户事实抽取与预处理：调用 LLM 事实增强，产出抽取事实、资格事实、待核问题与检索文本。"""
+        async def _prepare_single_family(idx: int, fam: BatchFamilyInput) -> dict[str, Any]:
+            """在单户协程内完成规则解析与大模型深度理解，避免启动前阻塞等待全批 50 户解析完。"""
             t_prep0 = perf_counter()
-            fam: BatchFamilyInput = entry["fam"]
+            raw_text = _resolve_batch_raw_text(fam)
+            extracted_facts, eligibility_facts, fact_questions, query_text = _build_batch_family_facts(fam)
+            conflicts = detect_structured_text_conflicts(fam, eligibility_facts)
+            trigger = needs_llm_fact_extraction(
+                raw_text,
+                structured_fam=fam,
+                rule_extracted=extracted_facts,
+                rule_admitted=eligibility_facts,
+                conflicts=conflicts,
+            )
             extracted_facts, eligibility_facts, fact_questions, query_text, extract_trace = await apply_llm_fact_enrichment(
                 db,
                 fam=fam,
-                raw_text=entry["raw_text"],
-                extracted_facts=entry["extracted_facts"],
-                eligibility_facts=entry["eligibility_facts"],
-                fact_questions=entry["fact_questions"],
+                raw_text=raw_text,
+                extracted_facts=extracted_facts,
+                eligibility_facts=eligibility_facts,
+                fact_questions=fact_questions,
                 profiles=profiles,
                 budget=budget,
                 use_chat_extract=eff_chat_extract,
-                precomputed_conflicts=entry["conflicts"],
-                precomputed_trigger=entry["trigger"],
+                precomputed_conflicts=conflicts,
+                precomputed_trigger=trigger,
             )
             validation = validate_batch_household(
                 family_id=fam.family_id,
@@ -2207,9 +2197,9 @@ async def run_batch_recommendations(
                 eligibility_facts=eligibility_facts,
             )
             return {
-                "idx": entry["idx"],
+                "idx": idx,
                 "fam": fam,
-                "raw_text": entry["raw_text"],
+                "raw_text": raw_text,
                 "extracted_facts": extracted_facts,
                 "eligibility_facts": eligibility_facts,
                 "fact_questions": fact_questions,
@@ -2219,8 +2209,8 @@ async def run_batch_recommendations(
                 "fact_ms": (perf_counter() - t_prep0) * 1000,
             }
 
-        # 在途户数上限取 PIPELINE_CONCURRENCY（默认 6，与 CHAT_CONCURRENCY 对齐）：
-        # 太少喂不满模型槽位，太多会让多户同步 CPU 计算挤占事件循环并堆积到队尾。
+        # 在途户数上限高于 CHAT_CONCURRENCY（默认 12），使嵌入/检索/规则/重排与 6 槽位 Chat 推理完全重叠，
+        # 避免某户做重排或检索时造成 Chat GPU 槽位空转；Chat 并发仍由 ModelScheduler 按真实槽位严格限流。
         pipeline_sem = asyncio.Semaphore(max(1, int(settings.PIPELINE_CONCURRENCY)))
 
         async def _run_family_core_unlocked(
@@ -2499,80 +2489,32 @@ async def run_batch_recommendations(
             )
             await _notify_family_done(res_obj)
 
-        async def _embed_prepared_group(group_preps: list[dict[str, Any]]) -> tuple[dict[int, list[list[float]]], str]:
-            """为一组待匹配家庭批量生成查询向量，返回 {家庭下标: 向量} 与嵌入状态；批次失败时整体降级。"""
-            nonlocal emb_ms_total
-            valid_sub = [p for p in group_preps if p["validation"]["valid"]]
-            vecs_map: dict[int, list[list[float]]] = {}
-            if not eff_online_emb:
-                return vecs_map, "DISABLED"
-            if not valid_sub:
-                return vecs_map, "SKIPPED_NOT_NEEDED"
-            if not snapshot.get("vectors_by_chunk_id"):
-                return vecs_map, "INDEX_NOT_READY"
-            t_e0 = perf_counter()
-            flat_texts: list[str] = []
-            slice_ranges: list[tuple[int, int, int]] = []
-            for p in valid_sub:
-                nq = HybridPolicyRetriever.build_need_queries(p["extracted_facts"], p["query_text"])
-                s_i = len(flat_texts)
-                flat_texts.extend(nq)
-                slice_ranges.append((id(p), s_i, len(flat_texts)))
-            emb_res = await ModelScheduler.embed_queries_batch(
-                db,
-                texts=flat_texts,
-                profiles=profiles,
-                budget=budget,
-                enabled=True,
-            )
-            emb_ms_total += (perf_counter() - t_e0) * 1000
-            if emb_res.value and len(emb_res.value) == len(flat_texts):
-                for pid, s_i, e_i in slice_ranges:
-                    vecs_map[pid] = list(emb_res.value[s_i:e_i])
-            return vecs_map, emb_res.status
-
-        # 1. 并行完成全部户的事实预处理（快速户 ~2ms，需模型深度理解的户按并发信号量并行 ~0.7s），
-        #    随后一次性批量生成所有有效户的查询向量（避免逐户零散请求压垮嵌入服务）。
-        all_preps_by_idx: dict[int, dict[str, Any]] = {}
-        for fe in fast_entries:
-            all_preps_by_idx[fe["idx"]] = await _finish_prep(fe)
-
-        if llm_entries:
-            async def _prep_llm_entry(entry: dict[str, Any]) -> None:
-                """在管线并发信号量约束下执行单户大模型事实深度理解并写回预处理映射。"""
-                async with pipeline_sem:
-                    all_preps_by_idx[entry["idx"]] = await _finish_prep(entry)
-
-            await asyncio.gather(*(_prep_llm_entry(le) for le in llm_entries))
-        fact_stage_ms = (perf_counter() - t_fact_start) * 1000
-
-        ordered_preps = [all_preps_by_idx[e["idx"]] for e in raw_entries if e["idx"] in all_preps_by_idx]
-        batch_vecs_map, batch_emb_st = await _embed_prepared_group(ordered_preps)
-        if ordered_preps:
-            emb_statuses.append(batch_emb_st)
-
-        # 2. 严格按自然名单顺序进入并发匹配与归因流水线
-        async def _dispatch_in_order(entry: dict[str, Any]) -> None:
-            """按到户顺序调度单户核心匹配、对症判断与归因。"""
+        # 端到端并发流水线：每户拿到管线令牌后立即完成「事实理解 → 跨户合并嵌入 → 匹配/对症/重排 → 归因」并实时推送
+        async def _run_family_end_to_end(idx: int, fam: BatchFamilyInput) -> None:
+            """单户端到端流水线执行，无全批同步栅栏，完结即推送前端。"""
             async with pipeline_sem:
-                prep = all_preps_by_idx[entry["idx"]]
-                await _run_family_core_unlocked(prep, batch_vecs_map.get(id(prep), []), batch_emb_st)
+                prep = await _prepare_single_family(idx, fam)
+                q_vecs: list[list[float]] = []
+                fam_emb_st = "SKIPPED_NOT_NEEDED"
+                if prep["validation"]["valid"]:
+                    nq = HybridPolicyRetriever.build_need_queries(prep["extracted_facts"], prep["query_text"])
+                    q_vecs, fam_emb_st = await embed_coalescer.embed(nq)
+                await _run_family_core_unlocked(prep, q_vecs, fam_emb_st)
 
-        async def _safe_dispatch(entry: dict[str, Any]) -> None:
+        async def _safe_dispatch(idx: int, fam: BatchFamilyInput) -> None:
             """单户调度兜底：任何未预期异常只影响该户，不中断同批其他家庭。
 
             中文说明：批量匹配里一户脏数据（超长文本、异常字段、模型返回畸形）不应让整批失败，
             因此这里捕获异常并写入该户的失败结果占位，同时照常触发完成回调保证进度条正常。
             """
             try:
-                await _dispatch_in_order(entry)
+                await _run_family_end_to_end(idx, fam)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # 兜底隔离：记录完整堆栈，返回失败占位
-                logger.exception("batch.family_failed idx=%s err=%s", entry.get("idx"), type(exc).__name__)
-                fam = entry.get("fam")
+                logger.exception("batch.family_failed idx=%s err=%s", idx, type(exc).__name__)
                 failed = BatchFamilyRecommendationResult(
-                    family_id=str(getattr(fam, "family_id", "") or f"F{entry.get('idx')}"),
+                    family_id=str(getattr(fam, "family_id", "") or f"F{idx}"),
                     family_display_name=str(
                         getattr(fam, "family_name", "") or getattr(fam, "family_id", "") or "未知家庭"
                     ),
@@ -2580,25 +2522,26 @@ async def run_batch_recommendations(
                     status_label="ENGINE_ERROR",
                     message="该户处理异常，已跳过；请核对该户数据后重试。",
                 )
-                results_by_idx[entry["idx"]] = failed
+                results_by_idx[idx] = failed
                 try:
                     await _notify_family_done(failed)
                 except Exception:  # 通知失败不影响批次收尾
-                    logger.warning("batch.notify_failed idx=%s", entry.get("idx"))
+                    logger.warning("batch.notify_failed idx=%s", idx)
 
         family_tasks: list[asyncio.Task] = [
-            asyncio.create_task(_safe_dispatch(e))
-            for e in raw_entries
+            asyncio.create_task(_safe_dispatch(idx, fam))
+            for idx, fam in enumerate(families)
         ]
-        if not llm_entries:
-            fact_stage_ms = (perf_counter() - t_fact_start) * 1000
-
         if family_tasks:
             await asyncio.gather(*family_tasks)
+        fact_stage_ms = round((perf_counter() - t_fact_start) * 1000, 1)
 
-        batch_emb_ms = emb_ms_total
+        batch_emb_ms = embed_coalescer.total_embed_ms if embed_coalescer is not None else 0.0
+        emb_statuses = list(embed_coalescer.statuses) if embed_coalescer is not None else []
         if any(s == "CALLED" for s in emb_statuses):
             batch_emb_status = "CALLED"
+        elif not eff_online_emb:
+            batch_emb_status = "DISABLED"
         else:
             batch_emb_status = emb_statuses[0] if emb_statuses else "SKIPPED_NOT_NEEDED"
         results = [r for r in results_by_idx if r is not None]
@@ -2640,7 +2583,12 @@ async def run_batch_recommendations(
             batch_task_id, len(families), matched_count, invalid_count, batch_emb_status, total_duration_ms,
         )
     finally:
-        # 冲刷合并器里可能残留的最后一小批重排请求，并取消定时器。
+        # 冲刷合并器里可能残留的最后一小批嵌入与重排请求，并取消定时器。
+        if embed_coalescer is not None:
+            try:
+                await embed_coalescer.close()
+            except Exception:
+                pass
         if rerank_coalescer is not None:
             try:
                 await rerank_coalescer.close()

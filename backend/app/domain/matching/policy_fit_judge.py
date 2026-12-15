@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 FIT_VALUES: tuple[str, ...] = ("FIT", "PARTIAL", "MISFIT")
 
 # 提示词语义版本：提示词或判定口径调整时必须 +1，使旧缓存自动失效
-FIT_PROMPT_VERSION = 5
+FIT_PROMPT_VERSION = 6
 
 # 对症判断结果缓存：同一户（事实指纹相同）+ 同一批候选政策可直接复用，
 # 避免用户反复重算/补充信息后再次全量调用模型。容量与 TTL 见 TTLCache 说明。
@@ -101,20 +101,12 @@ def _cache_put(key: str, value: dict[str, dict[str, Any]]) -> None:
     _FIT_CACHE.put(key, value)
 
 
-FIT_JUDGE_SYSTEM_PROMPT = """你是江西省基层帮扶政策对症研判助手。结合完整的家庭画像、每位成员具体情况、辅助部门数据（如医保险种）与农户未来发展意愿问卷，逐条判断每条政策对本户是否对症。
-
-三档判定：
-- FIT：直接缓解本户明确致贫原因或核心困难，且受益对象与本户实际成员（含学段/病残/务工/医保类型/低保特困身份）高度吻合；或者候选政策属于「未来发展意愿辅助推荐」（willingness_assisted=true），与农户问卷表达的未来种养/技能培训/公益性岗位/小额信贷/创业意愿高度契合且户内有劳动力。例如：有中职/高中/义务教育在校生且政策面向对应学段助学/免学费/雨露计划，直接判 FIT；有大病/慢病/住院或医疗支出时，基本医保、医疗救助、大病保险、资助参保及「先诊疗后付费/一站式」结算应判 FIT（不得以“无后续费用”或“程序性服务”判 MISFIT）。
-- PARTIAL：与本户困难或未来发展意愿有一定关联，但只覆盖次要需求，或具体业务条件（如寄宿状态、危房等级）待核实。
-- MISFIT：与本户困难及未来发展意愿均无实质关联；或政策面向城镇/职工医保/特定人群/特定学段/特定产业而本户成员明确不符；或仅宽泛普惠服务且不能缓解本户困难。
-
-硬性约束：
-1. 必须对 candidates 中的每一条政策都逐一输出判定（返回条数与输入 candidates 完全一致），measure_id 原样返回，绝不遗漏也不虚构；不得仅因金额小判 MISFIT。
-2. 困难家庭均默认为已认定监测对象（防止返贫致贫对象），严禁要求核实监测对象/脱贫人口/帮扶身份，不得因未显式写明身份而降级或判 MISFIT。
-3. 若候选政策标注 willingness_assisted=true（农户发展意愿辅助推荐）且家庭非整户无劳动力，严禁仅因当前致贫原因为因病/因残/因学而误判 MISFIT。
-4. reason 控制在 16 字以内，直说“起什么作用”或“为何不对症”。
-5. 输出极简紧凑单行合法 JSON（严禁换行缩进与 Markdown 代码块）；仅在 rule_verdict 为 PENDING_FACTS 且确实缺具体业务条件时填写 evidence_need，否则省略：
-{"judgements":[{"measure_id":"...","fit":"FIT|PARTIAL|MISFIT","reason":"16字内"}]}"""
+FIT_JUDGE_SYSTEM_PROMPT = """你是江西省基层帮扶政策对症研判助手。结合家庭画像、成员详情、辅助数据（如医保险种）与未来发展意愿问卷，逐条判定候选政策对症档位：
+- FIT：直接缓解本户致贫原因/核心困难且受益对象吻合（如在校生对应学段助学/雨露计划；患大病/慢病/住院时的基本医保、医疗救助、大病保险、资助参保及先诊疗后付费/一站式结算均判 FIT）；或 willingness_assisted=true 且与农户未来发展意愿契合且户内有劳动力。
+- PARTIAL：与困难或未来意愿有一定关联，仅覆盖次要需求或个别业务条件待核实。
+- MISFIT：与困难及未来意愿均无实质关联；或受众/医保险种/学段/产业明显不符；或仅宽泛普惠不能解困。
+约束：1. candidates 逐条输出、measure_id 原样返回、条数一致；2. 困难户默认已认定监测对象，严禁因身份或金额小判 MISFIT；3. 有劳动力户的 willingness_assisted=true 政策勿因当前因病/残/学判 MISFIT；4. reason 限 8 字内；5. 单行紧凑 JSON（无换行无代码块，仅 PENDING_FACTS 缺具体条件时填 evidence_need）：
+{"judgements":[{"measure_id":"...","fit":"FIT|PARTIAL|MISFIT","reason":"8字内"}]}"""
 
 
 def _household_summary(eligibility_facts: dict[str, Any]) -> dict[str, Any]:
@@ -215,10 +207,10 @@ def _candidate_summary(item: dict[str, Any]) -> dict[str, Any]:
     if profile:
         out["profile"] = {
             "causes": list(profile.get("causes") or []),
-            "problem_solved": str(profile.get("problem_solved") or "")[:40],
+            "problem_solved": str(profile.get("problem_solved") or "")[:28],
             "effect": profile.get("effect") or "",
         }
-    reasons = [r for r in (item.get("matched_reasons") or []) if "属地符合" not in str(r)][:2]
+    reasons = [str(r)[:28] for r in (item.get("matched_reasons") or []) if "属地符合" not in str(r)][:1]
     if reasons:
         out["rule_reasons"] = reasons
     return out
@@ -518,7 +510,7 @@ async def _judge_chunk(
         messages=build_fit_messages(payload),
         profiles=profiles,
         purpose="fit_judge",
-        max_tokens=960,
+        max_tokens=720,
         temperature=0.0,
         timeout_sec=max(25.0, float(getattr(settings, "CHAT_FIT_JUDGE_TIMEOUT_SEC", 20.0))),
         budget=budget,

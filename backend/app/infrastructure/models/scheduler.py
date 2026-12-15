@@ -6,10 +6,12 @@
 from __future__ import annotations
 
 import asyncio
+import heapq
 import logging
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from time import perf_counter
-from typing import Any, Optional
+from typing import Any, AsyncIterator, Optional
 from weakref import WeakKeyDictionary
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,6 +23,62 @@ from app.infrastructure.models.gateway import ModelGateway, PRELOADED_PROFILES
 logger = logging.getLogger(__name__)
 
 
+# 对话模型不同阶段的调度优先级（数值越小越优先）：
+# 优先完成已在途家庭的归因与对症判断，消除批量并发时的 FIFO 车队效应，把首户产出延迟再砍一半，
+# 同时仍保持全部 GPU 槽位满载且绝不饥饿新户抽取（受上层 pipeline_sem 有界控制）。
+_CHAT_PURPOSE_PRIORITY: dict[str, int] = {
+    "attribution": 0,
+    "fit_judge": 1,
+    "clause_verify": 1,
+    "extract": 2,
+}
+
+
+class _PrioritySemaphore:
+    """支持按阶段优先级唤醒的异步信号量，同优先级内严格保持 FIFO 顺序。"""
+
+    def __init__(self, limit: int) -> None:
+        """初始化容量上限与等待优先队列。"""
+        self._value = max(1, int(limit))
+        self._waiters: list[tuple[int, int, asyncio.Future]] = []
+        self._seq = 0
+
+    async def acquire(self, priority: int = 2) -> None:
+        """按指定优先级申请一个并发槽位；有空闲槽位时立刻返回，否则挂入最小堆等待唤醒。"""
+        if self._value > 0:
+            self._value -= 1
+            return
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        self._seq += 1
+        heapq.heappush(self._waiters, (priority, self._seq, fut))
+        try:
+            await fut
+        except asyncio.CancelledError:
+            if fut.done() and not fut.cancelled():
+                # 唤醒瞬间被取消时立即归还槽位，避免槽位泄漏
+                self.release()
+            raise
+
+    def release(self) -> None:
+        """释放一个槽位，并优先唤醒堆顶最高优先级（未取消）的等待协程。"""
+        while self._waiters:
+            _, _, fut = heapq.heappop(self._waiters)
+            if not fut.done():
+                fut.set_result(None)
+                return
+        self._value += 1
+
+    @asynccontextmanager
+    async def slot(self, priority: int = 2) -> AsyncIterator[None]:
+        """异步上下文管理器：按优先级占用一个槽位并在退出时自动归还。"""
+        await self.acquire(priority)
+        try:
+            yield
+        finally:
+            self.release()
+
+
 class _LoopSemaphorePool:
     """Maintain per-event-loop semaphores so asyncio.run() in tests never hits cross-loop errors.
 
@@ -29,9 +87,9 @@ class _LoopSemaphorePool:
 
     def __init__(self) -> None:
         """初始化按事件循环索引的信号量表（弱引用，事件循环回收后自动释放）。"""
-        self._by_loop: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, int], asyncio.Semaphore]] = WeakKeyDictionary()
+        self._by_loop: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, int], Any]] = WeakKeyDictionary()
 
-    def get(self, role: str, limit: int) -> asyncio.Semaphore:
+    def get(self, role: str, limit: int) -> Any:
         """取（必要时创建）指定角色与并发上限对应的信号量，保证同一事件循环内复用。"""
         loop = asyncio.get_running_loop()
         cap = max(1, int(limit))
@@ -39,7 +97,7 @@ class _LoopSemaphorePool:
         key = (role, cap)
         sem = role_map.get(key)
         if sem is None:
-            sem = asyncio.Semaphore(cap)  # 并发上限至少为 1，避免配置为 0 时永久阻塞。
+            sem = _PrioritySemaphore(cap) if role == "chat" else asyncio.Semaphore(cap)  # 对话角色启用阶段优先级信号量，其余角色保持标准信号量。
             role_map[key] = sem
         return sem
 
@@ -138,10 +196,12 @@ class ModelScheduler:
             eff_timeout = min(eff_timeout, max(1.0, rem - 0.5))  # 把单次超时压缩到剩余预算之内，避免整批请求被一个慢调用拖垮。
 
         sem = await _role_semaphore("chat", profiles, settings.CHAT_CONCURRENCY)
+        priority = _CHAT_PURPOSE_PRIORITY.get(purpose, 2)
         started = perf_counter()
         token = PRELOADED_PROFILES.set(profiles) if profiles is not None else None  # 把 profiles 放进上下文变量，供 ModelGateway 内部复用，避免重复查库。
         try:
-            async with sem:
+            sem_ctx = sem.slot(priority) if isinstance(sem, _PrioritySemaphore) else sem
+            async with sem_ctx:
                 call_timeout = eff_timeout
                 if budget is not None:
                     rem_after = budget.remaining_sec()  # 排队等待信号量期间预算可能已被消耗，拿到锁后需再次检查。

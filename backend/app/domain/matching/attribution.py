@@ -57,10 +57,9 @@ ATTRIBUTION_SYSTEM_PROMPT = (
     "3. 每条必须写清「对象（真实姓名或整户）+ 简要情况 + 匹配的具体政策名称（若带子类维度可点明子类）+ 解决的问题（依据提供的政策作用描述与对症理由，不得自创）」；"
     "若政策标注了「未来发展意愿辅助推荐」，须在该条末尾注明「（未来发展意愿辅助推荐）」；"
     "匹配后**只写政策名称本身**，严禁在政策名称后附带任何补贴标准、具体金额、档次比例或繁杂福利细则（例如严禁写「（标准：……）」「（400元/人/年）」「（按月发放……）」）；\n"
-    "4. **严禁内容重叠与反复重复同一个人或同一条政策**："
-    "同一政策适用于多名成员时必须合并为单行（如「张三、李四：……，匹配XX政策，……」），严禁按人头拆成多行反复书写；"
-    "全户通用政策（如基本医保、医疗救助、临时救助、低保、三重制度保障等）统一以「整户：」单行写明，严禁写完「整户」后再把同一政策按成员逐一重复；"
-    "同一条政策只能出现在其所属的唯一大类下，严禁跨大类重复；\n"
+    "4. **简明凝练、严禁内容重叠与反复拆行**："
+    "同大类下适用对象相同的多项政策合并为单行简明列举（如「整户：患大病，匹配基本医保、医疗救助、倾斜救助，减轻住院就医负担。」），每行解决的问题控制在 18 字以内；"
+    "同一政策适用于多名成员时合并为单行（如「张三、李四：……，匹配XX政策，……」），全户通用政策统一以「整户：」单行写明，严禁按人头逐一重复或跨大类重复；\n"
     "5. 第三人称客观陈述，严格原样引用<家庭情况>中每位成员的真实姓名与称谓（严禁改写姓氏或张冠李戴），严禁出现「您」「你」「你家」「咱们」「咨询」「求助咨询」「主要诉求」；"
     "严禁出现「命中」「召回」「筛中」；严禁编造未列出的政策名称、补贴金额、身份或困难；严禁张冠李戴或把单人患病/残疾泛化给健康成员；"
     "严禁写「已享受」「已认定」「应享受」「已批准」（涉及待遇核验时统一写「匹配」「建议核实」「建议申报」）；\n"
@@ -313,17 +312,13 @@ def build_attribution_messages(family_group: dict[str, Any]) -> list[dict[str, s
                     and "属地符合" not in str(r)
                     and "家庭依据：" not in str(r)
                     and not any(word in str(r) for word in _TECHNICAL_WORDING[1:])
-                ][:2]
-                rsn_label = f"｜依据：{'、'.join(reasons)[:40]}" if reasons else ""
-                lines.append(f"- {title}{sub_tag}{will_tag}{ben_label}{rsn_label}")
-                # 注入政策的语义作用与对症理由，供模型写"能解决什么困难"
+                ][:1]
                 _profile = item.get("_cause_profile") or {}
-                _problem = str(_profile.get("problem_solved") or "").strip()
-                _semantic = str(item.get("semantic_reason") or "").strip()
-                if _problem:
-                    lines.append(f"  · {title}｜作用：{_problem[:50]}")
-                if _semantic:
-                    lines.append(f"    （对症理由：{_semantic[:40]}）")
+                _problem = str(_profile.get("problem_solved") or "").strip()[:36]
+                _semantic = str(item.get("semantic_reason") or "").strip()[:28]
+                effect_bits = [b for b in (f"作用：{_problem}" if _problem else "", f"对症：{_semantic}" if _semantic else "") if b]
+                rsn_label = f"｜{'；'.join(effect_bits)}" if effect_bits else (f"｜依据：{reasons[0][:30]}" if reasons else "")
+                lines.append(f"- {title}{sub_tag}{will_tag}{ben_label}{rsn_label}")
     else:
         lines.append("- （现有家庭信息尚不足以确认具体可享政策）")
 
@@ -1097,7 +1092,7 @@ async def generate_attribution(
         messages=messages,
         profiles=profiles,
         purpose="attribution",
-        max_tokens=1400,
+        max_tokens=900,
         temperature=0.15,
         timeout_sec=max(25.0, float(settings.CHAT_ATTRIBUTION_TIMEOUT_SEC)),
         budget=budget,

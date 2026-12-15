@@ -108,8 +108,8 @@ class Settings(BaseSettings):
     CHAT_CONCURRENCY: int = int(os.getenv("CHAT_CONCURRENCY", "6"))
     EMBEDDING_CONCURRENCY: int = int(os.getenv("EMBEDDING_CONCURRENCY", "4"))
     RERANKER_CONCURRENCY: int = int(os.getenv("RERANKER_CONCURRENCY", "2"))
-    # 批量匹配在途户数：应 >= CHAT_CONCURRENCY，否则模型槽位喂不满
-    PIPELINE_CONCURRENCY: int = int(os.getenv("PIPELINE_CONCURRENCY", "6"))
+    # 批量匹配在途户数：略高于 CHAT_CONCURRENCY（6 槽位 + 2 户重叠缓冲），既让嵌入/检索/重排与对话推理充分重叠，又避免过多在途户引发队列积压
+    PIPELINE_CONCURRENCY: int = int(os.getenv("PIPELINE_CONCURRENCY", "8"))
     # 自动探测 llama.cpp /props 的 total_slots，把并发收敛到服务端真实槽位数；
     # 单槽位服务端自动退化为串行，避免排队把请求拖过超时阈值后静默降级。
     MODEL_SLOT_AUTODETECT: bool = os.getenv("MODEL_SLOT_AUTODETECT", "true").lower() not in ("false", "0", "no")
@@ -121,11 +121,14 @@ class Settings(BaseSettings):
     CHAT_ATTRIBUTION_TIMEOUT_SEC: float = float(os.getenv("CHAT_ATTRIBUTION_TIMEOUT_SEC", "15.0"))
     EMBEDDING_TIMEOUT_SEC: float = float(os.getenv("EMBEDDING_TIMEOUT_SEC", "8.0"))
     EMBEDDING_QUERY_BATCH_SIZE: int = int(os.getenv("EMBEDDING_QUERY_BATCH_SIZE", "32"))
+    # 跨户合并嵌入：在流式流水线中将短窗内完成抽取的多户合并为一次批量嵌入，消除 50 户全局大栅栏
+    EMBED_COALESCE_WINDOW_MS: int = int(os.getenv("EMBED_COALESCE_WINDOW_MS", "40"))
+    EMBED_COALESCE_MAX_FAMILIES: int = int(os.getenv("EMBED_COALESCE_MAX_FAMILIES", "16"))
     RERANKER_MAX_DOCS_PER_FAMILY: int = int(os.getenv("RERANKER_MAX_DOCS_PER_FAMILY", "4"))
     # 跨户合并重排：把短时间窗内多户的重排请求合并成一次模型调用，
     # 消除批量场景下逐户 HTTP 往返（50 户约 50 次 -> 个位数）。
     RERANK_COALESCE_ENABLED: bool = os.getenv("RERANK_COALESCE_ENABLED", "true").lower() not in ("false", "0", "no")
-    RERANK_COALESCE_WINDOW_MS: int = int(os.getenv("RERANK_COALESCE_WINDOW_MS", "80"))
+    RERANK_COALESCE_WINDOW_MS: int = int(os.getenv("RERANK_COALESCE_WINDOW_MS", "30"))
     RERANK_COALESCE_MAX_FAMILIES: int = int(os.getenv("RERANK_COALESCE_MAX_FAMILIES", "12"))
     BATCH_REQUEST_BUDGET_SEC: float = float(os.getenv("BATCH_REQUEST_BUDGET_SEC", "45.0"))
     ENABLE_LLM_FACT_EXTRACTION: bool = os.getenv("ENABLE_LLM_FACT_EXTRACTION", "true").lower() not in ("false", "0", "no")
