@@ -289,7 +289,10 @@ def build_attribution_messages(family_group: dict[str, Any]) -> list[dict[str, s
             for item in grouped[cat]:
                 title = re.sub(r"[\r\n]+", "", str(item.get("measure_title") or "未命名政策")).strip()
                 sub_cat = str(item.get("category_secondary") or "").strip()
-                sub_tag = f"｜子类：{sub_cat}" if (sub_cat and sub_cat != cat) else ""
+                ter_cat = str(item.get("category_tertiary") or "").strip()
+                sub_parts = [p for p in (sub_cat, ter_cat) if p and p != cat and p not in ("无", "其他", "通用")]
+                sub_disp = "·".join(dict.fromkeys(sub_parts))
+                sub_tag = f"｜子类：{sub_disp}" if sub_disp else ""
                 will_tag = (
                     f"｜标记：{item.get('willingness_tag') or '未来发展意愿辅助推荐'}"
                     if item.get("willingness_assisted")
@@ -414,6 +417,9 @@ def _build_category_section_lines(
     for item in cat_items:
         title = re.sub(r"[\r\n]+", "", str(item.get("measure_title") or "未命名政策")).strip()
         sub_cat = str(item.get("category_secondary") or "").strip()
+        ter_cat = str(item.get("category_tertiary") or "").strip()
+        sub_parts = [p for p in (sub_cat, ter_cat) if p and p != cat and p not in ("无", "其他", "通用")]
+        sub_disp = "·".join(dict.fromkeys(sub_parts))
         bens = [
             str(b.get("role_name") or "").strip()
             for b in (item.get("beneficiaries") or [])
@@ -436,7 +442,7 @@ def _build_category_section_lines(
                 if r and "属地符合" not in str(r) and "家庭依据：" not in str(r)
             ][:2]
             _effect_desc = f"落实{'、'.join(reasons)}对应保障" if reasons else "缓解家庭帮扶困难"
-        sub_prefix = f"{sub_cat}子类" if (sub_cat and sub_cat != cat and sub_cat not in title) else ""
+        sub_prefix = f"{sub_disp}子类" if (sub_disp and sub_disp not in title and (not ter_cat or ter_cat not in title)) else ""
         will_suffix = "（未来发展意愿辅助推荐）" if item.get("willingness_assisted") else ""
         if sub_prefix:
             rows.append(f"{person_label}：{brief_txt}，匹配{title}（{sub_prefix}），{_effect_desc}{will_suffix}。")

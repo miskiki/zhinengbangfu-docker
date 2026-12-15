@@ -24,7 +24,7 @@ from app.infrastructure.models.scheduler import ExecutionBudget, ModelCallResult
 logger = logging.getLogger(__name__)
 
 # 家庭深度理解结果缓存：提示词或契约变更时必须递增版本号使旧缓存自动失效
-EXTRACT_PROMPT_VERSION = 5
+EXTRACT_PROMPT_VERSION = 7
 _EXTRACT_CACHE = TTLCache(max_entries=128, ttl_sec=900.0)
 
 _OTHER_AMBIGUITY_CUES_RE = re.compile(
@@ -80,10 +80,11 @@ LLM_EXTRACT_SYSTEM_PROMPT = """你是江西省智能帮扶系统的「家庭档�
 2. 含“或/疑似/打算/想了解”的身份放 ambiguous_identities（勿放 confirmed_identities）；原文已写未享受低保/特困或转移性收入0元时勿放 ambiguous_identities。
 3. 末段突发重病瘫痪/丧失劳动能力时，在 members 中更新 labor_capacity("丧失劳动力,无劳动力") 与 health_tags。
 4. 仅当传入<辅助与部门数据>或明确非基础档案医保/部门明细时输出 auxiliary_insights（≤24字/项，未传问卷严禁写“发展意愿问卷：”）；对明确写明居民医保/职工医保/未参保的成员填 resident_medicare/employee_medicare/medicare_enrolled（二者互斥）。
-5. 问卷及自由发展诉求属未来辅助：勿混入当前致贫原因，提炼到 intent_signals（SKILL_ASSESSMENT/SKILL_TRAINING/PUBLIC_JOB/MIGRANT_TRANSPORT/IN_PROV_TRANSPORT/FINANCE_LOAN/ENTREPRENEURSHIP/AGRI_EQUIPMENT/JOB_SEEKING/HEALTH_SCREENING）、resolved_needs(willingness="FUTURE") 与 future_willingness_hints。
+5. 问卷及自由发展诉求属未来辅助（问法与选项不固定，务必通读语义动态提炼，切勿写死匹配）：勿混入当前致贫原因，统一提炼到 intent_signals（SKILL_ASSESSMENT/SKILL_TRAINING/PUBLIC_JOB/MIGRANT_TRANSPORT/IN_PROV_TRANSPORT/FINANCE_LOAN/ENTREPRENEURSHIP/AGRI_EQUIPMENT/JOB_SEEKING/HEALTH_SCREENING）、resolved_needs(willingness="FUTURE")、future_willingness_hints，并在出现任何种养/技能/公益岗/贷款/创业/其他未来发展意向时**务必**输出 survey_intent（仅填非空项）：{"planting_items":["具体作物"],"breeding_items":["具体家畜禽水产"],"skill_topics":["技能"],"public_job_intent":true,"loan_intent":true,"entrepreneurship_intent":true,"other_future_topics":["其他未来方向"],"suppress_planting":false}。
 6. 输出 household_portrait（≤42字：人数+病残学/医保+劳动收支/自主应对能力）；仅明确原单位退休/职工养老金时输出 pension_scheme_advisories。
 7. 【极简稀疏单行JSON】省略值为 false/null/""/[] 的键（明确 medicare_enrolled:false 除外）；members 只写患病/残疾/在读/失能/明确医保类型/考证成员，严禁换行与代码块。
-示例：{"household_portrait":"3人户，配偶李某患大病参居民医保，户主参职工医保","poverty_causes":["因病"],"has_medical_need":true,"members":[{"role_name":"李某（配偶）","diagnosis":"恶性肿瘤","health_tags":["患有大病"],"resident_medicare":true,"labor_capacity":"丧失劳动力,无劳动力","evidence":"患大病参居民医保"}]}"""
+示例1：{"household_portrait":"3人户，配偶李某患大病参居民医保，户主参职工医保","poverty_causes":["因病"],"has_medical_need":true,"members":[{"role_name":"李某（配偶）","diagnosis":"恶性肿瘤","health_tags":["患有大病"],"resident_medicare":true,"labor_capacity":"丧失劳动力,无劳动力","evidence":"患大病参居民医保"}]}
+示例2（含发展意愿）：{"household_portrait":"2人户，均有普通劳动力，计划种养并申请贷款","intent_signals":["FINANCE_LOAN"],"future_willingness_hints":["种植油茶和中药材","养殖肉牛和蜜蜂"],"survey_intent":{"planting_items":["油茶","中药材"],"breeding_items":["肉牛","蜜蜂"],"loan_intent":true}}"""
 
 
 def _infer_deterministic_intent_signals(raw_text: str) -> list[str]:
@@ -260,6 +261,10 @@ _AUXILIARY_DATA_CUE_RE = re.compile(
     r"(?:医保(?:数据|明细|记录|信息|参保|类型|缴费|报销)|城乡居民(?:基本)?医疗保险|城镇职工(?:基本)?医疗保险|居民医保|职工医保|"
     r"部门(?:推送|共享|辅助|回流)|民政(?:数据|信息)|教育(?:数据|资助)|残联(?:数据|信息)|卫健(?:数据|信息)|人社(?:数据|信息)|农业(?:数据|信息)|辅助信息|扩展数据)"
 )
+_WILLINGNESS_TEXT_CUE_RE = re.compile(
+    r"(?:发展意愿|帮扶意愿|意愿调研|意愿调查|发展意向|问卷|后续打算|"
+    r"(?:计划|打算|准备|愿意|想要|想)(?:具体)?(?:种植|养殖|种|养|发展|申请|学习|参加|从事))"
+)
 _SECTION1_MEMBER_COUNT_RE = re.compile(r"一、家庭基本情况[^\n]*\n[^\n]*?[，,]\s*(\d+)\s*人")
 
 
@@ -318,6 +323,15 @@ def format_auxiliary_and_survey_context(
     survey_parts: list[str] = []
     if inline_survey and inline_survey.strip():
         survey_parts.append(inline_survey.strip())
+    elif raw_text and _WILLINGNESS_TEXT_CUE_RE.search(raw_text):
+        # 自由文本中夹带非标准表述的发展意愿段落/句子时，也单独摘出喂入问卷槽位，确保模型专注抽取
+        will_lines = [
+            ln.strip()
+            for ln in raw_text.splitlines()
+            if ln.strip() and _WILLINGNESS_TEXT_CUE_RE.search(ln)
+        ]
+        if will_lines:
+            survey_parts.append("\n".join(will_lines))
 
     struct_surveys = surveys if surveys is not None else (getattr(structured_fam, "surveys", None) if structured_fam is not None else None)
     if struct_surveys and not survey_parts:
@@ -445,7 +459,7 @@ def needs_llm_fact_extraction(
         reasons.append("CONVERSATION_MODE")
     if eff_aux or _AUXILIARY_DATA_CUE_RE.search(text):
         reasons.append("AUXILIARY_DATA_PRESENT")
-    if survey_inline:
+    if survey_inline or _WILLINGNESS_TEXT_CUE_RE.search(text):
         reasons.append("SURVEY_WILLINGNESS_PRESENT")
 
     if not text:
@@ -634,7 +648,13 @@ def _build_extract_messages(
     if auxiliary_text and segment_index == 1:
         parts.extend(["", "<辅助与部门数据>", auxiliary_text[:2000], "</辅助与部门数据>"])
     if survey_text and segment_index == 1:
-        parts.extend(["", "<农户发展意愿问卷（未来发展辅助）>", survey_text[:1800], "</农户发展意愿问卷（未来发展辅助）>"])
+        parts.extend([
+            "",
+            "<农户发展意愿问卷（未来发展辅助）>",
+            survey_text[:1800],
+            "</农户发展意愿问卷（未来发展辅助）>",
+            "提示：请通读上方发展意愿并务必输出 survey_intent（提取具体种植作物 planting_items、养殖品种 breeding_items、技能 skill_topics、贷款 loan_intent、公益岗 public_job_intent、创业 entrepreneurship_intent 及其他未来方向 other_future_topics）。",
+        ])
     if structured_fam is not None:
         summary = {
             k: v for k, v in {
@@ -680,6 +700,7 @@ def _merge_segment_llm_payloads(payloads: list[dict[str, Any]]) -> dict[str, Any
         "has_industry_need": False,
         "auxiliary_insights": [],
         "future_willingness_hints": [],
+        "survey_intent": {},
         "uncertain_needs": [],
         "intent_signals": [],
         "resolved_needs": [],
@@ -738,6 +759,21 @@ def _merge_segment_llm_payloads(payloads: list[dict[str, Any]]) -> dict[str, Any
             for k, v in p["evidence"].items():
                 if isinstance(v, str) and v.strip():
                     merged["evidence"][k] = v.strip()
+
+        if isinstance(p.get("survey_intent"), dict) and p["survey_intent"]:
+            si_dst = merged.setdefault("survey_intent", {})
+            si_src = p["survey_intent"]
+            for s_list_k in ("planting_items", "breeding_items", "skill_topics", "other_future_topics", "work_location_hints"):
+                for v in si_src.get(s_list_k) or []:
+                    vs = str(v or "").strip()
+                    if vs and vs not in si_dst.setdefault(s_list_k, []):
+                        si_dst[s_list_k].append(vs)
+            for s_bool_k in ("has_willingness", "public_job_intent", "loan_intent", "entrepreneurship_intent", "suppress_planting"):
+                if si_src.get(s_bool_k) is True:
+                    si_dst[s_bool_k] = True
+            for mi in si_src.get("member_intents") or []:
+                if isinstance(mi, dict):
+                    si_dst.setdefault("member_intents", []).append(mi)
 
         for lm in p.get("members") or []:
             if not isinstance(lm, dict):
@@ -987,6 +1023,31 @@ def merge_llm_facts_safely(
                 future_hints.append(fh_s[:60])
                 if fh_s[:40] not in clues["query_terms"]:
                     clues["query_terms"].append(fh_s[:40])
+
+    # 将大模型动态抽取的开放式发展意愿（不依赖固定问答模板）融合进 survey_profile，驱动三级分类政策召回与未来辅助推荐
+    llm_survey_intent = llm_payload.get("survey_intent")
+    if isinstance(llm_survey_intent, dict) and llm_survey_intent:
+        merged_survey = SurveyInterpreter.merge_llm_survey_intent(
+            eligibility_facts.get("survey_profile") or extracted_facts.get("survey_profile"),
+            llm_survey_intent,
+            household_members=eligibility_facts.get("members") or [],
+            extra_future_hints=raw_future_hints,
+        )
+        if merged_survey and merged_survey.get("has_survey"):
+            eligibility_facts["survey_profile"] = merged_survey
+            extracted_facts["survey_profile"] = merged_survey
+            for kw in merged_survey.get("retrieval_keywords") or []:
+                if kw and kw not in clues["query_terms"]:
+                    clues["query_terms"].append(kw)
+            s_dirs = merged_survey.get("directives") or {}
+            if (s_dirs.get("supplement_planting") or s_dirs.get("supplement_breeding")) and "产业帮扶" not in clues["uncertain_needs"]:
+                clues["uncertain_needs"].append("产业帮扶")
+            if (s_dirs.get("supplement_skill") or s_dirs.get("prefer_entrepreneurship")) and "就业帮扶" not in clues["uncertain_needs"]:
+                clues["uncertain_needs"].append("就业帮扶")
+            if s_dirs.get("supplement_public_job") and "公益岗位帮扶" not in clues["uncertain_needs"]:
+                clues["uncertain_needs"].append("公益岗位帮扶")
+            if s_dirs.get("prefer_micro_loan") and "金融帮扶" not in clues["uncertain_needs"]:
+                clues["uncertain_needs"].append("金融帮扶")
 
     # 4. Poverty causes / health / needs / resolved_needs / intent_signals
     # 模型产出的致贫原因先按官方 10 项口径归一，原文直接出现或有客观事实锚点即采纳

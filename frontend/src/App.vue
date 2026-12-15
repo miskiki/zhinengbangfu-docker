@@ -1519,6 +1519,15 @@
                 line-height: 1.7;
               "
             >
+              <div v-if="activePolicyDetail.match_context" style="color: #1d3b2f; margin-bottom: 4px">
+                <strong>受益对象：</strong>
+                {{
+                  (activePolicyDetail.match_context.beneficiaries || [])
+                    .map((b: any) => String(b?.role_name || '').trim())
+                    .filter(Boolean)
+                    .join('、') || '整户'
+                }}
+              </div>
               <div v-if="activePolicyDetail.match_context.matched_reasons?.length" style="color: #214e3f">
                 <div
                   v-for="(reason, rIdx) in activePolicyDetail.match_context.matched_reasons"
@@ -2002,7 +2011,9 @@ function formatPendingVerifyText(fields?: string[], beneficiaries?: Array<{ role
   if (!cleaned.length) return ''
   const names = Array.from(
     new Set((beneficiaries || []).map((b) => String(b?.role_name || '').trim()).filter(Boolean)),
-  ).join('、')
+  )
+    .filter((n) => n !== '整户')
+    .join('、')
   const hhFields = cleaned.filter((s) => isHouseholdPendingField(s))
   const memFields = cleaned.filter((s) => !isHouseholdPendingField(s))
   if (names) {

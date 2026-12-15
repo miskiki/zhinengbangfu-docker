@@ -150,6 +150,14 @@ class HybridPolicyRetriever:
         if primary:
             queries.append(primary)
 
+        survey_prof = family_facts.get("survey_profile")
+        if isinstance(survey_prof, dict) and survey_prof.get("has_survey"):
+            s_kws = [str(k).strip() for k in (survey_prof.get("retrieval_keywords") or []) if str(k).strip()]
+            if s_kws:
+                sub_s = " ".join(p for p in (region_str, ident_str, " ".join(s_kws[:10])) if p).strip()[:320]
+                if sub_s and sub_s not in queries and len(queries) < max_queries:
+                    queries.append(sub_s)
+
         for rn in resolved_needs:
             if not isinstance(rn, dict):
                 continue
@@ -784,9 +792,12 @@ class HybridPolicyRetriever:
                 struct_score += 3.2
             if pm.category_2 and any(c in pm.category_2 for c in expanded_terms):
                 struct_score += 2.0
-            # 三级分类是更细的品种/子类特征，命中时额外加分（省级政策无三级分类则跳过）
-            if pm.category_3 and any(c in pm.category_3 for c in expanded_terms):
-                struct_score += 1.2
+            # 三级分类是更细的品种/子类特征，命中时额外强加分（省级政策无三级分类则跳过）
+            if pm.category_3 and any(
+                (c == pm.category_3 or (len(c) >= 2 and (c in pm.category_3 or (len(pm.category_3) >= 2 and pm.category_3 in c))))
+                for c in expanded_terms
+            ):
+                struct_score += 2.8
             # 语义画像命中家庭致贫原因时加分（画像缺失则不加分，不影响原有逻辑）
             _profile = _ret_profile_map.get(ver_id) or getattr(pm, "_cause_profile", None)
             if _profile and fam_causes:

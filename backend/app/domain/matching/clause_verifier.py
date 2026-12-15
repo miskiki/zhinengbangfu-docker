@@ -145,11 +145,11 @@ def attach_deterministic_dual_evidence(
         else:
             p_quote = f"{row.get('measure_title', '')}（{row.get('region_text', '江西省')}）"
 
-        dual_reason = _format_dual_evidence_reason(ben_role or "整户", h_quote, p_quote)
+        # 整户或多人共同受益时不再给双边证据加单个 [成员名] 前缀，避免展示重复
+        ev_subject = ben_role if (len(bens) == 1 and ben_role and ben_role not in ("整户", "全家", "家庭")) else "整户"
+        dual_reason = _format_dual_evidence_reason(ev_subject, h_quote, p_quote)
         if dual_reason and dual_reason not in reasons:
             row["matched_reasons"] = [*reasons, dual_reason]
-            if "家庭依据：" not in (row.get("short_summary") or ""):
-                row["short_summary"] = f"{row.get('short_summary') or ''} ｜ {dual_reason}".strip(" ｜ ")
 
 
 async def verify_candidates_with_llm(

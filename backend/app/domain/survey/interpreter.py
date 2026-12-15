@@ -43,7 +43,7 @@ SKILL_SYNONYMS: dict[str, list[str]] = {
 }
 
 _SURVEY_HEADER_RE = re.compile(
-    r"(?:农户)?发展意愿(?:调研)?问卷|家庭资源情况\s*[：:\n]|"
+    r"(?:农户)?(?:发展|帮扶)?意愿(?:调研|调查)?(?:问卷|表|记录)|(?:入户随访|农户)?(?:发展|帮扶)意向|家庭资源情况\s*[：:\n]|"
     r"(?:^|\n)\s*问\s*[：:\s]\s*(?:家庭资源情况|为了增加[你您]家的收入)"
 )
 
@@ -232,6 +232,7 @@ class SurveyInterpreter:
                 "prefer_micro_loan": False,
                 "prefer_entrepreneurship": False,
                 "work_location_hints": [],
+                "target_other_topics": [],
             },
         }
 
@@ -493,6 +494,7 @@ class SurveyInterpreter:
             "q7_skill_intent": None,
             "q7_skill_types": [],
             "q8_public_job_intent": None,
+            "other_topics": [],
             "score": 0.0,
             "level": "低意愿",
         }
@@ -517,9 +519,9 @@ class SurveyInterpreter:
                 target["q2_farming_type"] = "BOTH"
             else:
                 target["q2_farming_type"] = source["q2_farming_type"]
-        for list_key in ("q3_plant_types", "q4_breed_types", "q7_skill_types"):
+        for list_key in ("q3_plant_types", "q4_breed_types", "q7_skill_types", "other_topics"):
             for item in source.get(list_key) or []:
-                if item not in target[list_key]:
+                if item not in target.setdefault(list_key, []):
                     target[list_key].append(item)
 
     @classmethod
@@ -678,33 +680,35 @@ class SurveyInterpreter:
                 "BOTH" if mem["q2_farming_type"] == "PLANTING" else "BREEDING"
             )
 
-        # Q3: 具体种植品类 (如 "计划具体种植茶叶"、"计划具体种植油茶、水稻" 或 Q="县里有些种植补助..." A="油茶")
+        # Q3: 具体种植品类 (兼容标准模板及自由表述，如 "计划具体种植茶叶"、"打算种点油茶和中药材" 或问答形式)
         m_plant = re.search(
-            r"计划具体种植【?([\u4e00-\u9fa5A-Za-z0-9、，,/（）()]+?)】?(?:[。；;]|$)", a
+            r"(?:计划具体种植|具体种植|明确种植|打算种植|准备种植|想种植|愿意种植|计划种|打算种|准备种|想种|愿意种)(?:点|些|一些)?【?([\u4e00-\u9fa5A-Za-z0-9、，,/（）()和与及]+?)】?(?:[，,。；;]|$)",
+            a,
         )
-        if m_plant:
+        if m_plant and not re.search(r"不想种|不愿意种|不打算种", a):
             cls._add_subtypes(mem["q3_plant_types"], m_plant.group(1))
             mem["q2_farming_type"] = (
                 "BOTH" if mem["q2_farming_type"] == "BREEDING" else "PLANTING"
             )
-        elif "种植补助" in q or "具体种点什么" in q:
-            cleaned = re.sub(r"^(?:计划具体种植|具体种植|明确种植|想种|种)\s*", "", a).strip("。；; ")
+        elif "种植补助" in q or "具体种点什么" in q or ("种植" in q and any(w in q for w in ("什么", "品种", "作物", "品类"))):
+            cleaned = re.sub(r"^(?:计划具体种植|具体种植|明确种植|打算种植|想种|愿意种|种)\s*", "", a).strip("。；; ")
             cls._add_subtypes(mem["q3_plant_types"], cleaned)
             mem["q2_farming_type"] = (
                 "BOTH" if mem["q2_farming_type"] == "BREEDING" else "PLANTING"
             )
 
-        # Q4: 具体养殖品类 (如 "计划具体养殖鸡"、"计划具体养殖生猪、肉牛" 或 Q="县里有些养殖补助..." A="生猪")
+        # Q4: 具体养殖品类 (兼容标准模板及自由表述，如 "计划具体养殖鸡"、"想养几头肉牛和蜜蜂" 或问答形式)
         m_breed = re.search(
-            r"计划具体养殖【?([\u4e00-\u9fa5A-Za-z0-9、，,/（）()]+?)】?(?:[。；;]|$)", a
+            r"(?:计划具体养殖|具体养殖|明确养殖|打算养殖|准备养殖|想养殖|愿意养殖|计划养|打算养|准备养|想养|愿意养)(?:点|些|一些|几头|几只|几箱|几亩)?【?([\u4e00-\u9fa5A-Za-z0-9、，,/（）()和与及]+?)】?(?:[，,。；;]|$)",
+            a,
         )
-        if m_breed:
+        if m_breed and not re.search(r"不想养|不愿意养|不打算养", a):
             cls._add_subtypes(mem["q4_breed_types"], m_breed.group(1))
             mem["q2_farming_type"] = (
                 "BOTH" if mem["q2_farming_type"] == "PLANTING" else "BREEDING"
             )
-        elif "养殖补助" in q or "具体养点什么" in q:
-            cleaned = re.sub(r"^(?:计划具体养殖|具体养殖|明确养殖|想养|养)\s*", "", a).strip("。；; ")
+        elif "养殖补助" in q or "具体养点什么" in q or ("养殖" in q and any(w in q for w in ("什么", "品种", "家畜", "家禽", "品类"))):
+            cleaned = re.sub(r"^(?:计划具体养殖|具体养殖|明确养殖|打算养殖|想养|愿意养|养)\s*", "", a).strip("。；; ")
             cls._add_subtypes(mem["q4_breed_types"], cleaned)
             mem["q2_farming_type"] = (
                 "BOTH" if mem["q2_farming_type"] == "PLANTING" else "BREEDING"
@@ -755,7 +759,7 @@ class SurveyInterpreter:
     def _add_subtypes(target_list: list[str], raw_val: str) -> None:
         """把“粮油作物（水稻、油菜）”这类带子类的选项拆分为具体品类追加到目标列表。"""
         cleaned = re.sub(r"对应县级帮扶工具箱.*?选项内容|项目|补助|补贴", "", raw_val)
-        for part in re.split(r"[、，,/;；\s]+", cleaned):
+        for part in re.split(r"[、，,/;；\s和与及]+", cleaned):
             item = part.strip("【】（）()。 ")
             if item and item not in ("无", "其他") and item not in target_list:
                 target_list.append(item)
@@ -794,6 +798,7 @@ class SurveyInterpreter:
                 mem.get("q6_work_location") is not None,
                 mem.get("q7_skill_intent") is not None,
                 mem.get("q8_public_job_intent") is not None,
+                bool(mem.get("other_topics")),
             ]
         )
 
@@ -853,6 +858,7 @@ class SurveyInterpreter:
         prefer_micro_loan = False
         prefer_entrepreneurship = False
         work_locations: list[str] = []
+        other_topics: list[str] = []
 
         for m in members:
             q1 = m.get("q1_income_way")
@@ -892,6 +898,11 @@ class SurveyInterpreter:
             if m.get("q8_public_job_intent") is True:
                 supplement_public_job = True
 
+            for ot in m.get("other_topics") or []:
+                ot_clean = str(ot or "").strip()
+                if ot_clean and ot_clean not in other_topics:
+                    other_topics.append(ot_clean)
+
         # 核心规则1：若个人意向为创业/外出务工，且户内没有任何成员表达种植意向，则弱化种植业政策
         suppress_planting = bool(has_non_farming_work_or_biz and not has_planting)
 
@@ -909,6 +920,7 @@ class SurveyInterpreter:
             "prefer_micro_loan": prefer_micro_loan,
             "prefer_entrepreneurship": prefer_entrepreneurship,
             "work_location_hints": work_locations,
+            "target_other_topics": other_topics,
         }
 
     @staticmethod
@@ -946,6 +958,8 @@ class SurveyInterpreter:
                 tags.append("公益岗")
             if m.get("q5_loan_intent") == "WILLING":
                 tags.append("愿申免息贷")
+            if m.get("other_topics"):
+                tags.append(f"意向({'/'.join(m['other_topics'][:3])})")
             tag_str = "+".join(tags) if tags else "已填报"
             score_val = int(m["score"]) if float(m["score"]).is_integer() else m["score"]
             m_descs.append(f"{m['member_name']}({tag_str}·{score_val}分)")
@@ -977,7 +991,263 @@ class SurveyInterpreter:
             kws.extend(["金融帮扶", "小额信贷", "贴息"])
         if directives["prefer_entrepreneurship"]:
             kws.extend(["就业帮扶", "创业", "一次性创业补贴", "创业奖补", "创业培训"])
+        for ot in directives.get("target_other_topics") or []:
+            if ot and ot not in kws:
+                kws.append(ot)
         if other_willingness and other_willingness not in ("无", "没有", "暂无"):
             kws.append(other_willingness[:24])
         return list(dict.fromkeys(kws))
+
+    @classmethod
+    def merge_llm_survey_intent(
+        cls,
+        existing_profile: Optional[dict[str, Any]],
+        llm_survey_intent: Optional[dict[str, Any]],
+        *,
+        household_members: Optional[list[dict[str, Any]]] = None,
+        extra_future_hints: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        """把大模型动态抽取的开放式发展意愿（不依赖固定问答模板）安全合并进 survey_profile。
+
+        中文说明：当外部系统或对话传入的农户发展意愿问卷仅沿用大体框架、措辞/题目与模板不一致时，
+        通过大模型读取并抽取具体种植作物、养殖家畜、技能培训、公益岗、小额贷款、创业及其他未来方向，
+        与确定性解析结果合并生成完整的 survey_profile、directives 与 retrieval_keywords。
+        """
+        base = existing_profile if isinstance(existing_profile, dict) else cls.empty_profile()
+        intent = llm_survey_intent if isinstance(llm_survey_intent, dict) else {}
+        if not intent:
+            return base
+
+        def _clean_str_list(raw_val: Any) -> list[str]:
+            """将字符串或列表清洗为去重后的非空短语列表。"""
+            if not raw_val:
+                return []
+            raw_items = [raw_val] if isinstance(raw_val, str) else (list(raw_val) if isinstance(raw_val, list) else [])
+            out: list[str] = []
+            for it in raw_items:
+                for sub in re.split(r"[、，,/;；]+", str(it or "").strip()):
+                    s = sub.strip("【】（）()。 ")
+                    if s and s not in ("无", "没有", "暂无", "其他", "不详") and s not in out:
+                        out.append(s[:24])
+            return out
+
+        top_plants = _clean_str_list(intent.get("planting_items") or intent.get("plant_types"))
+        top_breeds = _clean_str_list(intent.get("breeding_items") or intent.get("breed_types"))
+        top_skills = _clean_str_list(intent.get("skill_topics") or intent.get("skill_types"))
+        top_others = _clean_str_list(intent.get("other_future_topics") or intent.get("other_topics"))
+        top_work_locs = _clean_str_list(intent.get("work_location_hints"))
+        top_public_job = intent.get("public_job_intent")
+        top_loan = intent.get("loan_intent")
+        top_ent = intent.get("entrepreneurship_intent")
+        top_suppress = intent.get("suppress_planting")
+        raw_mem_intents = intent.get("member_intents") if isinstance(intent.get("member_intents"), list) else []
+
+        has_any_signal = bool(
+            intent.get("has_willingness") is True
+            or top_plants
+            or top_breeds
+            or top_skills
+            or top_others
+            or top_public_job is True
+            or top_loan is True
+            or top_ent is True
+            or top_suppress is True
+            or raw_mem_intents
+        )
+        if not has_any_signal:
+            return base
+
+        hh_members = household_members or []
+        member_records = [dict(m) for m in (base.get("member_surveys") or [])]
+        for mr in member_records:
+            mr.setdefault("other_topics", [])
+        by_name = {m.get("member_name"): m for m in member_records if m.get("member_name")}
+
+        def _norm_income_way(raw_w: Any) -> Optional[str]:
+            """把模型输出的增收方式文本归一为标准枚举。"""
+            w = str(raw_w or "").strip().upper()
+            if w in ("FARMING", "在家务农", "务农"):
+                return "FARMING"
+            if w in ("MIGRANT_WORK", "外出打工", "外出务工", "务工", "打工"):
+                return "MIGRANT_WORK"
+            if w in ("ENTREPRENEURSHIP", "创业", "自主创业"):
+                return "ENTREPRENEURSHIP"
+            if w in ("NONE", "都不想", "无"):
+                return "NONE"
+            return None
+
+        def _norm_work_loc(raw_l: Any) -> Optional[str]:
+            """把务工地点倾向归一为标准枚举。"""
+            s = str(raw_l or "").strip().upper()
+            if s in ("NEARBY", "就近", "村里", "乡镇", "村里/乡镇就近"):
+                return "NEARBY"
+            if s in ("IN_PROVINCE", "省内", "本省内"):
+                return "IN_PROVINCE"
+            if s in ("OUT_PROVINCE", "省外", "外省"):
+                return "OUT_PROVINCE"
+            if s in ("UNDECIDED", "没想好"):
+                return "UNDECIDED"
+            return None
+
+        def _find_or_create_member(m_name: str) -> dict[str, Any]:
+            """按姓名或包含关系复用已有成员意愿记录，未命中时新建。"""
+            clean = (m_name or "").strip() or "家庭成员"
+            if clean in by_name:
+                return by_name[clean]
+            bare = clean.lstrip("*").split("（")[0].strip()
+            for k, rec in by_name.items():
+                kb = str(k or "").lstrip("*").split("（")[0].strip()
+                if bare and kb and (bare in kb or kb in bare):
+                    return rec
+            rec = cls._new_member_record(clean)
+            member_records.append(rec)
+            by_name[clean] = rec
+            return rec
+
+        for mi in raw_mem_intents:
+            if not isinstance(mi, dict):
+                continue
+            m_name = str(mi.get("member") or mi.get("member_name") or "").strip() or (
+                hh_members[0].get("role_name") if len(hh_members) == 1 else "家庭成员"
+            )
+            rec = _find_or_create_member(m_name)
+            inc_way = _norm_income_way(mi.get("income_way"))
+            if inc_way and not rec.get("q1_income_way"):
+                rec["q1_income_way"] = inc_way
+            m_plants = _clean_str_list(mi.get("planting_items"))
+            m_breeds = _clean_str_list(mi.get("breeding_items"))
+            m_skills = _clean_str_list(mi.get("skill_topics"))
+            m_others = _clean_str_list(mi.get("other_topics") or mi.get("other_future_topics"))
+            for pt in m_plants:
+                if pt not in rec["q3_plant_types"]:
+                    rec["q3_plant_types"].append(pt)
+            for bt in m_breeds:
+                if bt not in rec["q4_breed_types"]:
+                    rec["q4_breed_types"].append(bt)
+            if m_plants and m_breeds:
+                rec["q2_farming_type"] = "BOTH"
+            elif m_plants:
+                rec["q2_farming_type"] = "BOTH" if rec.get("q2_farming_type") == "BREEDING" else "PLANTING"
+            elif m_breeds:
+                rec["q2_farming_type"] = "BOTH" if rec.get("q2_farming_type") == "PLANTING" else "BREEDING"
+            if m_skills:
+                rec["q7_skill_intent"] = True
+                for sk in m_skills:
+                    if sk not in rec["q7_skill_types"]:
+                        rec["q7_skill_types"].append(sk)
+            if mi.get("public_job_intent") is True:
+                rec["q8_public_job_intent"] = True
+            if mi.get("loan_intent") is True:
+                rec["q5_loan_intent"] = "WILLING"
+            if mi.get("entrepreneurship_intent") is True and not rec.get("q1_income_way"):
+                rec["q1_income_way"] = "ENTREPRENEURSHIP"
+            wloc = _norm_work_loc(mi.get("work_location"))
+            if wloc and not rec.get("q6_work_location"):
+                rec["q6_work_location"] = wloc
+            for ot in m_others:
+                if ot not in rec.setdefault("other_topics", []):
+                    rec["other_topics"].append(ot)
+
+        # 将顶层聚合意向同步落位到成员记录（覆盖自由问卷未分成员书写的情形）
+        has_top_unassigned = bool(
+            top_plants or top_breeds or top_skills or top_others
+            or top_public_job is True or top_loan is True or top_ent is True or top_work_locs
+        )
+        if has_top_unassigned:
+            default_holder = (
+                member_records[0]
+                if member_records
+                else _find_or_create_member(
+                    str(hh_members[0].get("role_name")) if len(hh_members) == 1 and hh_members[0].get("role_name") else "本户"
+                )
+            )
+            for pt in top_plants:
+                if pt not in default_holder["q3_plant_types"]:
+                    default_holder["q3_plant_types"].append(pt)
+            for bt in top_breeds:
+                if bt not in default_holder["q4_breed_types"]:
+                    default_holder["q4_breed_types"].append(bt)
+            if top_plants and top_breeds:
+                default_holder["q2_farming_type"] = "BOTH"
+            elif top_plants:
+                default_holder["q2_farming_type"] = "BOTH" if default_holder.get("q2_farming_type") == "BREEDING" else "PLANTING"
+            elif top_breeds:
+                default_holder["q2_farming_type"] = "BOTH" if default_holder.get("q2_farming_type") == "PLANTING" else "BREEDING"
+            if top_skills:
+                default_holder["q7_skill_intent"] = True
+                for sk in top_skills:
+                    if sk not in default_holder["q7_skill_types"]:
+                        default_holder["q7_skill_types"].append(sk)
+            if top_public_job is True:
+                default_holder["q8_public_job_intent"] = True
+            if top_loan is True:
+                default_holder["q5_loan_intent"] = "WILLING"
+            if top_ent is True and not default_holder.get("q1_income_way"):
+                default_holder["q1_income_way"] = "ENTREPRENEURSHIP"
+            for wl in top_work_locs:
+                nw = _norm_work_loc(wl)
+                if nw and not default_holder.get("q6_work_location"):
+                    default_holder["q6_work_location"] = nw
+            for ot in top_others:
+                if ot not in default_holder.setdefault("other_topics", []):
+                    default_holder["other_topics"].append(ot)
+
+        scored_members: list[dict[str, Any]] = []
+        for idx, mem in enumerate(member_records, start=1):
+            linked_ref, linked_role = cls._link_household_member(
+                mem.get("member_name") or f"问卷成员{idx}",
+                hh_members,
+                idx,
+            )
+            mem["matched_member_ref_id"] = mem.get("matched_member_ref_id") or linked_ref
+            mem["matched_role_name"] = mem.get("matched_role_name") or linked_role
+            cls._score_member_survey(mem)
+            # 自由问卷仅写明其他未来方向（如农机/林下经济/电商）时给予中等意愿基准分
+            if mem.get("score", 0.0) == 0.0 and mem.get("other_topics"):
+                mem["score"] = 6.0
+                mem["level"] = _willingness_level(6.0)
+            if cls._has_meaningful_answers(mem):
+                scored_members.append(mem)
+
+        if not scored_members:
+            return base
+
+        total_score = round(sum(m["score"] for m in scored_members) / len(scored_members), 2)
+        household_level = _willingness_level(total_score)
+        directives = cls._build_directives(scored_members)
+        # 若模型明确判定仅务工/创业且无任何种植意向，遵循 suppress_planting
+        if top_suppress is True and not directives["supplement_planting"]:
+            directives["suppress_planting"] = True
+        if top_loan is True:
+            directives["prefer_micro_loan"] = True
+        if top_ent is True:
+            directives["prefer_entrepreneurship"] = True
+        for wl in top_work_locs:
+            nw = _norm_work_loc(wl)
+            if nw and nw not in directives["work_location_hints"]:
+                directives["work_location_hints"].append(nw)
+
+        family_resources = dict(base.get("family_resources") or {})
+        other_will = str(base.get("other_willingness") or "").strip()
+        if not other_will and extra_future_hints:
+            other_will = "；".join(str(x).strip() for x in extra_future_hints[:3] if str(x).strip())
+        elif not other_will and directives["target_other_topics"]:
+            other_will = "、".join(directives["target_other_topics"][:4])
+
+        summary_label = cls._build_summary_label(
+            scored_members, total_score, household_level, family_resources
+        )
+        retrieval_keywords = cls._build_retrieval_keywords(directives, other_will)
+        return {
+            "has_survey": True,
+            "source": "LLM_ENHANCED" if base.get("has_survey") else "LLM_DYNAMIC",
+            "family_resources": family_resources,
+            "member_surveys": scored_members,
+            "household_total_score": total_score,
+            "household_willingness_level": household_level,
+            "other_willingness": other_will,
+            "summary_label": summary_label,
+            "retrieval_keywords": retrieval_keywords,
+            "directives": directives,
+        }
 

@@ -49,8 +49,10 @@ from app.domain.matching.policy_guards import (
 from app.infrastructure.models.scheduler import ExecutionBudget, ModelCallResult, ModelScheduler
 from app.domain.matching.recommendations import (
     classify_policy_result,
+    consolidate_matched_reasons,
     explicit_policy_reference,
     has_substantive_evidence,
+    normalize_whole_household_beneficiaries,
     restricted_lead_audience,
     source_mentions_identity,
 )
@@ -1281,7 +1283,14 @@ async def evaluate_family_recommendations(
     can_develop = household_has_labor(eligibility_facts) and (
         household_is_unemployed(eligibility_facts) or is_partial_labor_safeguard_household(eligibility_facts)
     )
-    supplement_counts = {"PLANTING": 0, "BREEDING": 0, "SKILL": 0, "PUBLIC_JOB": 0}
+    supplement_counts = {"PLANTING": 0, "BREEDING": 0, "SKILL": 0, "PUBLIC_JOB": 0, "OTHER_FUTURE": 0}
+    survey_future_crops = list(dict.fromkeys([
+        *(survey_directives.get("target_plant_subtypes") or []),
+        *(survey_directives.get("expanded_plant_terms") or []),
+        *(survey_directives.get("target_breed_subtypes") or []),
+        *(survey_directives.get("expanded_breed_terms") or []),
+        *(survey_directives.get("target_other_topics") or []),
+    ]))
     demoted_count = 0
 
     for cand in candidates:
@@ -1422,11 +1431,12 @@ async def evaluate_family_recommendations(
                     family_facts=eligibility_facts,
                 )
 
+            _norm_cat_pre = version.get("norm_category") if version.get("norm_category") is not None else normalize_category(pm.category_1)
             if (
                 survey_active
                 and v_survey_tag
                 and v_survey_tag.startswith("SUPPLEMENT_")
-                and eval_res["eligibility_status"] == "MATCHED_CONDITIONS"
+                and not (is_whole_no_labor and _norm_cat_pre in DEVELOPMENT_CATEGORIES)
                 and bool(version["source_ref_ids"])
                 and (version["region_verdict"] == "TRUE" or not eligibility_facts.get("region"))
                 # 若家庭无帮扶身份且政策属于倾斜性扶贫政策，不突破身份门槛强行增补
@@ -1448,20 +1458,73 @@ async def evaluate_family_recommendations(
                     supp_group = "SKILL"
                 elif v_survey_tag == "SUPPLEMENT_PUBLIC_JOB":
                     supp_group = "PUBLIC_JOB"
+                elif v_survey_tag == "SUPPLEMENT_OTHER_FUTURE":
+                    supp_group = "OTHER_FUTURE"
 
                 if supp_group and supplement_counts[supp_group] < 2:
-                    # 每个增补方向最多 2 条，防止问卷意愿把同类政策刷满整个推荐表
-                    supp_reason = SurveyOptimizer.build_supplement_reason(
-                        v_survey_tag, pm, survey_profile
-                    )
-                    prior_reasons = [
-                        r for r in (eval_res.get("matched_reasons") or []) if r != supp_reason
-                    ]
-                    eval_res = {
-                        **eval_res,
-                        "matched_reasons": [supp_reason, *prior_reasons],
-                    }
-                    is_survey_supplemented = True
+                    can_supplement = eval_res["eligibility_status"] == "MATCHED_CONDITIONS"
+                    # 面向未来的种植/养殖/开放式产业意愿增补：
+                    # 家庭当前档案尚未实际种养该作物/家畜时，规则引擎会在 has_industry_need / industry_crops 上判不符；
+                    # 这里仅对未来种养意愿字段做受控探测重评，属地、身份、劳动能力、年龄、排他条款等硬条件依然严格由规则引擎把关！
+                    if (
+                        not can_supplement
+                        and supp_group in ("PLANTING", "BREEDING", "OTHER_FUTURE")
+                        and not is_whole_no_labor
+                        and prv
+                        and prv.status == "APPROVED"
+                    ):
+                        policy_crop_tags = (
+                            extract_industry_crops(
+                                pm.canonical_name or "",
+                                pm.category_3 or "",
+                                pmv.conditions_text or "",
+                            )
+                            if v_survey_tag in ("SUPPLEMENT_PLANTING_EXACT", "SUPPLEMENT_BREEDING_EXACT", "SUPPLEMENT_OTHER_FUTURE")
+                            else []
+                        )
+                        probe_crops = list(dict.fromkeys([
+                            *(eval_facts.get("industry_crops") or []),
+                            *survey_future_crops,
+                            *policy_crop_tags,
+                            *([str(pm.category_3).strip()] if pm.category_3 and v_survey_tag.endswith("_EXACT") else []),
+                        ]))
+                        future_probe_facts = {
+                            **eval_facts,
+                            "has_industry_need": True,
+                            "industry_crops": probe_crops,
+                        }
+                        future_eval = DeterministicRuleEngine.evaluate_measure(
+                            rule_json=rule,
+                            approval_state=prv.status,
+                            family_facts=future_probe_facts,
+                            ask_unrelated_disability=False,
+                        )
+                        if future_eval.get("eligibility_status") == "MATCHED_CONDITIONS":
+                            # 把探测出的“存在农业种植/养殖”改写为清晰的未来意向表述，避免误导为当前已在种养
+                            cleaned_future_reasons = [
+                                r.replace("种养品种匹配", "意向三级品种匹配")
+                                for r in (future_eval.get("matched_reasons") or [])
+                                if "存在农业种植/养殖产业发展意愿或规模" not in r
+                            ]
+                            eval_res = {
+                                **future_eval,
+                                "matched_reasons": cleaned_future_reasons,
+                            }
+                            can_supplement = True
+
+                    if can_supplement:
+                        # 每个增补方向最多 2 条，防止问卷意愿把同类政策刷满整个推荐表
+                        supp_reason = SurveyOptimizer.build_supplement_reason(
+                            v_survey_tag, pm, survey_profile
+                        )
+                        prior_reasons = [
+                            r for r in (eval_res.get("matched_reasons") or []) if r != supp_reason
+                        ]
+                        eval_res = {
+                            **eval_res,
+                            "matched_reasons": [supp_reason, *prior_reasons],
+                        }
+                        is_survey_supplemented = True
 
             if (
                 survey_active
@@ -1538,6 +1601,8 @@ async def evaluate_family_recommendations(
                     supplement_counts["SKILL"] += 1
                 elif v_survey_tag == "SUPPLEMENT_PUBLIC_JOB":
                     supplement_counts["PUBLIC_JOB"] += 1
+                elif v_survey_tag == "SUPPLEMENT_OTHER_FUTURE":
+                    supplement_counts["OTHER_FUTURE"] += 1
 
             if bucket == "items" and is_survey_demoted:
                 # 仅对已入正式推荐项的种植类政策降权；待核实线索不加降权说明，避免误导
@@ -1558,14 +1623,24 @@ async def evaluate_family_recommendations(
             display_title = clean_canonical
             if (
                 clean_cat3
+                and clean_cat3 not in ("无", "其他", "通用")
                 and clean_cat3 not in clean_canonical
                 and (
                     (survey_active and is_survey_supplemented)
-                    or (pm.category_1 == "产业帮扶" and any(k in clean_canonical for k in ("种植业补助", "养殖业补助", "产业奖补", "产业直补")))
+                    or pm.category_1 == "产业帮扶"
                 )
             ):
-                # 名称过于笼统的补助类政策补上二三级分类，便于经办人区分具体补贴品种
-                sub_label = f"{clean_cat2}·{clean_cat3}" if (survey_active and is_survey_supplemented and clean_cat2) else clean_cat3
+                # 名称过于笼统或产业类补助补上二三级分类，确保精准到政策三级分类（如种植业·油茶、养殖业·肉牛）
+                sub_label = (
+                    f"{clean_cat2}·{clean_cat3}"
+                    if (
+                        clean_cat2
+                        and clean_cat2 != clean_cat3
+                        and clean_cat3 not in clean_cat2
+                        and clean_cat2 not in clean_canonical
+                    )
+                    else clean_cat3
+                )
                 display_title = f"{clean_canonical}（{sub_label}）"
 
             # 计算多维优先级分层：0=核心刚需/意愿增补直接命中，1=身份倾斜命中，2=其他普惠
@@ -1599,6 +1674,7 @@ async def evaluate_family_recommendations(
                 }
 
             # 推荐表精简摘要：仅保留补助标准与符合对象（系统内部与外部接口统一口径，不使用“福利”等口语词汇）
+            # 注：整户归一化放在 3.55（条款核验之后）执行，避免阻断条款核验为户级医疗政策回填具体患病受益人
             _ben_names = list(dict.fromkeys(
                 str(b.get("role_name") or "").strip()
                 for b in (eval_res.get("beneficiaries") or [])
@@ -1809,6 +1885,32 @@ async def evaluate_family_recommendations(
         enabled=eff_use_clause_verify,
         extract_status=extract_status,
     )
+    # 3.55 统一收敛受益对象（全员符合一律归一为「整户」）并去重精简匹配依据（消除重复 [成员名] 前缀堆砌）
+    _hh_members_for_norm = eligibility_facts.get("members") or []
+    _hh_size_for_norm = eligibility_facts.get("household_size")
+    for _row in [*items_dto, *policy_leads]:
+        _nb, _is_wh = normalize_whole_household_beneficiaries(
+            _row.get("beneficiaries"),
+            _hh_members_for_norm,
+            household_size=_hh_size_for_norm,
+        )
+        _row["beneficiaries"] = _nb
+        _row["matched_reasons"] = consolidate_matched_reasons(
+            _row.get("matched_reasons"),
+            _nb,
+            is_whole_household=_is_wh,
+        )
+        _ben_lbl = "整户" if _is_wh else "、".join(
+            dict.fromkeys(str(b.get("role_name") or "").strip() for b in _nb if b.get("role_name"))
+        ) or "整户"
+        _cur_sum = str(_row.get("short_summary") or "")
+        if "符合对象：" in _cur_sum:
+            _row["short_summary"] = re.sub(r"符合对象：[^｜]+", f"符合对象：{_ben_lbl}", _cur_sum).strip()
+        elif _cur_sum:
+            _row["short_summary"] = f"{_cur_sum} ｜ 符合对象：{_ben_lbl}"
+        else:
+            _row["short_summary"] = f"符合对象：{_ben_lbl}"
+
     # 3.6 在线对症判断：让模型逐条判断"这条政策对本案是否对症"
     from app.domain.matching.policy_fit_judge import apply_fit_verdicts, judge_fit
 

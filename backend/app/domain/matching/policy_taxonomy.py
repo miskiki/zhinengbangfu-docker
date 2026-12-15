@@ -385,15 +385,19 @@ def compute_benefit_family_key(
     其余情况退回“分类+规范化标题”键。
     """
     t = unicodedata.normalize("NFKC", title or "").strip()
+    norm_t = normalize_policy_title(t)
+    # 产业帮扶下若包含明确的三级分类（如油茶、早稻、生猪、肉牛、鸡、蜜蜂、蔬菜、水产养殖），
+    # 优先按三级品种独立成键，防止县级「到户产业奖补」「产业差异化奖补」不同作物/家畜被误折叠为同一条！
+    clean_cat3 = (category_3 or "").strip()
+    if category_1 == "产业帮扶" and clean_cat3 and clean_cat3 not in ("其他", "无", "通用", "种植业", "养殖业"):
+        return ("INDUSTRY_CROP", f"{norm_t}:{clean_cat3}")
+
     for fam_name, pat in _BENEFIT_FAMILY_RULES:
         if pat.search(t):
-            # Distinguish crop-specific industry subsidies from generic 到户产业奖补
             return ("BENEFIT_FAMILY", fam_name)
 
-    norm_t = normalize_policy_title(t)
-    # 产业帮扶下若包含明确的三级分类（如鸡、茶叶、早稻、油茶），按品种保留独立键，避免不同种养品种被误折叠
-    if category_1 == "产业帮扶" and category_3 and category_3.strip():
-        return ("INDUSTRY_CROP", f"{norm_t}:{category_3.strip()}")
+    if category_1 == "产业帮扶" and clean_cat3:
+        return ("INDUSTRY_CROP", f"{norm_t}:{clean_cat3}")
 
     return ("NORMALIZED_TITLE", f"{category_1 or ''}:{norm_t}")
 

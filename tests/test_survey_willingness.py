@@ -547,7 +547,7 @@ def test_survey_matching_interventions_end_to_end():
     """
     端到端验证问卷对推荐结果的四大核心干预逻辑：
     1. 创业/外出务工意向：即便家庭档案耕地面积较大（18亩），也弱化并将种植业政策降权后置到 items 末尾；
-    2. 种植（油茶、水稻）/ 养殖（生猪、肉牛）意向：仅凭问卷意愿不进入已核验措施，也不误推无关品类（如百合）；
+    2. 种植（油茶、水稻）/ 养殖（生猪、肉牛）意向：即使档案尚未实际种养，面向未来精准增补对应三级分类（油茶/生猪）为未来发展意愿辅助推荐，同时不误推无关品类（如百合）；
     3. 技能学习意向（烹饪/电焊）与公益性岗位意向（护林员/保洁员）：保留问卷意向，无劳动能力证据时不得替代资格判定；
     4. 结构化字段输入与问答文本输入结果一致，异常数据优雅降级。
     """
@@ -687,11 +687,15 @@ def test_survey_matching_interventions_end_to_end():
                         assert fam_res["status_code"] == 0
                         assert "发展意愿：" in fam_res["extracted_facts_summary"]
                         item_ids = {it["measure_id"] for it in fam_res["items"]}
-                        # 两种问卷输入都缺少措施所需的实际产业或劳动能力事实。
-                        assert item_ids.isdisjoint({
-                            "PM_PLANT_CAMELLIA", "PM_BREED_PIG", "PM_SKILL_TRAINING",
-                            "PM_PUBLIC_JOB", "PM_PLANT_LILY",
-                        })
+                        # 面向未来的种植/养殖三级分类政策（油茶/生猪）应精准增补为未来发展意愿辅助推荐；
+                        # 冲突品类（百合）严禁误推；无劳动能力事实的技能/公益岗仍不突破劳动能力硬规则。
+                        assert {"PM_PLANT_CAMELLIA", "PM_BREED_PIG"}.issubset(item_ids)
+                        assert "PM_PLANT_LILY" not in item_ids
+                        for mid in ("PM_PLANT_CAMELLIA", "PM_BREED_PIG"):
+                            it_row = next(it for it in fam_res["items"] if it["measure_id"] == mid)
+                            assert it_row.get("willingness_assisted") is True
+                            assert any("[发展意愿增补]" in r for r in it_row["matched_reasons"])
+                        assert item_ids.isdisjoint({"PM_SKILL_TRAINING", "PM_PUBLIC_JOB"})
         finally:
             app.dependency_overrides.clear()
             engine.dispose()
@@ -787,7 +791,10 @@ def test_conversation_endpoint_real_sample_and_multimember_conflict_protection()
                     ).json()
                     fg1 = resp1["family_groups"][0]
                     ids1 = {it["measure_id"] for it in fg1["items"]}
-                    assert ids1.isdisjoint({"PM_BREED_CHICKEN", "PM_PLANT_TEA", "PM_PUBLIC_JOB"})
+                    # 真实样例 1+2：养鸡与种茶叶对应三级分类面向未来精准增补，公益岗因无成员劳动能力档案不突破硬规则
+                    assert {"PM_BREED_CHICKEN", "PM_PLANT_TEA"}.issubset(ids1)
+                    assert "PM_PLANT_LILY" not in ids1
+                    assert "PM_PUBLIC_JOB" not in ids1
 
                     # 2. 多成员意向冲突保护（一人外出务工 + 一人在家种植油茶 -> 不弱化种植业）
                     conv2 = (await client.post("/api/v1/conversations", json={"mode": "recommend"})).json()

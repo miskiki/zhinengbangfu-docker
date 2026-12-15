@@ -243,7 +243,8 @@ function eligibleTargetsLabel(item: any): string {
         .filter(Boolean),
     ),
   )
-  return bens.length ? bens.join('、') : '整户'
+  if (!bens.length || bens.includes('整户')) return '整户'
+  return bens.join('、')
 }
 
 function conciseRowSegments(item: any): Array<{ kind: 'text' | 'boost' | 'demote'; text: string }> {
@@ -276,9 +277,10 @@ function formatPendingSentence(fields?: string[], beneficiaries?: Array<{ role_n
     ),
   )
   if (!cleaned.length) return ''
-  const names = Array.from(
+  const rawNames = Array.from(
     new Set((beneficiaries || []).map((b) => String(b?.role_name || '').trim()).filter(Boolean)),
-  ).join('、')
+  ).filter((n) => n !== '整户')
+  const names = rawNames.join('、')
   const hhFields = cleaned.filter((s) => isHouseholdPendingField(s))
   const memFields = cleaned.filter((s) => !isHouseholdPendingField(s))
   if (names) {

@@ -30,6 +30,28 @@ def _willingness_boost_multiplier(score: float) -> float:
     return 0.75      # 低意愿
 
 
+def _term_matches_policy_text(term: str, cat3: str, full_meta: str, content: str = "") -> bool:
+    """判断动态抽取的品类/方向词是否精确命中政策三级分类或标题/正文（支持单字品类精确匹配与多字双向包含）。"""
+    t = str(term or "").strip()
+    if not t:
+        return False
+    c3 = str(cat3 or "").strip()
+    if c3:
+        if t == c3:
+            return True
+        if len(t) >= 2 and (t in c3 or (len(c3) >= 2 and c3 in t)):
+            return True
+        if len(t) == 1 and t in c3:
+            return True
+    if len(t) >= 2 and t in full_meta:
+        return True
+    if len(t) == 1 and t in full_meta and not c3:
+        return True
+    if not c3 and len(t) >= 2 and t in content:
+        return True
+    return False
+
+
 class SurveyOptimizer:
     """
     问卷意愿对检索召回和推荐结果的干预优化器：
@@ -73,17 +95,17 @@ class SurveyOptimizer:
         # 排除光伏电站被误判为种植或养殖
         is_pv = "光伏" in full_meta
 
-        # 1. 种植业识别
+        # 1. 种植业识别（兼容 种植/林果/粮油/果蔬/茶叶/中药材/食用菌/特色产业 等二级分类，精准对齐 category_3）
         is_planting = (
             not is_pv
             and cat1 == "产业帮扶"
             and (
-                any(k in cat2 for k in ("种植", "林果"))
+                any(k in cat2 for k in ("种植", "林果", "粮油", "果树", "蔬菜", "茶叶", "中药材", "食用菌", "烟叶", "特色产业"))
                 or (
                     not cat2
                     and any(
                         w in full_text
-                        for w in ("种植", "油茶", "水稻", "稻谷", "茶叶", "果树", "蔬菜", "中药材", "到户产业奖补")
+                        for w in ("种植", "油茶", "水稻", "稻谷", "茶叶", "果树", "蔬菜", "中药材", "食用菌", "到户产业奖补")
                     )
                 )
             )
@@ -91,29 +113,31 @@ class SurveyOptimizer:
         plant_exact = False
         plant_conflict = False
         if is_planting:
-            # 无三级分类时退化为默认品类，保证工具箱里的通用种植措施仍能命中
-            expanded_plants = directives.get("expanded_plant_terms") or ["油茶", "水稻"]
-            if any(t in full_meta for t in expanded_plants) or (
-                not cat3 and any(t in content for t in expanded_plants)
-            ):
+            # 合并模型/问卷动态抽取的原始作物品类与同义扩展词，不局限在静态词表内
+            raw_plants = [str(x).strip() for x in (directives.get("target_plant_subtypes") or []) if str(x).strip()]
+            expanded_plants = list(dict.fromkeys([
+                *raw_plants,
+                *(directives.get("expanded_plant_terms") or []),
+            ])) or ["油茶", "水稻"]
+            if any(_term_matches_policy_text(t, cat3, full_meta, content) for t in expanded_plants):
                 plant_exact = True
             elif cat3 and cat3 not in ("种植业", "种植", "种植类", "其他", "承包耕地", "无") and not any(
-                t in cat3 or cat3 in t for t in expanded_plants
+                (t in cat3 or (len(cat3) >= 2 and cat3 in t)) for t in expanded_plants
             ):
                 # 该政策有明确的其他三级作物品类（如问卷要油茶，该政策是百合），标记品类冲突不强行增补
                 plant_conflict = True
 
-        # 2. 养殖业识别
+        # 2. 养殖业识别（兼容 养殖/水产/畜禽/畜牧/渔业/蜂业 等二级分类，精准对齐 category_3）
         is_breeding = (
             not is_pv
             and (cat1 == "产业帮扶" or (cat1 == "金融帮扶" and "养殖" in cat2))
             and (
-                any(k in cat2 for k in ("养殖", "水产", "畜禽"))
+                any(k in cat2 for k in ("养殖", "水产", "畜禽", "畜牧", "渔业", "蜂"))
                 or (
                     not cat2
                     and any(
                         w in full_text
-                        for w in ("养殖", "生猪", "肉牛", "家禽", "水产", "牛", "羊", "猪", "鸡", "到户产业奖补")
+                        for w in ("养殖", "生猪", "肉牛", "家禽", "水产", "牛", "羊", "猪", "鸡", "鸭", "鹅", "蜜蜂", "到户产业奖补")
                     )
                 )
             )
@@ -121,14 +145,16 @@ class SurveyOptimizer:
         breed_exact = False
         breed_conflict = False
         if is_breeding:
-            # 与种植同理：缺少品类词时用生猪/肉牛兜底，避免通用养殖措施被漏掉
-            expanded_breeds = directives.get("expanded_breed_terms") or ["生猪", "猪", "肉牛", "牛"]
-            if any(t in full_meta for t in expanded_breeds) or (
-                not cat3 and any(t in content for t in expanded_breeds)
-            ):
+            # 合并模型/问卷动态抽取的原始养殖品类与同义扩展词，支持任意三级家畜/家禽/水产品类
+            raw_breeds = [str(x).strip() for x in (directives.get("target_breed_subtypes") or []) if str(x).strip()]
+            expanded_breeds = list(dict.fromkeys([
+                *raw_breeds,
+                *(directives.get("expanded_breed_terms") or []),
+            ])) or ["生猪", "猪", "肉牛", "牛"]
+            if any(_term_matches_policy_text(t, cat3, full_meta, content) for t in expanded_breeds):
                 breed_exact = True
             elif cat3 and cat3 not in ("养殖业", "养殖", "养殖类", "其他", "无") and not any(
-                t in cat3 or cat3 in t for t in expanded_breeds
+                (t in cat3 or (len(cat3) >= 2 and cat3 in t)) for t in expanded_breeds
             ):
                 breed_conflict = True
 
@@ -173,6 +199,13 @@ class SurveyOptimizer:
             or any(w in full_meta for w in ("创业补贴", "创业奖补", "一次性创业", "创业培训"))
         )
 
+        # 6. 其他开放式未来发展方向（如农机购置、林下经济、电商、帮扶车间、特色三级分类等）
+        other_topics = [str(x).strip() for x in (directives.get("target_other_topics") or []) if len(str(x).strip()) >= 2]
+        other_future_exact = bool(
+            other_topics
+            and any(_term_matches_policy_text(ot, cat3, full_meta, content) for ot in other_topics)
+        )
+
         return {
             "is_planting": is_planting,
             "plant_exact": plant_exact,
@@ -187,6 +220,7 @@ class SurveyOptimizer:
             "public_job_preferred": public_job_preferred,
             "is_micro_loan": is_micro_loan,
             "is_entrepreneurship": is_entrepreneurship,
+            "other_future_exact": other_future_exact,
         }
 
     @classmethod
@@ -248,6 +282,10 @@ class SurveyOptimizer:
             base = 8.0 if cls_info["public_job_preferred"] else 6.0
             return round(base * mult, 2), "SUPPLEMENT_PUBLIC_JOB"
 
+        # 5b. 其他开放式未来发展方向精确命中三级分类/标题（如农机购置、电商、林下经济、特定职业培训等）
+        if cls_info.get("other_future_exact"):
+            return round(8.5 * mult, 2), "SUPPLEMENT_OTHER_FUTURE"
+
         # 6. 其余辅助题目（小额信贷、创业补贴、务工地点倾向）仅做倾向性微调
         if directives.get("prefer_micro_loan") and cls_info["is_micro_loan"]:
             return round(3.0 * mult, 2), "AUX_MICRO_LOAN"
@@ -283,33 +321,47 @@ class SurveyOptimizer:
             return dedup_candidates
 
         existing_ver_ids = {item["pmv"].version_id for item in dedup_candidates}
-        # 每类增补只需保留一条，避免同类政策挤占候选名额
-        required_groups = (
-            ("SUPPLEMENT_PLANTING_EXACT", "SUPPLEMENT_PLANTING_GENERAL"),
-            ("SUPPLEMENT_BREEDING_EXACT", "SUPPLEMENT_BREEDING_GENERAL"),
-            ("SUPPLEMENT_SKILL",),
-            ("SUPPLEMENT_PUBLIC_JOB",),
+        directives = survey_profile.get("directives") or {}
+        # 种植/养殖支持农户一次填报多个具体三级品类（如油茶+水稻、肉牛+蜜蜂），每类最多保留 2 个不同三级品类
+        plant_quota = min(2, max(1, len(directives.get("target_plant_subtypes") or [])))
+        breed_quota = min(2, max(1, len(directives.get("target_breed_subtypes") or [])))
+        required_groups: tuple[tuple[tuple[str, ...], int], ...] = (
+            (("SUPPLEMENT_PLANTING_EXACT", "SUPPLEMENT_PLANTING_GENERAL"), plant_quota),
+            (("SUPPLEMENT_BREEDING_EXACT", "SUPPLEMENT_BREEDING_GENERAL"), breed_quota),
+            (("SUPPLEMENT_SKILL",), 1),
+            (("SUPPLEMENT_PUBLIC_JOB",), 1),
+            (("SUPPLEMENT_OTHER_FUTURE",), 2),
+            (("AUX_MICRO_LOAN",), 1),
+            (("AUX_ENTREPRENEURSHIP",), 1),
         )
-        for tag_group in required_groups:
-            has_in_top = any(
-                item.get("survey_tag") in tag_group for item in dedup_candidates
-            )
-            if has_in_top:
+        for tag_group, quota in required_groups:
+            existing_in_group = [
+                item for item in dedup_candidates if item.get("survey_tag") in tag_group
+            ]
+            seen_cat3 = {
+                str(getattr(item.get("pm"), "category_3", "") or "").strip()
+                for item in existing_in_group
+            }
+            needed = quota - len(existing_in_group)
+            if needed <= 0:
                 continue
-            # 优先从 scored_pool 中找同标签最高分项补入
             for preferred_tag in tag_group:
-                found = next(
-                    (
-                        item
-                        for item in scored_pool
-                        if item.get("survey_tag") == preferred_tag
-                        and item["pmv"].version_id not in existing_ver_ids
-                    ),
-                    None,
-                )
-                if found:
-                    dedup_candidates.append(found)
-                    existing_ver_ids.add(found["pmv"].version_id)
+                for cand in scored_pool:
+                    if needed <= 0:
+                        break
+                    if cand.get("survey_tag") != preferred_tag:
+                        continue
+                    if cand["pmv"].version_id in existing_ver_ids:
+                        continue
+                    c3 = str(getattr(cand.get("pm"), "category_3", "") or "").strip()
+                    if c3 and c3 in seen_cat3 and len(existing_in_group) >= 1:
+                        continue
+                    dedup_candidates.append(cand)
+                    existing_ver_ids.add(cand["pmv"].version_id)
+                    if c3:
+                        seen_cat3.add(c3)
+                    needed -= 1
+                if needed <= 0:
                     break
         return dedup_candidates
 
@@ -329,6 +381,13 @@ class SurveyOptimizer:
         cat3 = str(getattr(pm, "category_3", "") or "")
         cat2 = str(getattr(pm, "category_2", "") or "")
 
+        def _member_prefix(m_obj: dict[str, Any]) -> str:
+            """避免出现“成员家庭成员/成员本户”这类称谓重复。"""
+            mn = str(m_obj.get("member_name") or "").strip()
+            if not mn or mn in ("家庭成员", "本户", "整户"):
+                return mn or "本户"
+            return f"成员{mn}"
+
         if directive_tag.startswith("SUPPLEMENT_PLANTING"):
             # 优先挑真正填报种植意向的成员，找不到时退化为首位成员以免报错
             relevant = [
@@ -337,15 +396,17 @@ class SurveyOptimizer:
                 if m.get("q2_farming_type") in ("PLANTING", "BOTH")
                 or m.get("q3_plant_types")
             ] or members
-            m = relevant[0]
-            crops = "/".join(m.get("q3_plant_types") or []) or cat3 or "油茶/水稻等作物"
-            # 整数分去掉小数点，保留小数分原样展示
-            score_disp = int(m["score"]) if float(m["score"]).is_integer() else m["score"]
-            return (
-                f"[发展意愿增补] 成员{m['member_name']}调研意向为在家务农-种植"
-                f"（计划种植：{crops}，个人意愿{score_disp}分·{m['level']}），"
-                f"关联县级帮扶工具箱增补种植业帮扶措施"
-            )
+            c3_note = f"（三级分类：{cat3}）" if cat3 else ""
+            if relevant:
+                m = relevant[0]
+                crops = "/".join(m.get("q3_plant_types") or []) or cat3 or "油茶/水稻等作物"
+                score_disp = int(m["score"]) if float(m["score"]).is_integer() else m["score"]
+                return (
+                    f"[发展意愿增补] {_member_prefix(m)}调研意向为在家务农-种植"
+                    f"（计划种植：{crops}，个人意愿{score_disp}分·{m['level']}），"
+                    f"关联县级帮扶工具箱增补种植业帮扶措施{c3_note}"
+                )
+            return f"[发展意愿增补] 依据农户种植发展意向，增补种植业帮扶措施{c3_note}"
 
         if directive_tag.startswith("SUPPLEMENT_BREEDING"):
             # 同理筛选填报养殖意向的成员，保持说明中的责任人与政策品类一致
@@ -355,38 +416,50 @@ class SurveyOptimizer:
                 if m.get("q2_farming_type") in ("BREEDING", "BOTH")
                 or m.get("q4_breed_types")
             ] or members
-            m = relevant[0]
-            animals = "/".join(m.get("q4_breed_types") or []) or cat3 or "生猪/肉牛等品种"
-            score_disp = int(m["score"]) if float(m["score"]).is_integer() else m["score"]
-            return (
-                f"[发展意愿增补] 成员{m['member_name']}调研意向为在家务农-养殖"
-                f"（计划养殖：{animals}，个人意愿{score_disp}分·{m['level']}），"
-                f"关联县级帮扶工具箱增补养殖业帮扶措施"
-            )
+            c3_note = f"（三级分类：{cat3}）" if cat3 else ""
+            if relevant:
+                m = relevant[0]
+                animals = "/".join(m.get("q4_breed_types") or []) or cat3 or "生猪/肉牛等品种"
+                score_disp = int(m["score"]) if float(m["score"]).is_integer() else m["score"]
+                return (
+                    f"[发展意愿增补] {_member_prefix(m)}调研意向为在家务农-养殖"
+                    f"（计划养殖：{animals}，个人意愿{score_disp}分·{m['level']}），"
+                    f"关联县级帮扶工具箱增补养殖业帮扶措施{c3_note}"
+                )
+            return f"[发展意愿增补] 依据农户养殖发展意向，增补养殖业帮扶措施{c3_note}"
 
         if directive_tag == "SUPPLEMENT_SKILL":
             # 勾选愿意学技能或填写了具体技能类型的成员才纳入说明
             relevant = [
                 m for m in members if m.get("q7_skill_intent") is True or m.get("q7_skill_types")
             ] or members
-            m = relevant[0]
-            skills = "/".join(m.get("q7_skill_types") or []) or cat3 or cat2 or "就业技能"
-            score_disp = int(m["score"]) if float(m["score"]).is_integer() else m["score"]
-            return (
-                f"[发展意愿增补] 成员{m['member_name']}调研勾选愿意学习技能"
-                f"（意向技能：{skills}，个人意愿{score_disp}分·{m['level']}），"
-                f"增补技能培训类帮扶措施"
-            )
+            if relevant:
+                m = relevant[0]
+                skills = "/".join(m.get("q7_skill_types") or []) or cat3 or cat2 or "就业技能"
+                score_disp = int(m["score"]) if float(m["score"]).is_integer() else m["score"]
+                return (
+                    f"[发展意愿增补] {_member_prefix(m)}调研勾选愿意学习技能"
+                    f"（意向技能：{skills}，个人意愿{score_disp}分·{m['level']}），"
+                    f"增补技能培训类帮扶措施"
+                )
+            return "[发展意愿增补] 依据农户技能学习意向，增补技能培训类帮扶措施"
 
         if directive_tag == "SUPPLEMENT_PUBLIC_JOB":
             # 只有明确愿意从事公益岗的成员才作为说明依据
             relevant = [m for m in members if m.get("q8_public_job_intent") is True] or members
-            m = relevant[0]
-            score_disp = int(m["score"]) if float(m["score"]).is_integer() else m["score"]
-            return (
-                f"[发展意愿增补] 成员{m['member_name']}调研表明愿意从事村内公益性岗位"
-                f"（个人意愿{score_disp}分·{m['level']}），"
-                f"增补公益性岗位相关帮扶措施"
-            )
+            if relevant:
+                m = relevant[0]
+                score_disp = int(m["score"]) if float(m["score"]).is_integer() else m["score"]
+                return (
+                    f"[发展意愿增补] {_member_prefix(m)}调研表明愿意从事村内公益性岗位"
+                    f"（个人意愿{score_disp}分·{m['level']}），"
+                    f"增补公益性岗位相关帮扶措施"
+                )
+
+        if directive_tag == "SUPPLEMENT_OTHER_FUTURE":
+            dirs = survey_profile.get("directives") or {}
+            topics = "/".join(dirs.get("target_other_topics") or []) or cat3 or cat2 or "发展项目"
+            c3_note = f"（匹配三级分类：{cat3}）" if cat3 else ""
+            return f"[发展意愿增补] 依据农户未来发展意向（{topics}），精准增补对应帮扶措施{c3_note}"
 
         return "[发展意愿增补] 依据农户发展意愿调研问卷增补帮扶措施"
