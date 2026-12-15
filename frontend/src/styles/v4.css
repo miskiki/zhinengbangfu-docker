@@ -2154,11 +2154,33 @@ button:disabled {
 }
 .md-body .md-list {
   margin: 6px 0 10px;
+  padding-left: 24px;
+}
+.md-body ol.md-list {
+  list-style-type: decimal;
+  padding-left: 26px;
+}
+.md-body ul.md-list {
+  list-style-type: disc;
   padding-left: 20px;
 }
 .md-body .md-list li {
-  margin: 4px 0;
-  line-height: 1.7;
+  margin: 5px 0;
+  line-height: 1.72;
+}
+.md-body .md-sublist {
+  margin: 4px 0 6px;
+  padding-left: 18px;
+}
+.md-body ul.md-sublist {
+  list-style-type: circle;
+}
+.md-body ol.md-sublist {
+  list-style-type: decimal;
+}
+.md-body .md-sublist li {
+  margin: 3px 0;
+  line-height: 1.65;
 }
 .md-body .md-hr {
   border: 0;

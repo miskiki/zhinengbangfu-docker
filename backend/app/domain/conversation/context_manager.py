@@ -26,7 +26,7 @@ class ContextBudgetManager:
     - 压缩与清理绝不覆盖或删除当前有效的 session_family_state（is_current=True）。
     """
 
-    RETAIN_RECENT_MESSAGES = 8
+    RETAIN_RECENT_MESSAGES = 12
     RETAIN_RECENT_ON_FORCE = 4
     RETAIN_MAX_MATCH_TASKS = 3
     RETAIN_MAX_SUMMARIES = 2
@@ -324,7 +324,7 @@ class ContextBudgetManager:
         db: AsyncSession,
         session_id: str,
         *,
-        max_tokens: int = 5000,
+        max_tokens: int = 6500,
     ) -> tuple[str, list[dict[str, str]], list[dict[str, Any]]]:
         """提取压缩摘要 + 最近受控窗口内的多轮消息与引用政策缓存。"""
         sum_row = (
@@ -357,7 +357,7 @@ class ContextBudgetManager:
             used += t
             history_turns.append({
                 "role": "assistant" if m.role == "assistant" else "user",
-                "content": (m.text or "")[:1500],
+                "content": (m.text or "")[:2200],
             })
             if m.role == "assistant" and m.structured_payload:
                 cited = m.structured_payload.get("cited_policies") or []

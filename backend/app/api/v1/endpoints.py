@@ -2327,6 +2327,10 @@ async def _run_agent_turn(
         user_text=body.text,
         request_id=body.request_id,
         focus_measure_id=body.focus_measure_id,
+        surveys=body.surveys,
+        family_resources=body.family_resources,
+        auxiliary_data=body.auxiliary_data,
+        data_tables=body.data_tables,
         progress=progress,
         emit_text=emit_text,
     )

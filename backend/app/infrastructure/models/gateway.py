@@ -354,9 +354,9 @@ class ModelGateway:
         db: AsyncSession,
         *,
         messages: list[dict[str, str]],
-        max_tokens: int = 1200,
+        max_tokens: int = 2048,
         temperature: float = 0.25,
-        timeout_sec: float = 18.0,
+        timeout_sec: float = 60.0,
     ) -> Optional[str]:
         """支持多轮上下文的对话模型调用（带可用性探测与降级状态同步）。"""
         profiles = await cls.get_profiles(db)
@@ -383,8 +383,8 @@ class ModelGateway:
 
     @classmethod
     async def chat_messages_stream(cls, db, *, messages: list[dict[str, str]],
-                                   max_tokens: int = 720, temperature: float = 0.25,
-                                   timeout_sec: float = 28.0):
+                                   max_tokens: int = 2048, temperature: float = 0.25,
+                                   timeout_sec: float = 60.0):
         """流式对话：逐段 yield 模型生成的文本增量；不可用时 yield None 一次。
 
         与 chat_messages 使用相同的 chat profile / 模型发现逻辑，但请求

@@ -414,7 +414,7 @@
                       ></div>
 
                       <FamilyRecommendationsTable
-                        v-if="msg.message_type === 'POLICY_RECOMMENDATIONS' && msg.structured_payload?.family_groups?.length"
+                        v-if="(msg.message_type === 'POLICY_RECOMMENDATIONS' || msg.message_type === 'MULTI_FAMILY_RECOMMENDATIONS') && msg.structured_payload?.family_groups?.length"
                         :family-groups="msg.structured_payload?.family_groups"
                         :match-task-id="msg.structured_payload?.match_task_id"
                         @open-policy="openPolicyDrawer"

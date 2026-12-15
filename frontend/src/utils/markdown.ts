@@ -150,23 +150,128 @@ export function renderMarkdown(markdown: string): string {
       continue
     }
 
-    // Ordered or unordered list
+    // Ordered or unordered list (supports nested sub-bullets, blank-line continuity & start offset)
     const ulMatch = /^(\s*)[-*•+]\s+(.+)$/.exec(line)
-    const olMatch = /^(\s*)\d+[.、)]\s+(.+)$/.exec(line)
+    const olMatch = /^(\s*)(\d+)[.、)]\s+(.+)$/.exec(line)
     if (ulMatch || olMatch) {
       const isOrdered = Boolean(olMatch)
       const tag = isOrdered ? 'ol' : 'ul'
+      const baseIndent = (isOrdered ? olMatch![1] : ulMatch![1]).length
+      const startNum = isOrdered ? Number(olMatch![2]) : 1
       const items: string[] = []
+
+      const cleanDuplicateOrdinal = (rawItem: string): string =>
+        rawItem
+          .replace(/^(\*{0,2})\d+(?:[.)]\s+|、\s*)/, '$1')
+          .trim()
+
       while (i < lines.length) {
         const cur = lines[i]
         const curMatch = isOrdered
-          ? /^(\s*)\d+[.、)]\s+(.+)$/.exec(cur)
+          ? /^(\s*)(\d+)[.、)]\s+(.+)$/.exec(cur)
           : /^(\s*)[-*•+]\s+(.+)$/.exec(cur)
         if (!curMatch) break
-        items.push(`<li>${formatInline(curMatch[2].trim())}</li>`)
+        if (curMatch[1].length !== baseIndent) break
+
+        const itemLead = isOrdered
+          ? cleanDuplicateOrdinal(curMatch[3].trim())
+          : curMatch[2].trim()
+        const bodyParts: string[] = [formatInline(itemLead)]
         i++
+
+        // Collect nested sub-lists or indented continuation lines belonging to this list item.
+        while (i < lines.length) {
+          const subLine = lines[i]
+          const subTrim = subLine.trim()
+          if (!subTrim) {
+            // Peek ahead across blank lines: stay in the same list if the next non-blank line
+            // is either a sibling item at baseIndent or an indented sub-item/continuation.
+            let look = i + 1
+            while (look < lines.length && !lines[look].trim()) look++
+            if (look >= lines.length) break
+            const peek = lines[look]
+            const peekIndent = /^(\s*)/.exec(peek)?.[1].length ?? 0
+            const peekSibling = isOrdered
+              ? /^(\s*)(\d+)[.、)]\s+(.+)$/.exec(peek)
+              : /^(\s*)[-*•+]\s+(.+)$/.exec(peek)
+            if (peekSibling && peekSibling[1].length === baseIndent) {
+              i = look
+              break
+            }
+            if (peekIndent > baseIndent && (/^\s*[-*•+]\s+/.test(peek) || /^\s*\d+[.、)]\s+/.test(peek))) {
+              i = look
+              continue
+            }
+            break
+          }
+
+          const subUl = /^(\s+)[-*•+]\s+(.+)$/.exec(subLine)
+          const subOl = /^(\s+)(\d+)[.、)]\s+(.+)$/.exec(subLine)
+          const curIndent = /^(\s*)/.exec(subLine)?.[1].length ?? 0
+
+          if (subUl && subUl[1].length > baseIndent) {
+            const subItems: string[] = []
+            while (i < lines.length) {
+              const m = /^(\s+)[-*•+]\s+(.+)$/.exec(lines[i])
+              if (!m || m[1].length <= baseIndent) break
+              subItems.push(`<li>${formatInline(m[2].trim())}</li>`)
+              i++
+            }
+            bodyParts.push(`<ul class="md-sublist">${subItems.join('')}</ul>`)
+            continue
+          }
+
+          if (subOl && subOl[1].length > baseIndent) {
+            const subStart = Number(subOl[2])
+            const subItems: string[] = []
+            while (i < lines.length) {
+              const m = /^(\s+)(\d+)[.、)]\s+(.+)$/.exec(lines[i])
+              if (!m || m[1].length <= baseIndent) break
+              subItems.push(`<li>${formatInline(cleanDuplicateOrdinal(m[3].trim()))}</li>`)
+              i++
+            }
+            const subStartAttr = subStart > 1 ? ` start="${subStart}"` : ''
+            bodyParts.push(`<ol class="md-sublist"${subStartAttr}>${subItems.join('')}</ol>`)
+            continue
+          }
+
+          // Top-level unordered sub-bullets immediately under an ordered item (e.g. LLM omits leading spaces):
+          // only absorb if we are in an ordered list AND the next item after the bullets continues the ordered list.
+          if (isOrdered && /^[-*•+]\s+(.+)$/.test(subLine)) {
+            let look = i
+            while (look < lines.length && (/^\s*[-*•+]\s+/.test(lines[look]) || !lines[look].trim())) {
+              look++
+            }
+            const resumesOrdered =
+              look < lines.length &&
+              /^(\s*)(\d+)[.、)]\s+(.+)$/.test(lines[look]) &&
+              ((/^(\s*)/.exec(lines[look])?.[1].length ?? 0) === baseIndent)
+            if (resumesOrdered) {
+              const subItems: string[] = []
+              while (i < lines.length) {
+                const m = /^\s*[-*•+]\s+(.+)$/.exec(lines[i])
+                if (!m) break
+                subItems.push(`<li>${formatInline(m[1].trim())}</li>`)
+                i++
+              }
+              bodyParts.push(`<ul class="md-sublist">${subItems.join('')}</ul>`)
+              continue
+            }
+          }
+
+          if (curIndent > baseIndent && !isBlockStart(subLine, lines[i + 1])) {
+            bodyParts.push(`<br />${formatInline(subTrim)}`)
+            i++
+            continue
+          }
+          break
+        }
+
+        items.push(`<li>${bodyParts.join('')}</li>`)
       }
-      html.push(`<${tag} class="md-list">${items.join('')}</${tag}>`)
+
+      const startAttr = isOrdered && startNum > 1 ? ` start="${startNum}"` : ''
+      html.push(`<${tag} class="md-list"${startAttr}>${items.join('')}</${tag}>`)
       continue
     }
 
