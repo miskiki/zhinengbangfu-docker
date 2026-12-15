@@ -1550,26 +1550,6 @@ async def evaluate_family_recommendations(
 
             amount_spec = pmv.amount_spec or {}
             amount = format_policy_amount(amount_spec)
-            short_parts = [f"适用：{pmv.region_text}"]
-            if bucket == "items":
-                short_parts.append(f"原表标准：{amount}")
-                # 摘要依据优先取非「属地符合」的具体理由，属地理由对用户没有区分度
-                main_reason = next(
-                    (reason for reason in eval_res["matched_reasons"] if "属地符合" not in reason),
-                    eval_res["matched_reasons"][0],
-                )
-                short_parts.append(f"依据：{main_reason}")
-                if is_survey_demoted:
-                    short_parts.append("意愿提示：倾向务工/创业，此种植业政策已降权后置")
-            elif eval_res["eligibility_status"] == "POLICY_UNVERIFIED":
-                short_parts.append("可查阅政策原文，资格规则待人工签发")
-            if bucket == "policy_leads":
-                if identity_in_source:
-                    short_parts.append("原文提到本户已提供的认定身份")
-                elif explicit:
-                    short_parts.append("本次咨询涉及此政策")
-                elif preliminary["matched_reasons"]:
-                    short_parts.append("部分条件可对照原文核验")
 
             clean_canonical = re.sub(r"[\r\n]+", "", str(pm.canonical_name or "")).strip()
             clean_cat2 = re.sub(r"[\r\n]+", "", str(pm.category_2 or "")).strip()
@@ -1605,7 +1585,6 @@ async def evaluate_family_recommendations(
             # 规则 2：有劳动力未就业时，开发式四类提权，但不改变资格判定
             if can_develop and _norm_cat in DEVELOPMENT_CATEGORIES:
                 priority_tier = max(0, priority_tier - 1)
-                short_parts.append("【开发式帮扶优先】")
 
             # 开发式四类受益人收口：剔除无/丧失劳动力及未成年在校生，避免把公益岗/技能培训挂到儿童或无劳动力老人名下
             if _norm_cat in DEVELOPMENT_CATEGORIES and eval_res.get("beneficiaries"):
@@ -1617,6 +1596,19 @@ async def evaluate_family_recommendations(
                         pm.canonical_name or "",
                     ),
                 }
+
+            # 推荐表精简摘要：仅保留福利与符合对象（系统内部与外部接口统一口径）
+            _ben_names = list(dict.fromkeys(
+                str(b.get("role_name") or "").strip()
+                for b in (eval_res.get("beneficiaries") or [])
+                if isinstance(b, dict) and str(b.get("role_name") or "").strip()
+            ))
+            _ben_label = "、".join(_ben_names) if _ben_names else "整户"
+            _concise_amt = (amount or "").strip() if bucket == "items" else ""
+            short_parts: list[str] = []
+            if _concise_amt and _concise_amt not in ("查看原文标准", "查阅政策原文"):
+                short_parts.append(f"福利：{_concise_amt}")
+            short_parts.append(f"符合对象：{_ben_label}")
 
             is_willingness_assisted = bool(
                 is_survey_supplemented

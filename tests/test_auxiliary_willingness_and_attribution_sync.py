@@ -281,11 +281,14 @@ def test_attribution_first_sentence_strictly_matches_subsection_categories():
     assert "未来发展意愿辅助推荐" in det
 
 
-def test_shared_recommendation_table_renders_complete_policy_info():
-    """主前端与测试子平台共用的推荐表组件必须完整渲染子类、标准、对象、实施部门、意愿标记与对症说明。"""
+def test_shared_recommendation_table_renders_concise_policy_benefit_and_targets():
+    """主前端与测试子平台共用的推荐表组件应精简展示：政策名称 + 福利 + 符合对象，不堆砌冗长说明。"""
     table_src = (ROOT / "frontend" / "src" / "components" / "FamilyRecommendationsTable.vue").read_text(encoding="utf-8")
-    assert "subcategoryLabel" in table_src
-    assert "policyMetaLine" in table_src
+    assert "conciseRowSegments" in table_src
+    assert "eligibleTargetsLabel" in table_src
+    assert "福利：${amt}" in table_src
+    assert "符合对象：${eligibleTargetsLabel(item)}" in table_src
     assert "willingness_tag" in table_src
-    assert "semantic_reason" in table_src
-    assert "按政策分档核定" not in table_src  # 不再把长标准粗暴替换成模糊占位文案
+    assert "对症说明：" not in table_src
+    assert "实施部门：" not in table_src
+    assert "按政策分档核定" not in table_src

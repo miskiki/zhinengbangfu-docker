@@ -111,12 +111,6 @@
                   <span class="policy-number">{{ item._seq }}</span>
                   <span>{{ item.measure_title }}</span>
                   <span
-                    v-if="subcategoryLabel(item, group.cat)"
-                    class="pill compact-tag gray"
-                  >
-                    {{ subcategoryLabel(item, group.cat) }}
-                  </span>
-                  <span
                     class="pill compact-tag"
                     :class="
                       item.eligibility_status === 'MATCHED_CONDITIONS'
@@ -140,22 +134,12 @@
                     <svg class="ic ic-sm"><use href="#i-chevron" /></svg>
                   </span>
                 </div>
-                <div v-if="policyMetaLine(item)" class="policy-desc" style="color: #365242; font-size: 12px">
-                  {{ policyMetaLine(item) }}
-                </div>
-                <div v-if="compactSummarySegments(item).length" class="policy-desc">
-                  <template v-for="(seg, sIdx) in compactSummarySegments(item)" :key="sIdx">
+                <div v-if="conciseRowSegments(item).length" class="policy-desc">
+                  <template v-for="(seg, sIdx) in conciseRowSegments(item)" :key="sIdx">
                     <span v-if="seg.kind === 'boost'" class="survey-tag-inline boost">{{ seg.text }}</span>
                     <span v-else-if="seg.kind === 'demote'" class="survey-tag-inline demote">{{ seg.text }}</span>
                     <template v-else>{{ seg.text }}</template>
                   </template>
-                </div>
-                <div
-                  v-if="item.semantic_reason"
-                  class="policy-desc"
-                  style="color: #2c6855; font-size: 12px"
-                >
-                  对症说明：{{ item.semantic_reason }}<template v-if="item.fit_note">（{{ item.fit_note }}）</template>
                 </div>
                 <div
                   v-if="item.eligibility_status === 'PENDING_FACTS' && item.missing_fields?.length"
@@ -163,9 +147,6 @@
                   style="color: #9f3a3f; font-size: 12px"
                 >
                   待核验：{{ formatPendingSentence(item.missing_fields, item.beneficiaries) }}
-                </div>
-                <div v-if="item.regional_versions?.length" class="policy-desc" style="color: #2c6855; font-size: 12px; font-weight: 500">
-                  另有 {{ item.regional_versions.length }} 个上级政策版本（省/市），点击查看与切换
                 </div>
               </td>
               <td>
@@ -254,18 +235,7 @@ function willingnessItems(group: any) {
   return recommendationItems(group).filter((item: any) => isSurveyBoosted(item))
 }
 
-function subcategoryLabel(item: any, primaryCat: string): string {
-  const parts = [item?.category_secondary, item?.category_tertiary]
-    .map((s) => String(s || '').trim())
-    .filter((s) => s && s !== primaryCat)
-  const uniq = Array.from(new Set(parts))
-  return uniq.join(' · ')
-}
-
-function policyMetaLine(item: any): string {
-  const parts: string[] = []
-  const amt = fullAmountDisplay(item?.amount_display)
-  if (amt) parts.push(amt)
+function eligibleTargetsLabel(item: any): string {
   const bens = Array.from(
     new Set(
       (item?.beneficiaries || [])
@@ -273,10 +243,15 @@ function policyMetaLine(item: any): string {
         .filter(Boolean),
     ),
   )
-  if (bens.length) parts.push(`对象：${bens.join('、')}`)
-  if (item?.region_text) parts.push(`适用：${item.region_text}`)
-  if (item?.implement_department) parts.push(`实施部门：${item.implement_department}`)
-  return parts.join(' ｜ ')
+  return bens.length ? bens.join('、') : '整户'
+}
+
+function conciseRowSegments(item: any): Array<{ kind: 'text' | 'boost' | 'demote'; text: string }> {
+  const parts: string[] = []
+  const amt = fullAmountDisplay(item?.amount_display)
+  if (amt) parts.push(`福利：${amt}`)
+  parts.push(`符合对象：${eligibleTargetsLabel(item)}`)
+  return splitSummarySegments(parts.join(' ｜ '))
 }
 
 function isHouseholdPendingField(s: string): boolean {
@@ -359,23 +334,6 @@ function fullAmountDisplay(rawAmt: unknown): string {
     .trim()
   if (!cleaned || cleaned === '查看原文标准' || cleaned === '查阅政策原文') return ''
   return cleaned
-}
-
-function compactSummarySegments(item: any): Array<{ kind: 'text' | 'boost' | 'demote'; text: string }> {
-  const reasons = ((item?.matched_reasons || []) as string[])
-    .map((r) => String(r || '').trim())
-    .filter(Boolean)
-  const nonRegionReasons = reasons.filter((r) => !r.includes('属地符合'))
-  const displayReasons = nonRegionReasons.length ? nonRegionReasons : reasons
-  if (displayReasons.length) {
-    return splitSummarySegments(`依据：${displayReasons.join('；')}`)
-  }
-  const raw = String(item?.short_summary || '')
-    .replace(/^适用：[^｜]+｜\s*/u, '')
-    .replace(/原表标准：[^｜]+｜\s*/u, '')
-    .replace(/依据：/u, '')
-    .trim()
-  return raw ? splitSummarySegments(raw) : []
 }
 
 // 与后端 POLICY_CATEGORIES 保持完全一致的 15 类固定展示顺序
