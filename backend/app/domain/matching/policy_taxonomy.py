@@ -377,27 +377,39 @@ def compute_benefit_family_key(
     category_2: Optional[str],
     category_3: Optional[str],
     title: str,
+    *,
+    category_path: Optional[list[str]] = None,
 ) -> tuple[str, str]:
     """Return a semantic (group_type, canonical_family_key) for folding provincial/county & duplicate rows.
 
-    中文说明：先按待遇族规则表匹配（如“低保标准”“雨露计划”），命中即返回 BENEFIT_FAMILY；
-    产业帮扶下若带明确品种分类，则按品种独立成键（INDUSTRY_CROP），避免不同种养品种被误折叠；
-    其余情况退回“分类+规范化标题”键。
+    中文说明：支持逐级多级分类（一级 → 二级 → 三级 → 未来四级/五级…）的待遇族归并键：
+    - 产业帮扶含明确三级及以上细分品类（如油茶、早稻、肉牛、四级低产林改造等）时，按完整子路径独立成键，避免不同品种被误折叠；
+    - 其他类别命中固定待遇族（低保/医疗救助/雨露计划等）时归入对应 BENEFIT_FAMILY（若存在四级及以上细分则保留最细层级避免跨细项覆盖）；
+    - 其余情况按规范化分类路径 + 规范化标题成键。
     """
     t = unicodedata.normalize("NFKC", title or "").strip()
     norm_t = normalize_policy_title(t)
-    # 产业帮扶下若包含明确的三级分类（如油茶、早稻、生猪、肉牛、鸡、蜜蜂、蔬菜、水产养殖），
-    # 优先按三级品种独立成键，防止县级「到户产业奖补」「产业差异化奖补」不同作物/家畜被误折叠为同一条！
     clean_cat3 = (category_3 or "").strip()
-    if category_1 == "产业帮扶" and clean_cat3 and clean_cat3 not in ("其他", "无", "通用", "种植业", "养殖业"):
-        return ("INDUSTRY_CROP", f"{norm_t}:{clean_cat3}")
+    deep_levels = [
+        str(x).strip()
+        for x in (category_path[2:] if category_path and len(category_path) > 2 else ([clean_cat3] if clean_cat3 else []))
+        if str(x or "").strip() and str(x).strip() not in ("其他", "无", "通用", "种植业", "养殖业")
+    ]
+    if category_1 == "产业帮扶" and deep_levels:
+        return ("INDUSTRY_CROP", f"{norm_t}:{'/'.join(deep_levels)}")
 
     for fam_name, pat in _BENEFIT_FAMILY_RULES:
         if pat.search(t):
+            # 若未来政策在既有待遇族下进一步细分至四级/五级，按最细层级保留独立键
+            if category_path and len(category_path) >= 4:
+                return ("BENEFIT_FAMILY", f"{fam_name}:{'/'.join(category_path[3:])}")
             return ("BENEFIT_FAMILY", fam_name)
 
     if category_1 == "产业帮扶" and clean_cat3:
         return ("INDUSTRY_CROP", f"{norm_t}:{clean_cat3}")
+
+    if category_path and len(category_path) >= 4:
+        return ("NORMALIZED_TITLE", f"{'/'.join(category_path)}:{norm_t}")
 
     return ("NORMALIZED_TITLE", f"{category_1 or ''}:{norm_t}")
 

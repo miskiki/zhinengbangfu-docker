@@ -33,7 +33,11 @@ from app.domain.matching.heuristics import (
     VECTOR_FALLBACK_MIN_FAMILIES_ONLINE,
     VECTOR_WEAK_SCORE,
 )
-from app.domain.matching.policy_categories import normalize_category
+from app.domain.matching.policy_categories import (
+    extract_policy_category_path,
+    normalize_category,
+    score_category_path_match,
+)
 from app.domain.matching.policy_taxonomy import classify_policy_role, compute_benefit_family_key
 from app.domain.matching.recommendations import has_substantive_evidence
 from app.domain.matching.rule_engine import DeterministicRuleEngine
@@ -400,8 +404,10 @@ class HybridPolicyRetriever:
             )
             kw_field = (chunk.keyword_terms if chunk else pmv.keyword_terms) or ""
             doc_tokens = frozenset(kw_field.split()) if kw_field else frozenset(fast_chinese_tokens(doc_text))
+            cat_path = extract_policy_category_path(pm, pmv)
             benefit_key = compute_benefit_family_key(
-                pm.category_1, pm.category_2, pm.category_3, pm.canonical_name
+                pm.category_1, pm.category_2, pm.category_3, pm.canonical_name,
+                category_path=cat_path,
             )
             if pm.canonical_name.strip() in {"民生实事", "民生实事政策"}:
                 benefit_key = (*benefit_key, pmv.conditions_text or "", pmv.content_text or "")
@@ -448,6 +454,7 @@ class HybridPolicyRetriever:
                 "issue_region": issue_reg_by_ver.get(ver_id),
                 "policy_role": pol_role,
                 "norm_category": normalize_category(pm.category_1),
+                "category_path": cat_path,
             }
             if policy_is_effective(getattr(pmv, "valid_from", None), getattr(pmv, "valid_to", None), reference_date):
                 effective_rows.append((pmv, pm, prv))
@@ -786,18 +793,14 @@ class HybridPolicyRetriever:
             elif "全省" in reg_txt:
                 struct_score += 2.0
 
-            # 分类匹配必须先归一化再精确比较，避免"教育帮扶"命中"其他教育帮扶"这类模糊误判
+            # 逐级多级分类匹配（一级严格归一精确匹配 → 二级 → 三级 → 未来四级/五级…逐级递进加权）
             norm_cat1 = pre["norm_category"] if pre is not None else normalize_category(pm.category_1)
-            if normalize_category(pm.category_1) in inferred_categories:
-                struct_score += 3.2
-            if pm.category_2 and any(c in pm.category_2 for c in expanded_terms):
-                struct_score += 2.0
-            # 三级分类是更细的品种/子类特征，命中时额外强加分（省级政策无三级分类则跳过）
-            if pm.category_3 and any(
-                (c == pm.category_3 or (len(c) >= 2 and (c in pm.category_3 or (len(pm.category_3) >= 2 and pm.category_3 in c))))
-                for c in expanded_terms
-            ):
-                struct_score += 2.8
+            cat_path = pre["category_path"] if (pre is not None and pre.get("category_path")) else extract_policy_category_path(pm, pmv)
+            l1_hit = normalize_category(pm.category_1) in inferred_categories
+            cat_score, _ = score_category_path_match(cat_path, expanded_terms, inferred_categories)
+            if l1_hit and cat_score < 3.2:
+                cat_score += 3.2
+            struct_score += cat_score
             # 语义画像命中家庭致贫原因时加分（画像缺失则不加分，不影响原有逻辑）
             _profile = _ret_profile_map.get(ver_id) or getattr(pm, "_cause_profile", None)
             if _profile and fam_causes:
@@ -829,13 +832,12 @@ class HybridPolicyRetriever:
 
             if enable_keyword:
                 overlap = len(query_tokens & doc_tokens)
-                cat2 = pm.category_2 or ""
-                cat3 = pm.category_3 or ""
-                # 只统计长度≥2 的查询词命中标题/二三级分类，避免单字词造成大面积噪声加分
+                cat_path_blob = " ".join(cat_path[1:]) if len(cat_path) > 1 else ""
+                # 只统计长度≥2 的查询词命中标题及二/三/四/五级逐级分类路径，避免单字词噪声
                 title_hits = sum(
                     1
                     for t in long_query_tokens
-                    if (t in pm.canonical_name or t in cat2 or t in cat3)
+                    if (t in pm.canonical_name or t in cat_path_blob)
                 )
                 kw_score = overlap * 0.45 + title_hits * 1.8
             else:
@@ -881,6 +883,7 @@ class HybridPolicyRetriever:
                     "source_documents": list(src_docs),
                     "policy_role": pre["policy_role"] if pre is not None else None,
                     "norm_category": norm_cat1,
+                    "category_path": list(cat_path),
                     "region_verdict": scope_by_version[ver_id],
                     "struct_score": struct_score if enable_rule_direct else 0.0,
                     "kw_score": kw_score,
@@ -918,6 +921,7 @@ class HybridPolicyRetriever:
                     item["pm"].category_2,
                     item["pm"].category_3,
                     item["pm"].canonical_name,
+                    category_path=item.get("category_path"),
                 )
                 if item["pm"].canonical_name.strip() in {"民生实事", "民生实事政策"}:
                     benefit_key = (*benefit_key, version.conditions_text or "", version.content_text or "")

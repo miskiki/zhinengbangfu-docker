@@ -40,7 +40,12 @@ from app.domain.matching.clause_verifier import attach_deterministic_dual_eviden
 from app.domain.matching.embedding_coalescer import EmbeddingCoalescer
 from app.domain.matching.heuristics import LOG_SCALE_MAX_WORK
 from app.domain.matching.pending_audit import audit_pending_rule
-from app.domain.matching.policy_categories import DEVELOPMENT_CATEGORIES, UNCLASSIFIED_LABEL, normalize_category
+from app.domain.matching.policy_categories import (
+    DEVELOPMENT_CATEGORIES,
+    UNCLASSIFIED_LABEL,
+    extract_policy_category_path,
+    normalize_category,
+)
 from app.domain.matching.policy_guards import (
     evaluate_policy_business_guards,
     filter_development_beneficiaries,
@@ -284,6 +289,8 @@ def _has_structured_batch_fields(fam: BatchFamilyInput) -> bool:
             bool(fam.members),
             bool(fam.surveys),
             fam.family_resources is not None,
+            bool(fam.auxiliary_data),
+            bool(fam.data_tables),
         ]
     )
 
@@ -479,9 +486,15 @@ def _build_batch_family_facts(fam: BatchFamilyInput) -> tuple[dict[str, Any], di
     fact_questions: list[str] = []
 
     raw_text = _resolve_batch_raw_text(fam)
-    aux_text, _ = format_auxiliary_and_survey_context(raw_text=raw_text, structured_fam=fam)
-    effective_raw = "\n".join(p for p in (raw_text, aux_text) if p).strip()
-    if effective_raw or fam.surveys or fam.family_resources:
+    # 任意多源业务数据表（data_tables）交由大模型统一读取与跨表拼接，不塞入规则正则解析器以免因不同表称谓差异（如“女儿”与“之女”）产生重复成员；
+    # 传统简短 auxiliary_data 仍保留离线兜底路径。
+    aux_for_rule, _ = format_auxiliary_and_survey_context(
+        raw_text=raw_text,
+        structured_fam=fam,
+        data_tables=None,
+    ) if not fam.data_tables else ("", "")
+    effective_raw = "\n".join(p for p in (raw_text, aux_for_rule) if p).strip()
+    if effective_raw or fam.surveys or fam.family_resources or fam.data_tables:
         base_extracted = HouseholdFactExtractor.extract_facts_from_segment(
             effective_raw,
             structured_surveys=fam.surveys,
@@ -968,17 +981,19 @@ async def apply_llm_fact_enrichment(
     precomputed_conflicts: Optional[list[dict[str, Any]]] = None,
     precomputed_trigger: Optional[tuple[bool, list[str]]] = None,
     auxiliary_text: str = "",
+    data_tables: Any = None,
     surveys: Any = None,
     family_resources: Any = None,
     is_chat: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], list[str], str, dict[str, Any]]:
-    """Run LLM fact extraction & merge with deterministic rules, preserving all auxiliary data & willingness surveys.
+    """Run LLM fact extraction & cross-table fusion with deterministic rules, preserving all auxiliary tables & willingness surveys.
 
-    触发大模型对家庭档案、辅助/部门数据与农户发展意愿问卷的统一抽取理解，并与确定性规则安全合并。
+    触发大模型对家庭档案、任意多源数据表与农户发展意愿问卷的联合抽取与跨表拼接，并与确定性规则安全合并。
     """
     aux_auto, survey_auto = format_auxiliary_and_survey_context(
         raw_text=raw_text,
         structured_fam=fam,
+        data_tables=data_tables,
         surveys=surveys,
         family_resources=family_resources,
     )
@@ -1010,6 +1025,7 @@ async def apply_llm_fact_enrichment(
             rule_admitted=eligibility_facts,
             conflicts=conflicts,
             auxiliary_text=eff_aux,
+            data_tables=data_tables,
             surveys=surveys,
             family_resources=family_resources,
             is_chat=is_chat,
@@ -1029,6 +1045,7 @@ async def apply_llm_fact_enrichment(
             budget=budget,
             trigger_reasons=trigger_reasons,
             auxiliary_text=eff_aux,
+            data_tables=data_tables,
             survey_text=eff_survey,
         )
         chat_extract_status = call_res.status
@@ -1618,30 +1635,31 @@ async def evaluate_family_recommendations(
             amount = format_policy_amount(amount_spec)
 
             clean_canonical = re.sub(r"[\r\n]+", "", str(pm.canonical_name or "")).strip()
-            clean_cat2 = re.sub(r"[\r\n]+", "", str(pm.category_2 or "")).strip()
-            clean_cat3 = re.sub(r"[\r\n]+", "", str(pm.category_3 or "")).strip()
+            cat_path = (
+                list(version.get("category_path") or [])
+                or extract_policy_category_path(pm, pmv)
+            )
+            deep_sub_nodes = [
+                n for n in cat_path[1:]
+                if n and n not in ("无", "其他", "通用") and n not in clean_canonical
+            ]
+            # 去掉被后续节点包含的冗余中间词（如 其他-公益性岗位补贴 > 公益性岗位补贴），保留精准逐级后缀
+            compact_sub_nodes: list[str] = []
+            for idx_n, node_n in enumerate(deep_sub_nodes):
+                if any(node_n in other_n or other_n in node_n for other_n in deep_sub_nodes[idx_n + 1:]):
+                    continue
+                compact_sub_nodes.append(node_n)
             display_title = clean_canonical
             if (
-                clean_cat3
-                and clean_cat3 not in ("无", "其他", "通用")
-                and clean_cat3 not in clean_canonical
+                compact_sub_nodes
                 and (
                     (survey_active and is_survey_supplemented)
                     or pm.category_1 == "产业帮扶"
+                    or len(cat_path) >= 4
                 )
             ):
-                # 名称过于笼统或产业类补助补上二三级分类，确保精准到政策三级分类（如种植业·油茶、养殖业·肉牛）
-                sub_label = (
-                    f"{clean_cat2}·{clean_cat3}"
-                    if (
-                        clean_cat2
-                        and clean_cat2 != clean_cat3
-                        and clean_cat3 not in clean_cat2
-                        and clean_cat2 not in clean_canonical
-                    )
-                    else clean_cat3
-                )
-                display_title = f"{clean_canonical}（{sub_label}）"
+                # 名称过于笼统、产业类或含四/五级细分的政策补上逐级分类路径，直达最细分类层级
+                display_title = f"{clean_canonical}（{'·'.join(compact_sub_nodes)}）"
 
             # 计算多维优先级分层：0=核心刚需/意愿增补直接命中，1=身份倾斜命中，2=其他普惠
             reasons_joined = " ".join(eval_res["matched_reasons"])
@@ -1725,6 +1743,7 @@ async def evaluate_family_recommendations(
                     "category_primary": _norm_cat or UNCLASSIFIED_LABEL,
                     "category_secondary": pm.category_2,
                     "category_tertiary": pm.category_3,
+                    "category_path": cat_path,
                     "measure_title": display_title,
                     "short_summary": " ｜ ".join(short_parts),
                     "region_text": pmv.region_text,
@@ -2279,6 +2298,7 @@ async def run_batch_recommendations(
                 rule_extracted=extracted_facts,
                 rule_admitted=eligibility_facts,
                 conflicts=conflicts,
+                data_tables=fam.data_tables,
             )
             extracted_facts, eligibility_facts, fact_questions, query_text, extract_trace = await apply_llm_fact_enrichment(
                 db,
@@ -2292,6 +2312,7 @@ async def run_batch_recommendations(
                 use_chat_extract=eff_chat_extract,
                 precomputed_conflicts=conflicts,
                 precomputed_trigger=trigger,
+                data_tables=fam.data_tables,
             )
             validation = validate_batch_household(
                 family_id=fam.family_id,
@@ -2388,6 +2409,7 @@ async def run_batch_recommendations(
                         category=row.get("category_primary") or UNCLASSIFIED_LABEL,
                         category_secondary=row.get("category_secondary"),
                         category_tertiary=row.get("category_tertiary"),
+                        category_path=list(row.get("category_path") or []),
                         measure_id=row["measure_id"],
                         policy_version_id=row.get("policy_version_id"),
                         rule_version_id=row.get("rule_version_id"),

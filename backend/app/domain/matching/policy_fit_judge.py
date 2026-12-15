@@ -196,10 +196,13 @@ def _candidate_summary(item: dict[str, Any]) -> dict[str, Any]:
         "category_1": item.get("category_primary") or "",
         "rule_verdict": item.get("eligibility_status") or "",
     }
-    if item.get("category_2") or item.get("category_secondary"):
-        out["category_2"] = item.get("category_secondary") or item.get("category_2") or ""
-    if item.get("category_tertiary") and item.get("category_tertiary") != out.get("category_2"):
-        out["category_3"] = item.get("category_tertiary")
+    if item.get("category_path"):
+        out["category_path"] = " > ".join(str(x) for x in item["category_path"] if x)
+    else:
+        if item.get("category_2") or item.get("category_secondary"):
+            out["category_2"] = item.get("category_secondary") or item.get("category_2") or ""
+        if item.get("category_tertiary") and item.get("category_tertiary") != out.get("category_2"):
+            out["category_3"] = item.get("category_tertiary")
     if item.get("willingness_assisted") or item.get("_survey_supplemented"):
         out["willingness_assisted"] = True
         if item.get("willingness_tag"):

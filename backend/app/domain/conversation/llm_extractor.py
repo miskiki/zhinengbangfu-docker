@@ -24,7 +24,7 @@ from app.infrastructure.models.scheduler import ExecutionBudget, ModelCallResult
 logger = logging.getLogger(__name__)
 
 # 家庭深度理解结果缓存：提示词或契约变更时必须递增版本号使旧缓存自动失效
-EXTRACT_PROMPT_VERSION = 7
+EXTRACT_PROMPT_VERSION = 8
 _EXTRACT_CACHE = TTLCache(max_entries=128, ttl_sec=900.0)
 
 _OTHER_AMBIGUITY_CUES_RE = re.compile(
@@ -75,16 +75,16 @@ _VALID_PENSION_SCHEMES = {
     "城乡居民养老",
 }
 
-LLM_EXTRACT_SYSTEM_PROMPT = """你是江西省智能帮扶系统的「家庭档案深度理解与需求分析助手」。精读全部传入信息（<家庭原文>、<辅助与部门数据>、<农户发展意愿问卷（未来发展辅助）>），全面甄别不遗漏，遵守：
-1. 只抽明确事实，严核姓名称谓防张冠李戴，evidence≤10字。
+LLM_EXTRACT_SYSTEM_PROMPT = """你是江西省智能帮扶系统的「家庭档案深度理解与需求分析助手」（支持家庭主档与任意多源数据表联合抽取融合）。请通读全部传入信息（<家庭原文>、<辅助与部门数据>、<农户发展意愿问卷（未来发展辅助）>），按成员姓名/称谓跨表自动拼接对齐事实（不依赖固定表名或列名，未来新增任意业务数据表一律动态抽取融合），严格遵守：
+1. 只抽明确事实，严核姓名称谓防张冠李戴，evidence≤10字；跨表信息（如主档+医保表+教育表+残联表+人社务工表+农业台账等）必须合并到同一成员与户级字段（如 region/household_size/annual_household_income/annual_per_capita_income/rigid_expenses/industry_crops/confirmed_identities/poverty_causes）。
 2. 含“或/疑似/打算/想了解”的身份放 ambiguous_identities（勿放 confirmed_identities）；原文已写未享受低保/特困或转移性收入0元时勿放 ambiguous_identities。
 3. 末段突发重病瘫痪/丧失劳动能力时，在 members 中更新 labor_capacity("丧失劳动力,无劳动力") 与 health_tags。
-4. 仅当传入<辅助与部门数据>或明确非基础档案医保/部门明细时输出 auxiliary_insights（≤24字/项，未传问卷严禁写“发展意愿问卷：”）；对明确写明居民医保/职工医保/未参保的成员填 resident_medicare/employee_medicare/medicare_enrolled（二者互斥）。
+4. 传入<辅助与部门数据>（含多源数据表）或明确非基础档案医保/部门表数据时，提炼关键跨表融合结论写入 auxiliary_insights（≤28字/项，未传问卷严禁写“发展意愿问卷：”）；对明确写明居民医保/职工医保/未参保的成员填 resident_medicare/employee_medicare/medicare_enrolled（二者互斥）；对表中查到的在校学段/残疾等级/务工地点月数/种养作物同步写入对应 members 与户级字段。
 5. 问卷及自由发展诉求属未来辅助（问法与选项不固定，务必通读语义动态提炼，切勿写死匹配）：勿混入当前致贫原因，统一提炼到 intent_signals（SKILL_ASSESSMENT/SKILL_TRAINING/PUBLIC_JOB/MIGRANT_TRANSPORT/IN_PROV_TRANSPORT/FINANCE_LOAN/ENTREPRENEURSHIP/AGRI_EQUIPMENT/JOB_SEEKING/HEALTH_SCREENING）、resolved_needs(willingness="FUTURE")、future_willingness_hints，并在出现任何种养/技能/公益岗/贷款/创业/其他未来发展意向时**务必**输出 survey_intent（仅填非空项）：{"planting_items":["具体作物"],"breeding_items":["具体家畜禽水产"],"skill_topics":["技能"],"public_job_intent":true,"loan_intent":true,"entrepreneurship_intent":true,"other_future_topics":["其他未来方向"],"suppress_planting":false}。
 6. 输出 household_portrait（≤42字：人数+病残学/医保+劳动收支/自主应对能力）；仅明确原单位退休/职工养老金时输出 pension_scheme_advisories。
-7. 【极简稀疏单行JSON】省略值为 false/null/""/[] 的键（明确 medicare_enrolled:false 除外）；members 只写患病/残疾/在读/失能/明确医保类型/考证成员，严禁换行与代码块。
+7. 【极简稀疏单行JSON】省略值为 false/null/""/[] 的键（明确 medicare_enrolled:false 除外）；members 只写患病/残疾/在读/失能/明确医保类型/考证/跨表补充成员，严禁换行与代码块。
 示例1：{"household_portrait":"3人户，配偶李某患大病参居民医保，户主参职工医保","poverty_causes":["因病"],"has_medical_need":true,"members":[{"role_name":"李某（配偶）","diagnosis":"恶性肿瘤","health_tags":["患有大病"],"resident_medicare":true,"labor_capacity":"丧失劳动力,无劳动力","evidence":"患大病参居民医保"}]}
-示例2（含发展意愿）：{"household_portrait":"2人户，均有普通劳动力，计划种养并申请贷款","intent_signals":["FINANCE_LOAN"],"future_willingness_hints":["种植油茶和中药材","养殖肉牛和蜜蜂"],"survey_intent":{"planting_items":["油茶","中药材"],"breeding_items":["肉牛","蜜蜂"],"loan_intent":true}}"""
+示例2（含多表拼接与发展意愿）：{"household_portrait":"2人户，均普通劳动力，医保表确认居民医保，计划种养并申贷","auxiliary_insights":["医保表：户主与配偶均参居民医保","农业表：现有耕地5亩"],"intent_signals":["FINANCE_LOAN"],"future_willingness_hints":["种植油茶和中药材","养殖肉牛和蜜蜂"],"survey_intent":{"planting_items":["油茶","中药材"],"breeding_items":["肉牛","蜜蜂"],"loan_intent":true}}"""
 
 
 def _infer_deterministic_intent_signals(raw_text: str) -> list[str]:
@@ -265,7 +265,126 @@ _WILLINGNESS_TEXT_CUE_RE = re.compile(
     r"(?:发展意愿|帮扶意愿|意愿调研|意愿调查|发展意向|问卷|后续打算|"
     r"(?:计划|打算|准备|愿意|想要|想)(?:具体)?(?:种植|养殖|种|养|发展|申请|学习|参加|从事))"
 )
+_TABULAR_DATA_CUE_RE = re.compile(
+    r"(?:^|\n)\s*\|[^|\n]+\|[^|\n]+\||"
+    r"(?:^|\n)[^\n\t]{1,20}\t[^\n\t]{1,20}\t[^\n\t]{1,20}|"
+    r"(?:数据表|明细表|台账表|信息表|清单表)[：:\n]"
+)
 _SECTION1_MEMBER_COUNT_RE = re.compile(r"一、家庭基本情况[^\n]*\n[^\n]*?[，,]\s*(\d+)\s*人")
+
+
+def _format_single_table(table_name: str, payload: Any, max_rows: int = 20) -> str:
+    """把单张未知结构的数据表（字典列表、二维数组、键值字典或原始文本）转为紧凑易读的管道表文本。"""
+    header = f"【数据表：{table_name}】" if table_name else "【附带数据表】"
+    if isinstance(payload, list):
+        if not payload:
+            return ""
+        # 1. 对象行列表：[{"姓名": "...", "险种": "..."}, ...]
+        if all(isinstance(r, dict) for r in payload[:5]):
+            cols: list[str] = []
+            for r in payload[:max_rows]:
+                if not isinstance(r, dict):
+                    continue
+                for k in r.keys():
+                    ks = str(k).strip()
+                    if ks and not ks.startswith("_") and ks not in cols:
+                        cols.append(ks)
+            if not cols:
+                return ""
+            lines = [header, "列：" + " | ".join(cols[:16])]
+            for r in payload[:max_rows]:
+                if not isinstance(r, dict):
+                    continue
+                vals = []
+                for c in cols[:16]:
+                    v = r.get(c)
+                    if isinstance(v, (dict, list)):
+                        vs = json.dumps(v, ensure_ascii=False)[:80]
+                    else:
+                        vs = str(v if v is not None else "").strip()[:80]
+                    vals.append(vs)
+                if any(vals):
+                    lines.append("- " + " | ".join(vals))
+            if len(payload) > max_rows:
+                lines.append(f"（共 {len(payload)} 行，以上展示前 {max_rows} 行）")
+            return "\n".join(lines)
+        # 2. 二维数组：[["列1", "列2"], ["值1", "值2"]]
+        if all(isinstance(r, (list, tuple)) for r in payload[:3]):
+            lines = [header]
+            for idx, r in enumerate(payload[:max_rows + 1]):
+                row_txt = " | ".join(str(x if x is not None else "").strip()[:60] for x in r[:16])
+                if row_txt.strip(" |"):
+                    lines.append(("列：" if idx == 0 else "- ") + row_txt)
+            return "\n".join(lines)
+        # 3. 纯字符串/标量列表
+        flat = [str(x).strip()[:120] for x in payload[:max_rows] if str(x or "").strip()]
+        return f"{header}\n" + "\n".join(f"- {x}" for x in flat) if flat else ""
+
+    if isinstance(payload, dict):
+        # 兼容 {"table_name": "...", "rows": [...]} / {"name": "...", "data": [...]} 形态
+        nested_rows = payload.get("rows") or payload.get("records") or payload.get("data") or payload.get("items")
+        if isinstance(nested_rows, list):
+            tname = str(payload.get("table_name") or payload.get("name") or payload.get("title") or table_name or "").strip()
+            return _format_single_table(tname, nested_rows, max_rows=max_rows)
+        kv_lines = [header]
+        for k, v in payload.items():
+            if str(k).startswith("_") or v in (None, "", [], {}):
+                continue
+            vs = json.dumps(v, ensure_ascii=False)[:180] if isinstance(v, (dict, list)) else str(v).strip()[:180]
+            if vs:
+                kv_lines.append(f"- {k}：{vs}")
+        return "\n".join(kv_lines) if len(kv_lines) > 1 else ""
+
+    txt = str(payload or "").strip()
+    return f"{header}\n{txt[:600]}" if txt else ""
+
+
+def serialize_arbitrary_data_tables(data_tables: Any, *, max_chars: int = 3200) -> str:
+    """将任意格式的多源业务数据表（字典映射、表列表、行列表或原始表格文本）序列化为高信息密度文本。
+
+    中文说明：不写死任何表名或列名，确保未来新增医保、教育、残联、农业、人社、民政等任意扩展数据表
+    均可直接送入大模型动态理解并与家庭主档信息拼接融合。
+    """
+    if not data_tables:
+        return ""
+    blocks: list[str] = []
+    if isinstance(data_tables, dict):
+        # 若顶层本身就是 {"table_name": ..., "rows": [...]} 单表对象
+        if any(isinstance(data_tables.get(k), list) for k in ("rows", "records", "data")) and any(
+            k in data_tables for k in ("table_name", "name", "title")
+        ):
+            blk = _format_single_table("", data_tables)
+            if blk:
+                blocks.append(blk)
+        else:
+            for tname, tval in data_tables.items():
+                if str(tname).startswith("_") or tval in (None, "", [], {}):
+                    continue
+                blk = _format_single_table(str(tname), tval)
+                if blk:
+                    blocks.append(blk)
+    elif isinstance(data_tables, list):
+        # 判断是“表对象列表”还是“单张表的行列表”
+        if data_tables and all(
+            isinstance(x, dict) and any(k in x for k in ("rows", "records", "data", "table_name"))
+            for x in data_tables[:3]
+        ):
+            for idx, tbl in enumerate(data_tables, start=1):
+                tname = str(tbl.get("table_name") or tbl.get("name") or tbl.get("title") or f"数据表{idx}")
+                blk = _format_single_table(tname, tbl)
+                if blk:
+                    blocks.append(blk)
+        else:
+            blk = _format_single_table("附带数据表", data_tables)
+            if blk:
+                blocks.append(blk)
+    else:
+        blk = _format_single_table("附带数据表", data_tables)
+        if blk:
+            blocks.append(blk)
+
+    out = "\n\n".join(b for b in blocks if b).strip()
+    return out[:max_chars]
 
 
 def _extract_model_extra(obj: Any) -> dict[str, Any]:
@@ -288,11 +407,21 @@ def format_auxiliary_and_survey_context(
     raw_text: str = "",
     structured_fam: Any = None,
     auxiliary_data: Optional[dict[str, Any]] = None,
+    data_tables: Any = None,
     surveys: Any = None,
     family_resources: Any = None,
 ) -> tuple[str, str]:
-    """将结构化辅助数据、外部扩展字段与农户发展意愿问卷格式化为清晰文本，供大模型统一甄别理解。"""
+    """将结构化辅助数据、任意未来扩展数据表、外部透传字段与农户发展意愿问卷格式化为清晰文本，供大模型统一抽取拼接。"""
     aux_parts: list[str] = []
+    # 1. 优先序列化显式传入的多源业务数据表（data_tables）
+    fam_tables = getattr(structured_fam, "data_tables", None) if structured_fam is not None else None
+    eff_tables = data_tables if data_tables is not None else fam_tables
+    if eff_tables:
+        tbl_text = serialize_arbitrary_data_tables(eff_tables)
+        if tbl_text:
+            aux_parts.append(tbl_text)
+
+    # 2. 合并 auxiliary_data 与 extra='allow' 透传的任意未来扩展键（若值为表格结构则同样按表序列化）
     merged_aux: dict[str, Any] = {}
     fam_aux = getattr(structured_fam, "auxiliary_data", None) if structured_fam is not None else None
     if isinstance(fam_aux, dict):
@@ -305,19 +434,20 @@ def format_auxiliary_and_survey_context(
 
     if merged_aux:
         for k, v in merged_aux.items():
-            if isinstance(v, (dict, list)):
-                val_str = json.dumps(v, ensure_ascii=False)
-            else:
-                val_str = str(v)
-            val_str = val_str.strip()
+            if isinstance(v, (list, dict)):
+                tbl_blk = _format_single_table(str(k), v)
+                if tbl_blk:
+                    aux_parts.append(tbl_blk)
+                continue
+            val_str = str(v).strip()
             if val_str:
                 # 将中文分号拆分为独立行，防止不同成员的辅助信息（如各人医保险种）在同一行被误串人
-                sub_lines = [s.strip() for s in re.split(r"[；;]+", val_str[:600]) if s.strip()]
+                sub_lines = [s.strip() for s in re.split(r"[；;]+", val_str[:800]) if s.strip()]
                 if len(sub_lines) > 1:
                     aux_parts.append(f"{k}：")
                     aux_parts.extend(sub_lines)
                 else:
-                    aux_parts.append(f"{k}：{val_str[:600]}")
+                    aux_parts.append(f"{k}：{val_str[:800]}")
 
     _, inline_survey = SurveyInterpreter.split_archive_and_survey(raw_text or "")
     survey_parts: list[str] = []
@@ -430,14 +560,16 @@ def needs_llm_fact_extraction(
     rule_admitted: Optional[dict[str, Any]] = None,
     conflicts: Optional[list[dict[str, str]]] = None,
     auxiliary_text: str = "",
+    data_tables: Any = None,
     surveys: Any = None,
     family_resources: Any = None,
     is_chat: bool = False,
 ) -> tuple[bool, list[str]]:
     """
-    模型主导的家庭信息与辅助数据理解调度判断：
-    - 对话模式（is_chat）、含辅助/部门数据（医保明细等）、含农户发展意愿问卷、或存在实质自由叙述文本时，一律进入大模型抽取、理解与甄别；
-    - 仅当严格属于纯结构化短模板且无问卷、无辅助数据、无冲突歧义时，保留快速通道兼容（STRICT_LLM_EXTRACT_ALL=True 时全量进模型）。
+    模型主导的家庭信息与多源数据表联合抽取调度判断：
+    - 对话模式（is_chat）、含辅助/多源数据表（医保/教育/残联/农业等任意未来表）、含农户发展意愿问卷、
+      含粘贴表格文本或存在实质自由叙述时，一律进入大模型抽取、理解与跨表拼接；
+    - 仅当严格属于纯结构化短模板且无数据表、无问卷、无辅助数据、无冲突歧义时，保留快速通道兼容。
 
     返回 (是否需要调用模型, 触发原因列表)。
     """
@@ -448,6 +580,7 @@ def needs_llm_fact_extraction(
     aux_inline, survey_inline = format_auxiliary_and_survey_context(
         raw_text=text,
         structured_fam=structured_fam,
+        data_tables=data_tables,
         surveys=surveys,
         family_resources=family_resources,
     )
@@ -457,6 +590,13 @@ def needs_llm_fact_extraction(
         reasons.append("STRUCTURED_TEXT_CONFLICT")
     if is_chat and (len(re.findall(r"[\u4e00-\u9fff]", text)) >= 4 or eff_aux or survey_inline):
         reasons.append("CONVERSATION_MODE")
+    has_data_tables = bool(
+        data_tables
+        or (structured_fam is not None and getattr(structured_fam, "data_tables", None))
+        or (text and _TABULAR_DATA_CUE_RE.search(text))
+    )
+    if has_data_tables:
+        reasons.append("MULTI_TABLE_DATA_PRESENT")
     if eff_aux or _AUXILIARY_DATA_CUE_RE.search(text):
         reasons.append("AUXILIARY_DATA_PRESENT")
     if survey_inline or _WILLINGNESS_TEXT_CUE_RE.search(text):
@@ -646,7 +786,13 @@ def _build_extract_messages(
     end_tag = "</家庭原文>"
     parts = [seg_tag, segment_text, end_tag]
     if auxiliary_text and segment_index == 1:
-        parts.extend(["", "<辅助与部门数据>", auxiliary_text[:2000], "</辅助与部门数据>"])
+        parts.extend([
+            "",
+            "<辅助与部门数据>",
+            auxiliary_text[:3400],
+            "</辅助与部门数据>",
+            "提示：请将上方各数据表及辅助信息与家庭原文按成员/户级自动拼接融合，并把跨表关键发现写入 auxiliary_insights 与对应 members/户级字段。",
+        ])
     if survey_text and segment_index == 1:
         parts.extend([
             "",
@@ -690,10 +836,15 @@ def _merge_segment_llm_payloads(payloads: list[dict[str, Any]]) -> dict[str, Any
         "household_portrait": "",
         "region": None,
         "town": None,
+        "household_size": None,
+        "annual_household_income": None,
+        "annual_per_capita_income": None,
+        "rigid_expenses": None,
         "confirmed_identities": [],
         "ambiguous_identities": [],
         "poverty_causes": [],
         "health_tags": [],
+        "industry_crops": [],
         "has_medical_need": False,
         "has_housing_need": False,
         "has_water_need": False,
@@ -722,12 +873,16 @@ def _merge_segment_llm_payloads(payloads: list[dict[str, Any]]) -> dict[str, Any
             merged["region"] = p["region"].strip()
         if not merged["town"] and isinstance(p.get("town"), str) and p["town"].strip():
             merged["town"] = p["town"].strip()
+        for num_key in ("household_size", "annual_household_income", "annual_per_capita_income", "rigid_expenses"):
+            if merged.get(num_key) is None and p.get(num_key) is not None and not isinstance(p.get(num_key), bool):
+                merged[num_key] = p[num_key]
 
         for list_key in (
             "confirmed_identities",
             "ambiguous_identities",
             "poverty_causes",
             "health_tags",
+            "industry_crops",
             "auxiliary_insights",
             "future_willingness_hints",
             "uncertain_needs",
@@ -816,17 +971,19 @@ async def run_llm_fact_extraction(
     budget: Optional[ExecutionBudget] = None,
     trigger_reasons: Optional[list[str]] = None,
     auxiliary_text: str = "",
+    data_tables: Any = None,
     survey_text: str = "",
 ) -> tuple[Optional[dict[str, Any]], ModelCallResult]:
-    """Call Chat model to extract household/member facts, auxiliary data insights, and future willingness clues.
+    """Call Chat model to extract household/member facts, arbitrary data tables, and future willingness clues.
 
-    中文说明：先压缩家庭档案并保留辅助数据与农户发展意愿问卷段落，再分段调用模型，返回 (合并后的事实字典或 None, 模型调用结果)。
+    中文说明：先压缩家庭档案并完整附带多源数据表与农户发展意愿问卷，交由模型联合抽取与跨表拼接，返回 (合并后的事实字典或 None, 模型调用结果)。
     """
-    # 中文说明：长材料先压缩再分段，并完整附带辅助数据（医保/部门数据）与发展意愿问卷，保证不丢弃任何传入信息。
+    # 中文说明：长材料先压缩再分段，并完整附带多源业务数据表与发展意愿问卷，保证不丢弃任何传入信息。
     relevant = condense_relevant_material(raw_text)
     aux_auto, survey_auto = format_auxiliary_and_survey_context(
         raw_text=raw_text,
         structured_fam=structured_fam,
+        data_tables=data_tables,
     )
     eff_aux = "\n".join(p for p in ((auxiliary_text or "").strip(), aux_auto) if p).strip()
     eff_survey = (survey_text or "").strip() or survey_auto
@@ -864,8 +1021,8 @@ async def run_llm_fact_extraction(
     total_latency_ms = 0.0
     last_res: Optional[ModelCallResult] = None
 
-    # 常规单段档案控制输出 token 上限（480），含辅助/问卷或长段时放宽到 640，减少冗余生成并杜绝截断
-    seg_max_tokens = 480 if (len(segments) == 1 and len(relevant) < 1400 and not eff_aux and not eff_survey) else 640
+    # 常规单段档案控制输出 token 上限（480），含多源数据表/问卷或长段时放宽到 768，杜绝截断
+    seg_max_tokens = 480 if (len(segments) == 1 and len(relevant) < 1400 and not eff_aux and not eff_survey) else 768
 
     for idx, seg_text in enumerate(segments, start=1):
         messages = _build_extract_messages(
@@ -919,6 +1076,51 @@ _IDENTITY_ALIAS_MAP = {
 }
 
 
+_KIN_ALIAS_MAP: dict[str, str] = {
+    "户主": "户主",
+    "本人": "户主",
+    "配偶": "配偶",
+    "妻子": "配偶",
+    "之妻": "配偶",
+    "妻": "配偶",
+    "丈夫": "配偶",
+    "之夫": "配偶",
+    "夫": "配偶",
+    "爱人": "配偶",
+    "女儿": "之女",
+    "之女": "之女",
+    "儿子": "之子",
+    "之子": "之子",
+    "孙女": "之孙女",
+    "之孙女": "之孙女",
+    "孙子": "之孙子",
+    "之孙子": "之孙子",
+    "父亲": "之父",
+    "之父": "之父",
+    "母亲": "之母",
+    "之母": "之母",
+}
+
+
+def _canonical_kin_role(role_text: str) -> str:
+    """把跨表不一致的亲属称谓（如「女儿」与「之女」、「妻子」与「配偶」）归一到统一标准称谓，供跨表成员拼接对齐。"""
+    s = str(role_text or "").strip()
+    if not s:
+        return ""
+    m_paren = re.search(r"[（(]([^）)]+)[）)]", s)
+    inner = m_paren.group(1).strip() if m_paren else s
+    return _KIN_ALIAS_MAP.get(inner, _KIN_ALIAS_MAP.get(s, ""))
+
+
+def _extract_bare_person_name(role_text: str) -> str:
+    """从「陈小芳（之女）」提取姓名部分「陈小芳」；若本身只是称谓则返回空串。"""
+    s = str(role_text or "").strip()
+    bare = re.split(r"[（(]", s, maxsplit=1)[0].strip()
+    if not bare or bare in _KIN_ALIAS_MAP or bare in ("家庭成员", "成员", "本户", "整户"):
+        return ""
+    return bare
+
+
 def merge_llm_facts_safely(
     *,
     raw_text: str,
@@ -949,6 +1151,34 @@ def merge_llm_facts_safely(
                 if tw:
                     eligibility_facts["town"] = tw
                     extracted_facts["town"] = tw
+
+    # 1b. 户级数值与产业品种跨表融合（大模型从自由文本或任意外部数据表提取后，在规则未赋值时补位）
+    if eligibility_facts.get("household_size") is None and llm_payload.get("household_size") is not None and not isinstance(llm_payload.get("household_size"), bool):
+        try:
+            hs_val = int(str(llm_payload["household_size"]).strip())
+            if 1 <= hs_val <= 50:
+                eligibility_facts["household_size"] = hs_val
+                extracted_facts["household_size"] = hs_val
+        except (TypeError, ValueError):
+            pass
+    for fin_key in ("annual_household_income", "annual_per_capita_income", "rigid_expenses"):
+        if eligibility_facts.get(fin_key) is None and llm_payload.get(fin_key) is not None and not isinstance(llm_payload.get(fin_key), bool):
+            try:
+                fval = float(str(llm_payload[fin_key]).strip().replace("元", "").replace(",", ""))
+                if fval >= 0:
+                    eligibility_facts[fin_key] = fval
+                    extracted_facts[fin_key] = fval
+            except (TypeError, ValueError):
+                pass
+    for crop_item in llm_payload.get("industry_crops") or []:
+        cs = str(crop_item or "").strip()
+        if cs and cs not in eligibility_facts.setdefault("industry_crops", []):
+            eligibility_facts["industry_crops"].append(cs)
+            if cs not in extracted_facts.setdefault("industry_crops", []):
+                extracted_facts["industry_crops"].append(cs)
+            if eligibility_facts.get("has_industry_need") is None:
+                eligibility_facts["has_industry_need"] = True
+                extracted_facts["has_industry_need"] = True
 
     # 2. Ambiguous identities -> ONLY retrieval_clues (never eligibility_facts!)
     # 歧义身份只用于扩大政策检索范围，写入准入事实会直接影响资格判定
@@ -1187,6 +1417,7 @@ def merge_llm_facts_safely(
             clues["missing_hints"].append(hint.strip())
 
     # 6. Member enrichment: match existing members or append new ones with explicit per-member isolation
+    # 跨表融合完成后，同时把成员层面的在读学段、健康标签与特殊标签汇总回户级字段，确保规则引擎直接使用模型拼接结果
     llm_members = llm_payload.get("members") or []
     if isinstance(llm_members, list) and llm_members:
         existing_members = eligibility_facts.setdefault("members", [])
@@ -1199,14 +1430,26 @@ def merge_llm_facts_safely(
                 continue
             target = by_role.get(rname)
             if target is None:
+                lm_pname = _extract_bare_person_name(rname)
+                lm_kin = _canonical_kin_role(rname)
+                # 1. 按姓名或包含关系对齐
                 target = next(
                     (
                         m for m in existing_members
                         if (m.get("base_role") and m["base_role"] == rname)
                         or (m.get("role_name") and (rname in m["role_name"] or m["role_name"] in rname))
+                        or (lm_pname and (lm_pname == str(m.get("person_name") or "").strip() or lm_pname in str(m.get("role_name") or "")))
                     ),
                     None,
                 )
+                # 2. 跨表称谓同义对齐（如主档写“女儿”、医保/教育表写“之女”，且户内该亲属称谓唯一时自动合并）
+                if target is None and lm_kin:
+                    kin_matches = [
+                        m for m in existing_members
+                        if _canonical_kin_role(str(m.get("base_role") or m.get("role_name") or "")) == lm_kin
+                    ]
+                    if len(kin_matches) == 1:
+                        target = kin_matches[0]
             # 称谓不完全一致时按基础称谓或包含关系兜底匹配，避免同一成员被重复建档
             if target is None:
                 # 若档案已完整解析出全部具名户籍成员（如 7 人户已齐 7 名具名成员），
@@ -1319,10 +1562,32 @@ def merge_llm_facts_safely(
                 target["resident_medicare"] = False
             if target.get("disability_level") is None and isinstance(lm.get("disability_level"), (int, str)) and str(lm["disability_level"]).strip():
                 target["disability_level"] = lm["disability_level"]
+            if target.get("disability_type") is None and isinstance(lm.get("disability_type"), str) and lm["disability_type"].strip():
+                target["disability_type"] = lm["disability_type"].strip()[:24]
             if target.get("out_of_province_work_months") is None and isinstance(lm.get("out_of_province_work_months"), (int, float)):
                 target["out_of_province_work_months"] = int(lm["out_of_province_work_months"])
+            if target.get("work_months") is None and isinstance(lm.get("work_months"), (int, float)):
+                target["work_months"] = int(lm["work_months"])
             if target.get("work_location") is None and isinstance(lm.get("work_location"), str) and lm["work_location"].strip():
                 target["work_location"] = lm["work_location"].strip()
+            # 跨表成员在读学段/健康/残疾同步回户级汇总，确保后续检索与规则核验直接消费大模型拼接结果
+            if target.get("is_student") is True or target.get("education_stages"):
+                eligibility_facts["has_student"] = True
+                extracted_facts["has_student"] = True
+                for est in target.get("education_stages") or []:
+                    if est and est not in eligibility_facts.setdefault("education_stages", []):
+                        eligibility_facts["education_stages"].append(est)
+                    if est and est not in extracted_facts.setdefault("education_stages", []):
+                        extracted_facts["education_stages"].append(est)
+            if target.get("disability_certified") is True or target.get("disability_level"):
+                if "残疾" not in target.setdefault("health_tags", []):
+                    target["health_tags"].append("残疾")
+                if "残疾" not in eligibility_facts.setdefault("health_tags", []):
+                    eligibility_facts["health_tags"].append("残疾")
+                if "残疾人" not in eligibility_facts.setdefault("identities", []):
+                    eligibility_facts["identities"].append("残疾人")
+                    if "残疾人" not in extracted_facts.setdefault("identities", []):
+                        extracted_facts["identities"].append("残疾人")
             if (
                 (target.get("first_skill_assessment") is True or target.get("skill_assessment_certificate") is True)
                 and target.get("skill_subsidy_audience") is None

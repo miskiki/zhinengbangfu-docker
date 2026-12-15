@@ -139,6 +139,8 @@ class RecommendationItemDTO(BaseModel):
     category_primary: str
     category_secondary: Optional[str] = None
     category_tertiary: Optional[str] = None
+    # 逐级多级分类路径（一级 → 二级 → 三级 → 未来四级/五级…），兼容未来任意深度扩展
+    category_path: list[str] = Field(default_factory=list)
     measure_title: str
     short_summary: str
     policy_attribute: str
@@ -235,6 +237,8 @@ class SendMessageRequest(BaseModel):
     surveys: list["MemberSurveyInputDTO"] = Field(default_factory=list)
     family_resources: Optional["FamilyResourceInputDTO"] = None
     auxiliary_data: Optional[dict[str, Any]] = None
+    # 任意未来外部数据表（如医保表/教育表/残联表/农业台账/多表列表），由大模型统一抽取拼接
+    data_tables: Optional[Any] = None
 
 
 class SurveyQAItemDTO(BaseModel):
@@ -356,6 +360,8 @@ class BatchFamilyInput(BaseModel):
     surveys: list[MemberSurveyInputDTO] = Field(default_factory=list)
     family_resources: Optional[FamilyResourceInputDTO] = None
     auxiliary_data: Optional[dict[str, Any]] = None
+    # 任意未来扩展业务数据表（支持字典表名->行列表、表对象列表或嵌套 JSON），由大模型动态读取融合
+    data_tables: Optional[Any] = None
     raw_text: Optional[str] = None
     household_info: Optional[str] = None
     text: Optional[str] = None
@@ -390,6 +396,7 @@ class BatchRecommendationTableRow(BaseModel):
     category: str
     category_secondary: Optional[str] = None
     category_tertiary: Optional[str] = None
+    category_path: list[str] = Field(default_factory=list)
     measure_id: str
     policy_version_id: Optional[str] = None
     rule_version_id: Optional[str] = None

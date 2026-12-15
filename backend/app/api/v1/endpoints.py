@@ -1826,14 +1826,26 @@ async def match_conversation_message(
             _pension_advisories_from_clues,
         )
 
+        # 若携带多源业务数据表（data_tables），数据表交由大模型跨表拼接，规则底座仅解析主档原文与传统简短辅助数据
+        chat_rule_aux = ""
+        if not body.data_tables:
+            chat_rule_aux, _ = format_auxiliary_and_survey_context(
+                raw_text=seg["raw_segment"],
+                structured_fam=body if len(segments) == 1 else None,
+                auxiliary_data=body.auxiliary_data if len(segments) == 1 else None,
+                data_tables=None,
+                surveys=body.surveys if len(segments) == 1 else None,
+                family_resources=body.family_resources if len(segments) == 1 else None,
+            )
         chat_aux_text, _ = format_auxiliary_and_survey_context(
             raw_text=seg["raw_segment"],
             structured_fam=body if len(segments) == 1 else None,
             auxiliary_data=body.auxiliary_data if len(segments) == 1 else None,
+            data_tables=body.data_tables if len(segments) == 1 else None,
             surveys=body.surveys if len(segments) == 1 else None,
             family_resources=body.family_resources if len(segments) == 1 else None,
         )
-        effective_seg_text = "\n".join(p for p in (seg["raw_segment"], chat_aux_text) if p).strip()
+        effective_seg_text = "\n".join(p for p in (seg["raw_segment"], chat_rule_aux) if p).strip()
         updated_facts = HouseholdFactExtractor.extract_facts_from_segment(
             effective_seg_text,
             base_facts=base_facts,
@@ -1872,6 +1884,7 @@ async def match_conversation_message(
             eligibility_facts=eligibility_facts,
             fact_questions=fact_questions,
             auxiliary_text=chat_aux_text,
+            data_tables=body.data_tables if len(segments) == 1 else None,
             surveys=body.surveys if len(segments) == 1 else None,
             family_resources=body.family_resources if len(segments) == 1 else None,
             is_chat=True,

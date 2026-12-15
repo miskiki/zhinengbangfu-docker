@@ -1460,19 +1460,35 @@
           <h2 class="drawer-h1">{{ activePolicyDetail.canonical_name }}</h2>
 
           <div class="drawer-chips">
-            <span class="pill">{{ activePolicyDetail.category_1 }}</span>
-            <span v-if="activePolicyDetail.category_2" class="pill gray">
-              {{ activePolicyDetail.category_2 }}
-            </span>
-            <span
+            <template
               v-if="
-                activePolicyDetail.category_3 &&
-                activePolicyDetail.category_3 !== activePolicyDetail.category_2
+                (activePolicyDetail.match_context?.category_path || activePolicyDetail.dimension_tags?.category_path || []).length
               "
-              class="pill gray"
             >
-              {{ activePolicyDetail.category_3 }}
-            </span>
+              <span
+                v-for="(lvl, lIdx) in (activePolicyDetail.match_context?.category_path || activePolicyDetail.dimension_tags?.category_path)"
+                :key="lIdx"
+                class="pill"
+                :class="lIdx === 0 ? '' : 'gray'"
+              >
+                {{ lvl }}
+              </span>
+            </template>
+            <template v-else>
+              <span class="pill">{{ activePolicyDetail.category_1 }}</span>
+              <span v-if="activePolicyDetail.category_2" class="pill gray">
+                {{ activePolicyDetail.category_2 }}
+              </span>
+              <span
+                v-if="
+                  activePolicyDetail.category_3 &&
+                  activePolicyDetail.category_3 !== activePolicyDetail.category_2
+                "
+                class="pill gray"
+              >
+                {{ activePolicyDetail.category_3 }}
+              </span>
+            </template>
             <span
               class="pill"
               :class="activePolicyDetail.policy_attribute.includes('普惠') ? 'blue' : ''"

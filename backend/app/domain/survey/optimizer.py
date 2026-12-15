@@ -7,6 +7,7 @@ import logging
 from typing import Any, Optional
 
 from app.config import settings
+from app.domain.matching.policy_categories import extract_policy_category_path
 from app.domain.survey.interpreter import PLANT_SUBTYPE_SYNONYMS, BREED_SUBTYPE_SYNONYMS
 
 logger = logging.getLogger(__name__)
@@ -83,13 +84,16 @@ class SurveyOptimizer:
         输入政策主表 pm、版本 pmv、问卷画像与家庭事实，输出各类布尔标签（是否种植/养殖/技能/公益岗及是否品类精确或冲突），供后续打分使用。
         """
         directives = survey_profile.get("directives") or {}
-        cat1 = str(getattr(pm, "category_1", "") or "")
-        cat2 = str(getattr(pm, "category_2", "") or "")
-        cat3 = str(getattr(pm, "category_3", "") or "")
+        cat_path = extract_policy_category_path(pm, pmv)
+        cat1 = cat_path[0] if cat_path else str(getattr(pm, "category_1", "") or "")
+        cat2 = cat_path[1] if len(cat_path) > 1 else str(getattr(pm, "category_2", "") or "")
+        # 支持逐级深层分类（3级/4级/5级…），把二级以下全部节点并入深层分类集合与叶子分类
+        deep_cats = cat_path[2:] if len(cat_path) > 2 else ([str(getattr(pm, "category_3", "") or "").strip()] if getattr(pm, "category_3", None) else [])
+        cat3 = " ".join(deep_cats).strip()
         title = str(getattr(pm, "canonical_name", "") or "")
         content = str(getattr(pmv, "content_text", "") or "")
         cond_txt = str(getattr(pmv, "conditions_text", "") or "")
-        full_meta = f"{title} {cat2} {cat3}"
+        full_meta = f"{title} {' '.join(cat_path)}"
         full_text = f"{full_meta} {content} {cond_txt}"
 
         # 排除光伏电站被误判为种植或养殖
@@ -339,7 +343,8 @@ class SurveyOptimizer:
                 item for item in dedup_candidates if item.get("survey_tag") in tag_group
             ]
             seen_cat3 = {
-                str(getattr(item.get("pm"), "category_3", "") or "").strip()
+                " > ".join(item.get("category_path") or [])
+                or str(getattr(item.get("pm"), "category_3", "") or "").strip()
                 for item in existing_in_group
             }
             needed = quota - len(existing_in_group)
@@ -353,7 +358,10 @@ class SurveyOptimizer:
                         continue
                     if cand["pmv"].version_id in existing_ver_ids:
                         continue
-                    c3 = str(getattr(cand.get("pm"), "category_3", "") or "").strip()
+                    c3 = (
+                        " > ".join(cand.get("category_path") or [])
+                        or str(getattr(cand.get("pm"), "category_3", "") or "").strip()
+                    )
                     if c3 and c3 in seen_cat3 and len(existing_in_group) >= 1:
                         continue
                     dedup_candidates.append(cand)

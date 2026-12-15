@@ -596,7 +596,7 @@ class HeterogeneousPolicyParser:
             return None
 
         # 优先使用原表分类，但必须归一化到 15 类白名单；无法归一才走关键词推断
-        from app.domain.matching.policy_categories import normalize_category
+        from app.domain.matching.policy_categories import extract_policy_category_path, normalize_category
 
         cat_1 = (
             normalize_category(business_data.get("category_1"))
@@ -604,8 +604,18 @@ class HeterogeneousPolicyParser:
         )
         raw_cat_2 = business_data.get("category_2")
         raw_cat_3 = business_data.get("category_3")
+        raw_cat_4 = business_data.get("category_4")
+        raw_cat_5 = business_data.get("category_5")
         cat_2 = re.sub(r"[\r\n]+", "", str(raw_cat_2)).strip() if raw_cat_2 else None
         cat_3 = re.sub(r"[\r\n]+", "", str(raw_cat_3)).strip() if raw_cat_3 else None
+        cat_4 = re.sub(r"[\r\n]+", "", str(raw_cat_4)).strip() if raw_cat_4 else None
+        cat_5 = re.sub(r"[\r\n]+", "", str(raw_cat_5)).strip() if raw_cat_5 else None
+        category_path = extract_policy_category_path(
+            category_1=cat_1,
+            category_2=cat_2,
+            category_3=cat_3,
+            extra_levels=[cat_4, cat_5],
+        )
 
         # 政策属性优先采用原表值，缺失时再按适用对象是否含困难群体推断。
         raw_attr = str(business_data.get("policy_attribute") or "")
@@ -664,16 +674,22 @@ class HeterogeneousPolicyParser:
             "health_status": business_data.get("health_status") or "无限制",
             "labor_age_range": business_data.get("labor_age_range") or "无限制",
             "poverty_cause_type": business_data.get("poverty_cause_type") or "无限制",
+            "category_path": category_path,
         }
+        if cat_4:
+            dimension_tags["category_4"] = cat_4
+        if cat_5:
+            dimension_tags["category_5"] = cat_5
 
-        # 拼装检索块文本：地区、政策名称、分类、原文片段与补贴标准共同构成检索语料。
+        # 拼装检索块文本：地区、政策名称、多级分类路径、原文片段与补贴标准共同构成检索语料。
         fragments = source_fragments(
             business_data.get("target_group") or "",
             business_data.get("eligibility_condition") or "",
             business_data.get("policy_content") or "",
         )
+        cat_path_str = " ".join(category_path)
         chunk_text = (
-            f"【{region_text}】{policy_name}（{cat_1} {cat_2 or ''} {cat_3 or ''}）"
+            f"【{region_text}】{policy_name}（{cat_path_str}）"
             + " ".join(f"【{'／'.join(fragment['sources'])}】{fragment['text']}" for fragment in fragments)
             + f" 补贴标准：{rule_dsl['amount']['display_text']}"
             f" 维度要求：{dimension_tags['health_status']} {dimension_tags['poverty_cause_type']} {dimension_tags['labor_capacity_type']}"

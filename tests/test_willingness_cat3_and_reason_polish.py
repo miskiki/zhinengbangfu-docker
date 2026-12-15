@@ -232,3 +232,185 @@ def test_consolidate_matched_reasons_deduplicates_member_prefixes():
         "张三（户主）：健康状况匹配（患有大病）",
         "李四（配偶）：特定受众符合（重度残疾）",
     ]
+
+
+def test_progressive_n_level_category_hierarchy_and_future_4_5_levels():
+    """验证政策分类支持一级→二级→三级→未来四级/五级逐级递进解析、打分、待遇族隔离与表头识别。"""
+    from app.domain.matching.policy_categories import (
+        extract_policy_category_path,
+        format_category_path,
+        score_category_path_match,
+    )
+    from app.domain.policy.field_recognizer import CANONICAL_BUSINESS_REGISTRY
+
+    # 1. 表头识别器原生支持四级/五级分类列
+    assert "category_4" in CANONICAL_BUSINESS_REGISTRY
+    assert "category_5" in CANONICAL_BUSINESS_REGISTRY
+
+    # 2. 逐级抽取 1→2→3→4→5 级分类路径（自动去重并保留层级顺序）
+    pm = SimpleNamespace(category_1="产业帮扶", category_2="种植业", category_3="油茶")
+    pmv = SimpleNamespace(
+        dimension_tags={
+            "category_path": ["产业帮扶", "种植业", "油茶", "油茶低产林改造", "省级示范片区"],
+            "category_4": "油茶低产林改造",
+            "category_5": "省级示范片区",
+        }
+    )
+    path = extract_policy_category_path(pm, pmv)
+    assert path == ["产业帮扶", "种植业", "油茶", "油茶低产林改造", "省级示范片区"]
+    assert format_category_path(path) == "产业帮扶 > 种植业 > 油茶 > 油茶低产林改造 > 省级示范片区"
+
+    # 3. 逐级递进打分：越深且逐级连续命中，得分越高
+    s1, d1 = score_category_path_match(["产业帮扶"], ["油茶", "低产林改造"], {"产业帮扶"})
+    s3, d3 = score_category_path_match(["产业帮扶", "种植业", "油茶"], ["种植业", "油茶"], {"产业帮扶"})
+    s5, d5 = score_category_path_match(path, ["种植业", "油茶", "低产林改造", "省级示范片区"], {"产业帮扶"})
+    assert d1 == 1 and d3 == 3 and d5 == 5
+    assert s5 > s3 > s1
+
+    # 4. 四级/五级细分在待遇族归并键中保持独立，不被误折叠
+    k_a = compute_benefit_family_key(
+        "产业帮扶", "种植业", "油茶", "到户产业奖补",
+        category_path=["产业帮扶", "种植业", "油茶", "新造林补助"],
+    )
+    k_b = compute_benefit_family_key(
+        "产业帮扶", "种植业", "油茶", "到户产业奖补",
+        category_path=["产业帮扶", "种植业", "油茶", "低产林改造"],
+    )
+    assert k_a != k_b
+
+
+def test_model_led_arbitrary_data_tables_serialization_and_cross_table_fusion():
+    """验证任意未来数据表（不写死表名/列名）自动序列化触发大模型，并把跨表拼接事实融回家庭准入字段。"""
+    from app.domain.conversation.llm_extractor import (
+        format_auxiliary_and_survey_context,
+        serialize_arbitrary_data_tables,
+    )
+
+    future_tables = {
+        "医保部门参保明细表": [
+            {"姓名": "陈建军", "关系": "户主", "险种": "城乡居民基本医疗保险", "年度自付": "18500元"},
+            {"姓名": "陈小芳", "关系": "之女", "险种": "城乡居民基本医疗保险", "年度自付": "200元"},
+        ],
+        "教育学籍资助台账": [
+            {"学生姓名": "陈小芳", "学段": "高职", "是否寄宿": "是", "学年学费": "5000元"},
+        ],
+        "残联持证共享表": [
+            {"姓名": "陈建军", "残疾类别": "肢体残疾", "残疾等级": "二级", "持证状态": "有效"},
+        ],
+    }
+
+    serialized = serialize_arbitrary_data_tables(future_tables)
+    assert "【数据表：医保部门参保明细表】" in serialized
+    assert "【数据表：教育学籍资助台账】" in serialized
+    assert "【数据表：残联持证共享表】" in serialized
+    assert "陈建军 | 户主 | 城乡居民基本医疗保险 | 18500元" in serialized
+
+    aux_txt, _ = format_auxiliary_and_survey_context(raw_text="江西省泰和县脱贫户陈建军家庭", data_tables=future_tables)
+    assert "医保部门参保明细表" in aux_txt
+
+    should_call, triggers = needs_llm_fact_extraction(
+        "江西省泰和县脱贫户陈建军家庭",
+        data_tables=future_tables,
+    )
+    assert should_call is True
+    assert "MULTI_TABLE_DATA_PRESENT" in triggers
+
+    # 模拟大模型跨表拼接抽取结果，验证自动落位到户级与成员级事实
+    eligibility_facts = {
+        "region": "泰和县",
+        "identities": ["脱贫户/脱贫人口"],
+        "members": [
+            {"member_ref_id": "P01", "role_name": "陈建军（户主）", "age": 52, "health_tags": []},
+            {"member_ref_id": "P02", "role_name": "陈小芳（之女）", "age": 19, "health_tags": []},
+        ],
+    }
+    extracted_facts = dict(eligibility_facts)
+    clues = {
+        "ambiguous_identities": [],
+        "uncertain_needs": [],
+        "intent_signals": [],
+        "resolved_needs": [],
+        "already_received_benefits": [],
+        "conflicts": [],
+        "query_terms": [],
+        "missing_hints": [],
+    }
+    llm_fused_payload = {
+        "household_portrait": "2人脱贫户，户主二级肢体残疾医疗自付高，女儿在读高职",
+        "household_size": 2,
+        "rigid_expenses": 23500,
+        "industry_crops": ["油茶"],
+        "auxiliary_insights": [
+            "医保表：全家均参居民医保，户主年度自付18500元",
+            "教育表：女儿陈小芳在读高职且寄宿",
+            "残联表：户主二级肢体残疾持有效证",
+        ],
+        "has_medical_need": True,
+        "members": [
+            {
+                "role_name": "陈建军（户主）",
+                "resident_medicare": True,
+                "disability_certified": True,
+                "disability_level": 2,
+                "disability_type": "肢体残疾",
+                "health_tags": ["重度残疾", "患有大病"],
+            },
+            {
+                "role_name": "陈小芳（之女）",
+                "resident_medicare": True,
+                "is_student": True,
+                "education_stages": ["高职"],
+                "boarding": True,
+            },
+        ],
+    }
+    elig_out, ext_out, _, _ = merge_llm_facts_safely(
+        raw_text="江西省泰和县脱贫户陈建军家庭\n" + serialized,
+        eligibility_facts=eligibility_facts,
+        extracted_facts=extracted_facts,
+        clues=clues,
+        evidence_map={},
+        llm_payload=llm_fused_payload,
+    )
+    assert elig_out["household_size"] == 2
+    assert elig_out["rigid_expenses"] == 23500.0
+    assert elig_out["has_student"] is True
+    assert "高职" in elig_out["education_stages"]
+    assert "残疾人" in elig_out["identities"]
+    assert "油茶" in elig_out["industry_crops"]
+    assert len(elig_out["auxiliary_insights"]) == 3
+    m1, m2 = elig_out["members"][0], elig_out["members"][1]
+    assert m1["resident_medicare"] is True and m1["disability_level"] == 2 and m1["disability_type"] == "肢体残疾"
+    assert m2["is_student"] is True and "高职" in m2["education_stages"] and m2["boarding"] is True
+
+    # 额外校验跨表称谓同义拼接（主档写「女儿」、外部表写「之女」时应合并为同一成员，绝不裂变成幽灵成员）
+    kin_elig = {
+        "region": "泰和县",
+        "identities": ["脱贫户/脱贫人口"],
+        "members": [
+            {"member_ref_id": "P01", "role_name": "户主", "age": 52, "health_tags": []},
+            {"member_ref_id": "P02", "role_name": "女儿", "age": 19, "health_tags": []},
+        ],
+    }
+    kin_out, _, _, _ = merge_llm_facts_safely(
+        raw_text="泰和县脱贫户，户主52岁，女儿19岁。\n之女在读高职、参居民医保。",
+        eligibility_facts=kin_elig,
+        extracted_facts=dict(kin_elig),
+        clues={
+            "ambiguous_identities": [], "uncertain_needs": [], "intent_signals": [],
+            "resolved_needs": [], "already_received_benefits": [], "conflicts": [],
+            "query_terms": [], "missing_hints": [],
+        },
+        evidence_map={},
+        llm_payload={
+            "members": [
+                {"role_name": "陈小芳（之女）", "is_student": True, "education_stages": ["高职"], "resident_medicare": True}
+            ]
+        },
+    )
+    assert len(kin_out["members"]) == 2
+    assert kin_out["members"][1]["role_name"] == "女儿"
+    assert kin_out["members"][1]["is_student"] is True
+    assert "高职" in kin_out["members"][1]["education_stages"]
+    assert kin_out["members"][1]["resident_medicare"] is True
+

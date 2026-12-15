@@ -288,11 +288,15 @@ def build_attribution_messages(family_group: dict[str, Any]) -> list[dict[str, s
             lines.append(f"【{cat}】")
             for item in grouped[cat]:
                 title = re.sub(r"[\r\n]+", "", str(item.get("measure_title") or "未命名政策")).strip()
-                sub_cat = str(item.get("category_secondary") or "").strip()
-                ter_cat = str(item.get("category_tertiary") or "").strip()
-                sub_parts = [p for p in (sub_cat, ter_cat) if p and p != cat and p not in ("无", "其他", "通用")]
-                sub_disp = "·".join(dict.fromkeys(sub_parts))
-                sub_tag = f"｜子类：{sub_disp}" if sub_disp else ""
+                cat_path = [str(p).strip() for p in (item.get("category_path") or []) if str(p or "").strip()]
+                if len(cat_path) > 1:
+                    sub_parts = [p for p in cat_path[1:] if p != cat and p not in ("无", "其他", "通用")]
+                else:
+                    sub_cat = str(item.get("category_secondary") or "").strip()
+                    ter_cat = str(item.get("category_tertiary") or "").strip()
+                    sub_parts = [p for p in (sub_cat, ter_cat) if p and p != cat and p not in ("无", "其他", "通用")]
+                sub_disp = " > ".join(dict.fromkeys(sub_parts))
+                sub_tag = f"｜逐级分类：{sub_disp}" if sub_disp else ""
                 will_tag = (
                     f"｜标记：{item.get('willingness_tag') or '未来发展意愿辅助推荐'}"
                     if item.get("willingness_assisted")
@@ -416,9 +420,14 @@ def _build_category_section_lines(
     rows: list[str] = []
     for item in cat_items:
         title = re.sub(r"[\r\n]+", "", str(item.get("measure_title") or "未命名政策")).strip()
-        sub_cat = str(item.get("category_secondary") or "").strip()
-        ter_cat = str(item.get("category_tertiary") or "").strip()
-        sub_parts = [p for p in (sub_cat, ter_cat) if p and p != cat and p not in ("无", "其他", "通用")]
+        cat_path = [str(p).strip() for p in (item.get("category_path") or []) if str(p or "").strip()]
+        if len(cat_path) > 1:
+            sub_parts = [p for p in cat_path[1:] if p != cat and p not in ("无", "其他", "通用")]
+        else:
+            sub_cat = str(item.get("category_secondary") or "").strip()
+            ter_cat = str(item.get("category_tertiary") or "").strip()
+            sub_parts = [p for p in (sub_cat, ter_cat) if p and p != cat and p not in ("无", "其他", "通用")]
+        ter_cat = sub_parts[-1] if sub_parts else ""
         sub_disp = "·".join(dict.fromkeys(sub_parts))
         bens = [
             str(b.get("role_name") or "").strip()
