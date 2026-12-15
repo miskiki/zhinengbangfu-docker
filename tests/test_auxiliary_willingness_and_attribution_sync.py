@@ -282,11 +282,12 @@ def test_attribution_first_sentence_strictly_matches_subsection_categories():
 
 
 def test_shared_recommendation_table_renders_concise_policy_benefit_and_targets():
-    """主前端与测试子平台共用的推荐表组件应精简展示：政策名称 + 福利 + 符合对象，不堆砌冗长说明。"""
+    """主前端与测试子平台共用的推荐表组件应精简展示：政策名称 + 补助 + 符合对象，不使用“福利”词汇且不堆砌冗长说明。"""
     table_src = (ROOT / "frontend" / "src" / "components" / "FamilyRecommendationsTable.vue").read_text(encoding="utf-8")
     assert "conciseRowSegments" in table_src
     assert "eligibleTargetsLabel" in table_src
-    assert "福利：${amt}" in table_src
+    assert "`补助${amt}`" in table_src
+    assert "福利：" not in table_src
     assert "符合对象：${eligibleTargetsLabel(item)}" in table_src
     assert "willingness_tag" in table_src
     assert "对症说明：" not in table_src

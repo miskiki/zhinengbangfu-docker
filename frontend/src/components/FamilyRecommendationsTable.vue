@@ -249,7 +249,7 @@ function eligibleTargetsLabel(item: any): string {
 function conciseRowSegments(item: any): Array<{ kind: 'text' | 'boost' | 'demote'; text: string }> {
   const parts: string[] = []
   const amt = fullAmountDisplay(item?.amount_display)
-  if (amt) parts.push(`福利：${amt}`)
+  if (amt) parts.push(amt.startsWith('补助') ? amt : `补助${amt}`)
   parts.push(`符合对象：${eligibleTargetsLabel(item)}`)
   return splitSummarySegments(parts.join(' ｜ '))
 }
@@ -331,6 +331,8 @@ function fullAmountDisplay(rawAmt: unknown): string {
     .replace(/^(?:原表|补助|补贴|资助|发放|保障)?标准[：:]\s*/u, '')
     .replace(/\s+/gu, ' ')
     .replace(/\/无$/u, '')
+    .replace(/元\/元/gu, '元')
+    .replace(/元元+/gu, '元')
     .trim()
   if (!cleaned || cleaned === '查看原文标准' || cleaned === '查阅政策原文') return ''
   return cleaned

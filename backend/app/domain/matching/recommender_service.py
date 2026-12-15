@@ -1597,7 +1597,7 @@ async def evaluate_family_recommendations(
                     ),
                 }
 
-            # 推荐表精简摘要：仅保留福利与符合对象（系统内部与外部接口统一口径）
+            # 推荐表精简摘要：仅保留补助标准与符合对象（系统内部与外部接口统一口径，不使用“福利”等口语词汇）
             _ben_names = list(dict.fromkeys(
                 str(b.get("role_name") or "").strip()
                 for b in (eval_res.get("beneficiaries") or [])
@@ -1605,9 +1605,13 @@ async def evaluate_family_recommendations(
             ))
             _ben_label = "、".join(_ben_names) if _ben_names else "整户"
             _concise_amt = (amount or "").strip() if bucket == "items" else ""
+            _concise_amt = re.sub(r"^(?:原表|补助|补贴|资助|发放|保障)?标准[：:]\s*", "", _concise_amt)
+            _concise_amt = re.sub(r"元/元", "元", _concise_amt)
+            _concise_amt = re.sub(r"元元+", "元", _concise_amt).strip()
             short_parts: list[str] = []
             if _concise_amt and _concise_amt not in ("查看原文标准", "查阅政策原文"):
-                short_parts.append(f"福利：{_concise_amt}")
+                _amt_text = _concise_amt if _concise_amt.startswith("补助") else f"补助{_concise_amt}"
+                short_parts.append(_amt_text)
             short_parts.append(f"符合对象：{_ben_label}")
 
             is_willingness_assisted = bool(
