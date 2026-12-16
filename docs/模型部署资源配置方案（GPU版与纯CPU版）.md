@@ -139,7 +139,7 @@ llama-server -m Qwen3-Reranker-4B-Q4_K_M.gguf -ngl 99 -c 4096 -np 2 \
   --host 0.0.0.0 --port 8084
 ```
 
-应用侧 `.env` 关键项：`CHAT_CONCURRENCY=6`、`PIPELINE_CONCURRENCY=8`、`EMBEDDING_CONCURRENCY=4`、`RERANKER_CONCURRENCY=2`、`MODEL_SLOT_AUTODETECT=true`、`EMBEDDING_DIMENSIONS=2560`、`BATCH_REQUEST_BUDGET_SEC=45`、`ENABLE_POST_QUALIFICATION_RERANK=true`（不用重排则 `false`）；模型配置保持 `disable_thinking=true`（关闭思考链）。
+应用侧 `.env` 关键项：`CHAT_CONCURRENCY=6`、`PIPELINE_CONCURRENCY=10`、`EMBEDDING_CONCURRENCY=4`、`RERANKER_CONCURRENCY=2`、`MODEL_SLOT_AUTODETECT=true`、`EMBEDDING_DIMENSIONS=2560`、`BATCH_REQUEST_BUDGET_SEC=45`、`ENABLE_POST_QUALIFICATION_RERANK=true`（不用重排则 `false`）；模型配置保持 `disable_thinking=true`（关闭思考链）。
 
 ### 3.5 性能预期
 
@@ -207,7 +207,7 @@ llama-server -m Qwen3-Embedding-0.6B-Q8_0.gguf --embeddings --pooling last \
 | 参数 | GPU 方案 | 纯 CPU 方案 | 说明 |
 |---|---|---|---|
 | `CHAT_CONCURRENCY` | 6 | **2** | CPU 并发收益有限，避免互相拖慢 |
-| `PIPELINE_CONCURRENCY` | 8 | **2** | 在途户数 |
+| `PIPELINE_CONCURRENCY` | 10 | **2** | 在途户数 |
 | `EMBEDDING_CONCURRENCY` | 4 | **2** | |
 | `RERANKER_CONCURRENCY` | 2 | 1 | 重排已关闭，留空不影响 |
 | `ENABLE_POST_QUALIFICATION_RERANK` | true / false | **false** | 关闭重排，走 RRF 兜底 |
@@ -270,7 +270,7 @@ llama-server -m Qwen3-Embedding-0.6B-Q8_0.gguf --embeddings --pooling last \
 | `RERANKER_MODEL_ENDPOINT` / `RERANKER_MODEL_NAME` | 重排模型服务 | `:8084` / `qwen3-reranker-4b`（或 0.6b） | 留空 / 关闭 |
 | `EMBEDDING_DIMENSIONS` | 向量维度 | 2560 | 1024 |
 | `ENABLE_POST_QUALIFICATION_RERANK` | 资格核验后重排开关 | true（不用则 false） | false |
-| `CHAT_CONCURRENCY` / `PIPELINE_CONCURRENCY` | 并发 | 6 / 8 | 2 / 2 |
+| `CHAT_CONCURRENCY` / `PIPELINE_CONCURRENCY` | 并发 | 6 / 10 | 2 / 2 |
 | `BATCH_REQUEST_BUDGET_SEC` | 批量预算（秒） | 45 | 1800 |
 | 各 `*_TIMEOUT_SEC` | 模型调用超时 | 默认值 | 90~120 |
 
