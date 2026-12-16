@@ -308,6 +308,46 @@ llama-server -m Qwen3-Embedding-0.6B-Q8_0.gguf --embeddings --pooling last \
 
 > 说明：以上为按模型体积、内存带宽与当前提示词长度推算的工程估算，落地后应以 `live_acceptance_eval.py` 实测为准。若 CPU 服务器内存 ≥ 128GB，也可尝试 Qwen3.5-35B-A3B Q4（激活仅 3B，约 25GB 内存，速度约 8~15 tok/s，质量远高于 9B），作为「CPU + 大 MoE」的折中路线单独实测。
 
+### 4.6 选定 CPU 组合配置：Qwen3.5-4B Q4_K_M + Qwen3-Embedding-0.6B Q8 + 关闭重排
+
+**模型与并发**：主推理 Qwen3.5-4B（Q4_K_M，约 2.6GB），嵌入 Qwen3-Embedding-0.6B（Q8_0，0.64GB，1024 维），**舍去重排模型**（走系统内置 `HYBRID_RRF_FALLBACK` 兜底）。对话 **2 路并发**（`-c 32768 -np 2`，共享 32k 池、每路 16k），嵌入 2 路（4k 池）；CPU 推理瓶颈在内存带宽，2 路即可让预填充与解码重叠并打满双路内存通道，超过 2 路收益递减、单请求延迟明显上升。
+
+**内存测算（权重 + KV + 运行时）：**
+
+| 组件 | 量化 | 权重 | KV | 运行时 | 小计 |
+|---|---|---|---|---|---|
+| 对话 Qwen3.5-4B（2 路，32k 池） | Q4_K_M | 2.6GB | 1.0GB | 0.5GB | **4.1GB** |
+| 嵌入 Qwen3-Embedding-0.6B（2 路，4k 池） | Q8_0 | 0.64GB | 0.44GB | 0.3GB | **1.4GB** |
+| 重排 | 关闭 | — | — | — | 0 |
+| **模型合计** | | 3.24GB | 1.44GB | 0.8GB | **约 5.5~5.7GB** |
+
+**整机配置（提甲方）：**
+
+| 类别 | 配置项 | 规格 |
+|---|---|---|
+| CPU | 处理器 | **双路 64 核 128 线程**（2× Xeon Gold 6430 或 2× EPYC 9354，支持 AVX-512）；最低 32 物理核 |
+| 内存 | 系统内存 | **256GB DDR5 ECC（8×32GB，满 8 通道）**，最低 128GB（8×16GB） |
+| GPU / 存储 | — | 无 GPU；2TB NVMe SSD（生产 RAID1） |
+| 电源 / 机箱 | — | 800W 冗余电源 + 2kVA UPS；2U 机架式 |
+| 软件 | — | Ubuntu 22.04 LTS + llama-server（8081 对话 / 8083 嵌入），不启动重排服务 |
+
+> 内存容量说明：模型常驻仅约 6GB，容量不是瓶颈；配 256GB 是因为 CPU 推理每 token 需读取全部权重，必须靠满 8 通道 DDR5 提供带宽（单路 4 通道机型不建议），同时为 PostgreSQL、向量快照（9,390×1024 维约 0.35GB）、页缓存、备份与日志留余量。
+
+**启动参数与 `.env`：**
+
+```bash
+# 对话（8081）：2 路共享 32k 池
+llama-server -m Qwen3.5-4B-Q4_K_M.gguf -ngl 0 -t 32 -c 32768 -np 2 --mlock \
+  --host 0.0.0.0 --port 8081
+# 嵌入（8083）：必须 --pooling last
+llama-server -m Qwen3-Embedding-0.6B-Q8_0.gguf --embeddings --pooling last \
+  -ngl 0 -t 16 -c 4096 -b 2048 -ub 512 --host 0.0.0.0 --port 8083
+```
+
+`CHAT_CONCURRENCY=2`、`PIPELINE_CONCURRENCY=2`、`EMBEDDING_CONCURRENCY=2`、`ENABLE_POST_QUALIFICATION_RERANK=false`、`EMBEDDING_DIMENSIONS=1024`（新建 embedding 配置并全量重建索引）、`CHAT_EXTRACT_TIMEOUT_SEC=90`、`CHAT_HARD_CASE_TIMEOUT_SEC=120`、`CHAT_FIT_JUDGE_TIMEOUT_SEC=120`、`CHAT_CLAUSE_VERIFY_TIMEOUT_SEC=120`、`CHAT_ATTRIBUTION_TIMEOUT_SEC=120`、`EMBEDDING_TIMEOUT_SEC=20`、`BATCH_REQUEST_BUDGET_SEC=1800`；Nginx `proxy_read_timeout` ≥ 1800s，批量按 20+20+10 分片异步提交。
+
+**性能与适用边界**：单户约 25~45 秒，50 户批量（2 路并发）约 20~35 分钟，**达不到「单户 ≤8s、50 户 ≤90s」验收线**，适用于演示、低频办理与夜间批处理。参考预算：整机约 ¥6~12 万（内存价格波动大，按当期询价；复用现有双路服务器可显著降低投入）。
+
 ---
 
 ## 五、两方案对比与选型建议
