@@ -70,7 +70,7 @@ class PolicyDocument(Base):
     doc_type: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     verification: Mapped[str] = mapped_column(String(64), default="AUTO_EXTRACTED")
     attachment_file_id: Mapped[Optional[str]] = mapped_column(
-        String(64), ForeignKey("policy_file.file_id"), nullable=True
+        String(64), ForeignKey("policy_file.file_id", ondelete="SET NULL"), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 

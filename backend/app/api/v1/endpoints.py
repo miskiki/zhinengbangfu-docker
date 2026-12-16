@@ -5,6 +5,7 @@
 """
 
 import asyncio
+import gc
 import hashlib
 import json
 import logging
@@ -17,7 +18,7 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
-from sqlalchemy import delete, select, func, desc, or_
+from sqlalchemy import delete, exists, select, func, desc, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -39,6 +40,7 @@ from app.infrastructure.db.models import (
     PolicyRuleVersion,
     PolicyChunk,
     PolicySearchVector,
+    PolicyCauseProfile,
     PolicyImportJob,
     Conversation,
     ConversationMessage,
@@ -370,6 +372,8 @@ async def _ingest_single_file(
         )
     )
     await db.commit()
+    from app.domain.matching.retriever import HybridPolicyRetriever
+    HybridPolicyRetriever.invalidate_cache()
     logger.info("import.completed job_id=%s file_id=%s added=%d total=%d duration_ms=%.0f",
                 job_id, file_id, len(items), parsed["counts"]["extracted_measures"],
                 (perf_counter() - started) * 1000)
@@ -712,50 +716,160 @@ async def list_policy_files(db: AsyncSession = Depends(get_db)):
 
 @router.delete("/policy-files/{file_id}", dependencies=[Depends(require_admin)])
 async def delete_policy_file(file_id: str, db: AsyncSession = Depends(get_db)):
-    """删除政策原文件及其关联数据，不存在时返回 404。"""
-    pf = (
-        await db.execute(select(PolicyFile).where(PolicyFile.file_id == file_id))
-    ).scalar_one_or_none()
-    if not pf:
-        raise HTTPException(status_code=404, detail="文件不存在")
+    """高速批量删除政策原文件及其关联数据（纯 SQL 分块级联 + 释放进程内检索快照，杜绝大文件卡死与内存暴涨）。"""
+    if embedding_rebuild_status.get("state") == "running":
+        raise HTTPException(status_code=409, detail="政策向量正在重建，请完成后再删除政策文件。")
 
-    # 查找关联的 source_ref -> version -> measure 并清理
-    src_refs = (
-        await db.execute(select(PolicySourceRef).where(PolicySourceRef.file_id == file_id))
-    ).scalars().all()
-    src_ids = [s.source_ref_id for s in src_refs]
-    if src_ids:
-        pms_rows = (
+    started = perf_counter()
+    object_key_to_clean: Optional[str] = None
+    preview_key_to_clean: Optional[str] = None
+    deleted_versions = 0
+    deleted_measures = 0
+
+    async with POLICY_IMPORT_LOCK:
+        if embedding_rebuild_status.get("state") == "running":
+            raise HTTPException(status_code=409, detail="政策向量正在重建，请完成后再删除政策文件。")
+
+        pf = (
+            await db.execute(select(PolicyFile).where(PolicyFile.file_id == file_id))
+        ).scalar_one_or_none()
+        if not pf:
+            raise HTTPException(status_code=404, detail="文件不存在")
+
+        object_key_to_clean = pf.object_key
+        preview_key_to_clean = pf.preview_key
+
+        try:
+            # 1. 解绑引用本文件作为附件的文档外键，防止删除附件文件时触发外键约束报错
             await db.execute(
-                select(PolicyMeasureSource).where(PolicyMeasureSource.source_ref_id.in_(src_ids))
+                update(PolicyDocument)
+                .where(PolicyDocument.attachment_file_id == file_id)
+                .values(attachment_file_id=None)
             )
-        ).scalars().all()
-        ver_ids = [r.version_id for r in pms_rows]
-        if ver_ids:
-            pmvs = (
-                await db.execute(
-                    select(PolicyMeasureVersion).where(PolicyMeasureVersion.version_id.in_(ver_ids))
+
+            # 2. 仅提取完全归属本文件（无其他文件来源引用）的 version_id 与 measure_id 纯字符串，不加载任何 ORM 大对象
+            other_file_ref_exists = exists(
+                select(1)
+                .select_from(PolicyMeasureSource)
+                .join(PolicySourceRef, PolicySourceRef.source_ref_id == PolicyMeasureSource.source_ref_id)
+                .where(
+                    PolicyMeasureSource.version_id == PolicyMeasureVersion.version_id,
+                    PolicySourceRef.file_id != file_id,
                 )
-            ).scalars().all()
-            m_ids = [v.measure_id for v in pmvs]
-            # 批量一次取出待删除的政策举措，替代逐条 SELECT（原 N+1 查询在大文件上耗时 35-59 秒，
-            # 用户误以为“删除没反应”而反复点击）。查询次数从 N 次降为 1 次，删除语义保持不变。
-            if m_ids:
-                measures_to_delete = (
-                    await db.execute(select(PolicyMeasure).where(PolicyMeasure.measure_id.in_(m_ids)))
-                ).scalars().all()
-                for m_obj in measures_to_delete:
-                    await db.delete(m_obj)
+            )
+            this_file_ref_exists = exists(
+                select(1)
+                .select_from(PolicyMeasureSource)
+                .join(PolicySourceRef, PolicySourceRef.source_ref_id == PolicyMeasureSource.source_ref_id)
+                .where(
+                    PolicyMeasureSource.version_id == PolicyMeasureVersion.version_id,
+                    PolicySourceRef.file_id == file_id,
+                )
+            )
+            orphan_ver_rows = (
+                await db.execute(
+                    select(PolicyMeasureVersion.version_id, PolicyMeasureVersion.measure_id)
+                    .where(this_file_ref_exists, ~other_file_ref_exists)
+                )
+            ).all()
+            orphan_ver_ids = [row[0] for row in orphan_ver_rows]
+            candidate_measure_ids = list(dict.fromkeys(row[1] for row in orphan_ver_rows if row[1]))
+            deleted_versions = len(orphan_ver_ids)
 
-    docs = (
-        await db.execute(select(PolicyDocument).where(PolicyDocument.file_id == file_id))
-    ).scalars().all()
-    for d in docs:
-        await db.delete(d)
+            # 3. 按 1000 条分块执行纯 SQL 子表->父表删除（规避 asyncpg 32767 参数上限，兼容 PostgreSQL 与 SQLite）
+            chunk_size = 1000
+            for start in range(0, len(orphan_ver_ids), chunk_size):
+                ver_batch = orphan_ver_ids[start : start + chunk_size]
+                chunk_subq = select(PolicyChunk.chunk_id).where(PolicyChunk.version_id.in_(ver_batch))
+                await db.execute(delete(PolicySearchVector).where(PolicySearchVector.chunk_id.in_(chunk_subq)))
+                await db.execute(delete(PolicyCauseProfile).where(PolicyCauseProfile.policy_version_id.in_(ver_batch)))
+                await db.execute(delete(PolicyChunk).where(PolicyChunk.version_id.in_(ver_batch)))
+                await db.execute(delete(PolicyRuleVersion).where(PolicyRuleVersion.version_id.in_(ver_batch)))
+                await db.execute(delete(PolicyMeasureSource).where(PolicyMeasureSource.version_id.in_(ver_batch)))
+                await db.execute(delete(PolicyMeasureVersion).where(PolicyMeasureVersion.version_id.in_(ver_batch)))
 
-    await db.delete(pf)
-    await db.commit()
-    return {"ok": True, "deleted_file_id": file_id}
+            # 4. 清理已无任何版本引用的孤儿 PolicyMeasure（跨文件共享的举措自动保留）
+            has_remaining_ver = exists(
+                select(1).where(PolicyMeasureVersion.measure_id == PolicyMeasure.measure_id)
+            )
+            for start in range(0, len(candidate_measure_ids), chunk_size):
+                m_batch = candidate_measure_ids[start : start + chunk_size]
+                res_m = await db.execute(
+                    delete(PolicyMeasure).where(
+                        PolicyMeasure.measure_id.in_(m_batch),
+                        ~has_remaining_ver,
+                    )
+                )
+                deleted_measures += int(res_m.rowcount or 0)
+
+            # 5. 清理本文件剩余的来源引用、文档记录、导入任务与文件主记录
+            file_src_subq = select(PolicySourceRef.source_ref_id).where(PolicySourceRef.file_id == file_id)
+            await db.execute(
+                update(PolicyChunk)
+                .where(PolicyChunk.source_ref_id.in_(file_src_subq))
+                .values(source_ref_id=None)
+            )
+            await db.execute(
+                delete(PolicyMeasureSource).where(PolicyMeasureSource.source_ref_id.in_(file_src_subq))
+            )
+            await db.execute(delete(PolicySourceRef).where(PolicySourceRef.file_id == file_id))
+
+            file_doc_subq = select(PolicyDocument.document_id).where(PolicyDocument.file_id == file_id)
+            await db.execute(
+                update(PolicyMeasureSource)
+                .where(PolicyMeasureSource.document_id.in_(file_doc_subq))
+                .values(document_id=None)
+            )
+            await db.execute(delete(PolicyDocument).where(PolicyDocument.file_id == file_id))
+            await db.execute(delete(PolicyImportJob).where(PolicyImportJob.file_id == file_id))
+            await db.execute(delete(PolicyFile).where(PolicyFile.file_id == file_id))
+
+            await db.commit()
+        except HTTPException:
+            await db.rollback()
+            raise
+        except Exception as exc:
+            await db.rollback()
+            logger.exception("policy_file.delete_failed file_id=%s error_type=%s", file_id, type(exc).__name__)
+            raise HTTPException(status_code=500, detail="删除政策文件失败，事务已安全回滚，请稍后重试。")
+
+        # 6. 事务提交后立即清空进程内政策目录与向量快照缓存并触发 GC，彻底释放大内存占用
+        from app.domain.matching.retriever import HybridPolicyRetriever
+        HybridPolicyRetriever.invalidate_cache()
+        gc.collect()
+
+        # 7. 若磁盘原件/预览文件不再被其他记录引用，安全删除磁盘文件（忽略缺失或占用异常）
+        for disk_key in (object_key_to_clean, preview_key_to_clean):
+            if not disk_key:
+                continue
+            still_used = (
+                await db.execute(
+                    select(func.count(PolicyFile.file_id)).where(
+                        or_(PolicyFile.object_key == disk_key, PolicyFile.preview_key == disk_key)
+                    )
+                )
+            ).scalar() or 0
+            if still_used == 0:
+                try:
+                    p = Path(disk_key)
+                    if p.is_file():
+                        p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    logger.info(
+        "policy_file.deleted file_id=%s versions=%d measures=%d duration_ms=%.0f",
+        file_id,
+        deleted_versions,
+        deleted_measures,
+        (perf_counter() - started) * 1000,
+    )
+    return {
+        "ok": True,
+        "deleted_file_id": file_id,
+        "deleted_versions": deleted_versions,
+        "deleted_measures": deleted_measures,
+    }
 
 
 @router.get("/policy-measures/export", dependencies=[Depends(require_user)])

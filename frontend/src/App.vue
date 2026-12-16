@@ -2528,11 +2528,13 @@ async function handleDeleteFile(fileId: string, fileName = '') {
   showToast('正在删除，请稍候…')
   try {
     await api.deletePolicyFile(fileId)
-    invalidateTabCache('library', 'files', 'review')
+    drawerOpen.value = false
+    invalidateTabCache('library', 'files', 'review', 'imports')
     // 先刷新列表再提示，避免用户看到“已删除”但列表未更新、误以为没反应。
     await loadPolicyFiles()
     showToast('已删除该文件及其关联的政策条目')
     await loadCatalogMeasures(1)
+    void loadModelProfiles()
   } catch (e: any) {
     showToast(e.message || '删除失败，请重试')
   } finally {
