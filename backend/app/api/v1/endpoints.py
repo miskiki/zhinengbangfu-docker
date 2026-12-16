@@ -18,7 +18,7 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
-from sqlalchemy import delete, exists, select, func, desc, or_, update
+from sqlalchemy import delete, exists, insert, select, func, desc, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -192,186 +192,183 @@ async def _ingest_single_file(
         if existing_file
         else (settings.STORAGE_ROOT / "originals" / f"{file_id}_{sha256_hex[:12]}{ext}")
     )
+    created_new_disk_file = False
     if not saved_path.exists():
         saved_path.parent.mkdir(parents=True, exist_ok=True)
         saved_path.write_bytes(raw_bytes)
+        created_new_disk_file = True
 
-    # 解析异构文件：识别有效业务字段、排除非业务列、构建自然语言总结与可执行规则DSL
-    parsed = await asyncio.to_thread(
-        HeterogeneousPolicyParser.parse_file,
-        file_path=saved_path,
-        file_name=file_name,
-        file_id=file_id,
-        max_rows_limit=max_rows_limit,
-    )
-    parsed["counts"]["row_limit"] = max_rows_limit
-    parsed["counts"]["auto_activated_rules"] = 0
-    parsed["counts"]["pending_review_rules"] = parsed["counts"]["extracted_measures"]
-    logger.info("import.parsed file_id=%s rows=%d measures=%d duration_ms=%.0f",
-                file_id, parsed["counts"]["total_raw_rows"], parsed["counts"]["extracted_measures"],
-                (perf_counter() - started) * 1000)
-
-    pf = PolicyFile(
-        file_id=file_id,
-        sha256=sha256_hex,
-        name=file_name,
-        mime=mime_type or "application/octet-stream",
-        object_key=str(saved_path),
-        size=len(raw_bytes),
-        file_role="PRIMARY",
-        schema_analysis_json=parsed["field_mapping_report"],
-    )
-    if not existing_file:
-        db.add(pf)
-        await db.flush()
-
-    # 获取最新 catalog_revision
-    max_rev_res = await db.execute(select(func.max(PolicyMeasureVersion.catalog_revision)))
-    next_rev = (max_rev_res.scalar() or 0) + 1
-
-    items = parsed["items"][previous_count:]
-    pending = {
-        model: [] for model in (
-            PolicyDocument, PolicyMeasure, PolicySourceRef, PolicyMeasureVersion,
-            PolicyMeasureSource, PolicyRuleVersion, PolicyChunk,
+    try:
+        # 解析异构文件：识别有效业务字段、排除非业务列、构建自然语言总结与可执行规则DSL
+        parsed = await asyncio.to_thread(
+            HeterogeneousPolicyParser.parse_file,
+            file_path=saved_path,
+            file_name=file_name,
+            file_id=file_id,
+            max_rows_limit=max_rows_limit,
         )
-    }
+        parsed["counts"]["row_limit"] = max_rows_limit
+        parsed["counts"]["auto_activated_rules"] = 0
+        parsed["counts"]["pending_review_rules"] = parsed["counts"]["extracted_measures"]
+        logger.info("import.parsed file_id=%s rows=%d measures=%d duration_ms=%.0f",
+                    file_id, parsed["counts"]["total_raw_rows"], parsed["counts"]["extracted_measures"],
+                    (perf_counter() - started) * 1000)
 
-    def stage(record):
-        """把解析结果按记录类型暂存，最后按顺序统一写库。"""
-        pending[type(record)].append(record)
+        pf = PolicyFile(
+            file_id=file_id,
+            sha256=sha256_hex,
+            name=file_name,
+            mime=mime_type or "application/octet-stream",
+            object_key=str(saved_path),
+            size=len(raw_bytes),
+            file_role="PRIMARY",
+            schema_analysis_json=parsed["field_mapping_report"],
+        )
+        if not existing_file:
+            db.add(pf)
+            await db.flush()
 
-    for item in items:
-        doc_id = f"DOC_{uuid.uuid4().hex[:10].upper()}"
-        measure_id = f"M_{uuid.uuid4().hex[:10].upper()}"
-        version_id = f"PV_{uuid.uuid4().hex[:10].upper()}"
-        chunk_id = f"CHK_{uuid.uuid4().hex[:10].upper()}"
+        # 获取最新 catalog_revision
+        max_rev_res = await db.execute(select(func.max(PolicyMeasureVersion.catalog_revision)))
+        next_rev = (max_rev_res.scalar() or 0) + 1
 
-        doc_data = item["document"]
-        m_data = item["measure"]
-        v_data = item["version"]
-        src_data = item["source_ref"]
-        rule_data = item["rule"]
-        chk_data = item["chunk"]
+        items = parsed["items"][previous_count:]
+        # 使用纯字典 + 分块多行 VALUES INSERT（绕开 asyncpg executemany 在 Windows SelectorEventLoop 下大 JSON 批写入静默丢行/挂起的底层缺陷）
+        pending_rows: dict[Any, list[dict[str, Any]]] = {
+            model: [] for model in (
+                PolicyDocument, PolicyMeasure, PolicySourceRef, PolicyMeasureVersion,
+                PolicyMeasureSource, PolicyRuleVersion, PolicyChunk,
+            )
+        }
 
-        stage(
-            PolicyDocument(
-                document_id=doc_id,
-                file_id=file_id,
-                title=doc_data["title"][:500],
-                doc_no=(doc_data.get("doc_no") or "")[:250] or None,
-                issuer=(doc_data.get("issuer") or "")[:250] or None,
-                issue_region=(doc_data.get("issue_region") or "")[:120] or None,
-                issued_on=str(doc_data.get("issued_on") or "2026")[:60],
-                doc_type=ext.lstrip(".").upper(),
-                verification="AUTO_EXTRACTED",
+        for item in items:
+            doc_id = f"DOC_{uuid.uuid4().hex[:10].upper()}"
+            measure_id = f"M_{uuid.uuid4().hex[:10].upper()}"
+            version_id = f"PV_{uuid.uuid4().hex[:10].upper()}"
+            chunk_id = f"CHK_{uuid.uuid4().hex[:10].upper()}"
+
+            doc_data = item["document"]
+            m_data = item["measure"]
+            v_data = item["version"]
+            src_data = item["source_ref"]
+            rule_data = item["rule"]
+            chk_data = item["chunk"]
+
+            pending_rows[PolicyDocument].append({
+                "document_id": doc_id,
+                "file_id": file_id,
+                "title": doc_data["title"][:500],
+                "doc_no": (doc_data.get("doc_no") or "")[:250] or None,
+                "issuer": (doc_data.get("issuer") or "")[:250] or None,
+                "issue_region": (doc_data.get("issue_region") or "")[:120] or None,
+                "issued_on": str(doc_data.get("issued_on") or "2026")[:60],
+                "doc_type": ext.lstrip(".").upper(),
+                "verification": "AUTO_EXTRACTED",
+            })
+
+            pending_rows[PolicyMeasure].append({
+                "measure_id": measure_id,
+                "canonical_name": m_data["canonical_name"][:500],
+                "category_1": m_data["category_1"][:120],
+                "category_2": (m_data.get("category_2") or "")[:120] or None,
+                "category_3": (m_data.get("category_3") or "")[:120] or None,
+                "measure_kind": m_data["measure_kind"],
+                "policy_attribute": m_data["policy_attribute"],
+            })
+
+            pending_rows[PolicyMeasureVersion].append({
+                "version_id": version_id,
+                "measure_id": measure_id,
+                "applicable_regions": v_data["applicable_regions"],
+                "region_text": (v_data.get("region_text") or "江西省")[:500],
+                "year": str(v_data.get("year") or "2026")[:30],
+                "valid_from": v_data.get("valid_from"),
+                "valid_to": v_data.get("valid_to"),
+                "target_groups_text": v_data.get("target_groups_text"),
+                "conditions_text": v_data.get("conditions_text"),
+                "content_text": v_data.get("content_text"),
+                "support_method": v_data.get("support_method"),
+                "benefit_category": v_data.get("benefit_category"),
+                "amount_spec": v_data.get("amount_spec"),
+                "workflow_spec": v_data.get("workflow_spec"),
+                "dimension_tags": v_data.get("dimension_tags") or {},
+                "status": "PUBLISHED",
+                "catalog_revision": next_rev,
+                "keyword_terms": v_data.get("keyword_terms"),
+            })
+
+            pending_rows[PolicySourceRef].append({
+                "source_ref_id": src_data["source_ref_id"],
+                "file_id": file_id,
+                "locator_json": src_data["locator_json"],
+                "natural_summary": src_data["natural_summary"],
+                "business_fields_json": src_data["business_fields_json"],
+                "raw_all_fields_json": src_data["raw_all_fields_json"],
+                "ignored_fields_json": src_data["ignored_fields_json"],
+                "extraction_method": src_data["extraction_method"],
+            })
+
+            pending_rows[PolicyMeasureSource].append({
+                "version_id": version_id,
+                "document_id": doc_id,
+                "source_ref_id": src_data["source_ref_id"],
+                "relation_kind": "PRIMARY_CLAUSE",
+            })
+
+            pending_rows[PolicyRuleVersion].append({
+                "rule_version_id": rule_data["rule_version_id"],
+                "version_id": version_id,
+                "rule_json": rule_data,
+                "schema_version": "1.0",
+                "approved_by": None,
+                "review_note": "导入时自动转换，待人工校核",
+                "status": "PENDING_REVIEW",
+            })
+
+            pending_rows[PolicyChunk].append({
+                "chunk_id": chunk_id,
+                "version_id": version_id,
+                "source_ref_id": src_data["source_ref_id"],
+                "content": chk_data["content"],
+                "keyword_terms": chk_data["keyword_terms"],
+                "embedding_profile_version": "EMB_V1",
+                "embedding_json": chk_data["embedding_json"],
+            })
+
+        # 按父表到子表顺序执行单语句多行 VALUES 分块写入，单批参数控制在 900 以内兼顾 SQLite 与 PostgreSQL 稳定性
+        for model_cls, rows in pending_rows.items():
+            if not rows:
+                continue
+            col_count = max(1, len(rows[0]))
+            batch_size = min(100, max(20, 900 // col_count))
+            for start in range(0, len(rows), batch_size):
+                await db.execute(insert(model_cls).values(rows[start : start + batch_size]))
+
+        job = PolicyImportJob(
+            job_id=job_id,
+            file_id=file_id,
+            step="PUBLISHED",
+            state="COMPLETED",
+            counts_json=parsed["counts"],
+            field_mapping_report=parsed["field_mapping_report"],
+        )
+        db.add(job)
+        db.add(
+            OutboxEvent(
+                event_id=f"EVT_{uuid.uuid4().hex[:10].upper()}",
+                event_type="CATALOG_REVISION_PUBLISHED",
+                payload={"file_id": file_id, "catalog_revision": next_rev, "count": len(items)},
             )
         )
-
-        stage(
-            PolicyMeasure(
-                measure_id=measure_id,
-                canonical_name=m_data["canonical_name"][:500],
-                category_1=m_data["category_1"][:120],
-                category_2=(m_data.get("category_2") or "")[:120] or None,
-                category_3=(m_data.get("category_3") or "")[:120] or None,
-                measure_kind=m_data["measure_kind"],
-                policy_attribute=m_data["policy_attribute"],
-            )
-        )
-
-        stage(
-            PolicyMeasureVersion(
-                version_id=version_id,
-                measure_id=measure_id,
-                applicable_regions=v_data["applicable_regions"],
-                region_text=(v_data.get("region_text") or "江西省")[:500],
-                year=str(v_data.get("year") or "2026")[:30],
-                valid_from=v_data.get("valid_from"),
-                valid_to=v_data.get("valid_to"),
-                target_groups_text=v_data.get("target_groups_text"),
-                conditions_text=v_data.get("conditions_text"),
-                content_text=v_data.get("content_text"),
-                support_method=v_data.get("support_method"),
-                benefit_category=v_data.get("benefit_category"),
-                amount_spec=v_data.get("amount_spec"),
-                workflow_spec=v_data.get("workflow_spec"),
-                dimension_tags=v_data.get("dimension_tags") or {},
-                status="PUBLISHED",
-                catalog_revision=next_rev,
-                keyword_terms=v_data.get("keyword_terms"),
-            )
-        )
-
-        stage(
-            PolicySourceRef(
-                source_ref_id=src_data["source_ref_id"],
-                file_id=file_id,
-                locator_json=src_data["locator_json"],
-                natural_summary=src_data["natural_summary"],
-                business_fields_json=src_data["business_fields_json"],
-                raw_all_fields_json=src_data["raw_all_fields_json"],
-                ignored_fields_json=src_data["ignored_fields_json"],
-                extraction_method=src_data["extraction_method"],
-            )
-        )
-
-        stage(
-            PolicyMeasureSource(
-                version_id=version_id,
-                document_id=doc_id,
-                source_ref_id=src_data["source_ref_id"],
-                relation_kind="PRIMARY_CLAUSE",
-            )
-        )
-
-        stage(
-            PolicyRuleVersion(
-                rule_version_id=rule_data["rule_version_id"],
-                version_id=version_id,
-                rule_json=rule_data,
-                schema_version="1.0",
-                approved_by=None,
-                review_note="导入时自动转换，待人工校核",
-                status="PENDING_REVIEW",
-            )
-        )
-
-        stage(
-            PolicyChunk(
-                chunk_id=chunk_id,
-                version_id=version_id,
-                source_ref_id=src_data["source_ref_id"],
-                content=chk_data["content"],
-                keyword_terms=chk_data["keyword_terms"],
-                embedding_profile_version="EMB_V1",
-                embedding_json=chk_data["embedding_json"],
-            )
-        )
-
-    # Flush parent rows first so PostgreSQL can enforce foreign keys during import.
-    for records in pending.values():
-        for record in records:
-            db.add(record)
-        await db.flush()
-
-    job = PolicyImportJob(
-        job_id=job_id,
-        file_id=file_id,
-        step="PUBLISHED",
-        state="COMPLETED",
-        counts_json=parsed["counts"],
-        field_mapping_report=parsed["field_mapping_report"],
-    )
-    db.add(job)
-    db.add(
-        OutboxEvent(
-            event_id=f"EVT_{uuid.uuid4().hex[:10].upper()}",
-            event_type="CATALOG_REVISION_PUBLISHED",
-            payload={"file_id": file_id, "catalog_revision": next_rev, "count": len(items)},
-        )
-    )
-    await db.commit()
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        if created_new_disk_file:
+            try:
+                saved_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
     from app.domain.matching.retriever import HybridPolicyRetriever
     HybridPolicyRetriever.invalidate_cache()
     logger.info("import.completed job_id=%s file_id=%s added=%d total=%d duration_ms=%.0f",

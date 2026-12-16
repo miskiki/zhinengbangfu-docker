@@ -244,3 +244,67 @@ def test_delete_attachment_and_shared_measure_preserves_other_file_and_guards_re
         engine.dispose()
 
     asyncio.run(scenario())
+
+
+def test_ingest_multi_values_lossless_and_cleans_disk_on_error():
+    """验证分块多行 VALUES 导入全量无损落库，且数据库写入失败时自动回滚并清理新建磁盘原件。"""
+    import io
+    from unittest.mock import patch
+    import openpyxl
+
+    async def scenario():
+        engine, factory = _make_fk_sqlite_db()
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["年份", "政策名称", "政策一级分类", "政策二级分类", "政策三级分类", "政策适用范围", "补贴标准/元"])
+        for idx in range(65):
+            ws.append(["2026", f"分块测试政策{idx}", "产业帮扶", "种植业", "油茶种植", "泰和县", f"{idx + 1}00元"])
+        buf = io.BytesIO()
+        wb.save(buf)
+        raw_xlsx = buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            storage_root = Path(tmpdir)
+            with patch.object(endpoints.settings, "STORAGE_ROOT", storage_root):
+                # 1. 正常导入 65 条（跨越 batch_size 分块边界），全部 7 张表均应无损入库
+                async with SyncToAsyncSessionAdapter(factory()) as db:
+                    res = await endpoints._ingest_single_file(
+                        db,
+                        raw_bytes=raw_xlsx,
+                        file_name="分块入库测试.xlsx",
+                        mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        max_rows_limit=1000,
+                    )
+                    assert res["counts"]["extracted_measures"] == 65
+                    for model in (
+                        PolicyDocument,
+                        PolicyMeasure,
+                        PolicySourceRef,
+                        PolicyMeasureVersion,
+                        PolicyMeasureSource,
+                        PolicyRuleVersion,
+                        PolicyChunk,
+                    ):
+                        cnt = (await db.execute(select(func.count()).select_from(model))).scalar()
+                        assert cnt == 65, f"{model.__tablename__} 入库条数不一致: {cnt}"
+
+                # 2. 模拟写入异常：应自动回滚并清理新建的磁盘原件，不遗留孤儿文件
+                originals_before = set((storage_root / "originals").glob("*.xlsx"))
+                async with SyncToAsyncSessionAdapter(factory()) as db:
+                    with patch.object(db, "commit", side_effect=RuntimeError("simulated commit failure")):
+                        try:
+                            await endpoints._ingest_single_file(
+                                db,
+                                raw_bytes=raw_xlsx + b" ",
+                                file_name="失败回滚测试.xlsx",
+                                mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                max_rows_limit=1000,
+                            )
+                            assert False, "应抛出模拟异常"
+                        except RuntimeError:
+                            pass
+                originals_after = set((storage_root / "originals").glob("*.xlsx"))
+                assert originals_after == originals_before
+        engine.dispose()
+
+    asyncio.run(scenario())

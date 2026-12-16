@@ -132,7 +132,7 @@ if (-not $apiListening) {
         "`$OutputEncoding = [System.Text.Encoding]::UTF8",
         "`$Host.UI.RawUI.WindowTitle = 'AidMatch-Backend-8010'",
         "Set-Location -LiteralPath '$backendDir'",
-        "& '$pythonExe' -X utf8 -m uvicorn app.main:app --host 0.0.0.0 --port 8010 --reload"
+        "& '$pythonExe' -X utf8 -m uvicorn app.main:app --host 0.0.0.0 --port 8010 --reload --reload-dir app"
     ) -join "`r`n"
     [System.IO.File]::WriteAllText($backendLauncher, $backendScript + "`r`n", $utf8Bom)
     $apiProc = Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-NoExit", "-ExecutionPolicy", "Bypass", "-File", $backendLauncher) -WorkingDirectory $backendDir -WindowStyle Minimized -PassThru
