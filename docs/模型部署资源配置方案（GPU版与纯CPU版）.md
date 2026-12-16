@@ -167,6 +167,56 @@ llama-server -m Qwen3-Reranker-4B-Q4_K_M.gguf -ngl 99 -c 4096 -np 2 \
 - **单户 ≤8s 在 4090 上基本可满足；50 户 ≤90s 验收线在 24GB 卡上偏紧（更可能是 1.5~3 分钟）**。如果甲方必须卡 90s：选 RTX 5090 32G、或把批量验收口径放宽到 3 分钟、或回到 35B-A3B + 48GB 卡。上线前用 `python backend/scripts/live_acceptance_eval.py --round 2 --max-single-sec 8.0 --max-batch50-sec 90.0` 实测确认。
 - **质量取舍**：9B 相比现网 4B 是净提升，多数抽取/研判场景够用；ERNIE-21B-A3B 中文理解更强、3B 激活速度快，但结构化输出稳定性建议先用 10 户样本做 A/B 对比再定主力。若两者都不达标，再考虑 35B-A3B + 48GB 卡。
 
+### 3.6 选定组合配置：MiniCPM5-15B-A2.5B + Qwen3-Embedding-4B + Qwen3-Reranker-4B
+
+**模型事实**：MiniCPM5-15B-A2.5B（OpenBMB，2026-12-03 开源，Apache 2.0）为纯文本 thinking MoE：15B 总参 / 2.5B 激活，28 层，160 路由专家 top-16 + 1 共享专家；GQA 32 Q 头 / 2 KV 头、头维 128 → **KV 仅 28KB/token**（32k 池 0.9GB，8k 仅 0.22GB）；原生上下文 512K。官方 GGUF 推荐量化 **Q3_gud**（路由专家 Q3_K、其余 Q4_K_M）约 6.8GB，另有 **Q4_K_M** 9.12GB。
+
+**显存测算（32k 总上下文池 / 6 槽位）：**
+
+| 组件 | 量化 | 权重 | KV | 运行时开销 | 小计 |
+|---|---|---|---|---|---|
+| 对话 MiniCPM5-15B-A2.5B | Q3_gud（官方推荐） | 6.8GB | 0.9GB（32k） | 1.2GB | **8.9GB** |
+| 对话 MiniCPM5-15B-A2.5B | Q4_K_M | 9.12GB | 0.9GB（32k） | 1.3GB | **11.3GB** |
+| 嵌入 Qwen3-Embedding-4B | Q4_K_M | 2.5GB | 1.2GB（8k） | 0.5GB | **4.2GB** |
+| 重排 Qwen3-Reranker-4B | Q4_K_M | 2.5GB | 0.6GB（4k） | 0.5GB | **3.6GB** |
+| **合计（Q3_gud）** | | 11.8GB | 2.7GB | 2.2GB | **16.7GB → 24GB 卡 70%** |
+| **合计（Q4_K_M）** | | 14.1GB | 2.7GB | 2.3GB | **19.1GB → 24GB 卡 80% / 32GB 卡 60%** |
+
+- KV 极小是该组合的最大优势：上下文池从 32k 提到 48k 只多 0.4GB；但**不要开满 512K**（KV 会涨到约 14.7GB）。
+- 24GB 卡配 Q3_gud 余量约 7.3GB（稳定）；配 Q4_K_M 余量约 4.9GB（可跑但偏紧，建议升 32GB 卡）。
+
+**推荐一套配置（提甲方）：**
+
+| 类别 | 配置项 | 规格 |
+|---|---|---|
+| GPU | 加速卡 | **1 × 24GB**：NVIDIA L4 24GB（72W、7×24 设计）或 RTX 4090 24GB（速度优先）；坚持 Q4_K_M 量化或要更大余量选 RTX 5090 32GB |
+| CPU / 内存 | 处理器 / 内存 | 16 核 32 线程 x86_64；64GB DDR5 ECC（最低 32GB） |
+| 存储 / 网络 / 电源 | — | 2TB NVMe SSD（生产 RAID1）；1GbE×2；850W 电源（4090）/ 550W（L4）+ 2kVA UPS |
+| 软件 | 系统 / 运行时 | Ubuntu 22.04 LTS + NVIDIA Driver 550+/CUDA 12.4+ + llama-server（8081 对话 / 8083 嵌入 / 8084 重排） |
+| 对话模型 | MiniCPM5-15B-A2.5B | Q3_gud（官方推荐，6.8GB），**关闭思考模式**（`disable_thinking=true` → 网关传 `enable_thinking=false`） |
+| 嵌入 / 重排 | Qwen3-Embedding-4B / Qwen3-Reranker-4B | 均 Q4_K_M；嵌入 2560 维沿用现有索引，免重建 |
+| 参考预算 | 整机 | 约 ¥4~6 万（24GB 卡） |
+
+**启动命令：**
+
+```bash
+# 对话（8081）：官方建议 -fa on --min-p 0 --jinja；6 槽共享 32k 池
+llama-server -m LCO-MiniCPM5-15B-A2_5B-Q3_gud.gguf -a MiniCPM5-15B-A2.5B \
+  -ngl 99 -fa on --min-p 0 --jinja -c 32768 -np 6 --cache-prompt \
+  --host 0.0.0.0 --port 8081
+
+# 嵌入（8083）与重排（8084）同 3.4 节
+llama-server -m Qwen3-Embedding-4B-Q4_K_M.gguf --embeddings --pooling last \
+  -ngl 99 -c 8192 -b 2048 -ub 512 -np 4 --host 0.0.0.0 --port 8083
+llama-server -m Qwen3-Reranker-4B-Q4_K_M.gguf -ngl 99 -c 4096 -np 2 --host 0.0.0.0 --port 8084
+```
+
+应用侧 `.env`：`CHAT_CONCURRENCY=6`、`PIPELINE_CONCURRENCY=8`、`EMBEDDING_CONCURRENCY=4`、`RERANKER_CONCURRENCY=2`、`MODEL_SLOT_AUTODETECT=true`、`EMBEDDING_DIMENSIONS=2560`、`BATCH_REQUEST_BUDGET_SEC=45`、`ENABLE_POST_QUALIFICATION_RERANK=true`；模型配置保持 `disable_thinking=true`。
+
+**性能预期（2.5B 激活，工程估算，以实测为准）**：RTX 4090 24G：单户约 2~4s，50 户约 50~80s（满足 90s）；L4 24G：单户约 5~9s，50 户约 3~4.5 分钟（单户达标、批量偏慢）；RTX 5090 32G：单户 1.5~3s，50 户约 35~60s。
+
+**落地提醒**：① 该模型默认开启思考模式，**务必关闭**，否则输出 token 成倍增加、90s 必超；若模板不识别 `enable_thinking=false`，用 llama-server `--reasoning-budget 0` 兜底。② 2026-12-03 新开源模型，上线前先跑 10 户 A/B 与回归测试，确认 JSON 输出稳定性与网关兼容。③ Q3_gud 为官方推荐量化；对精度敏感可换 Q4_K_M + 32GB 卡。
+
 ---
 
 ## 四、方案二：纯 CPU 方案（≤10B 对话模型 + 轻量向量模型）
