@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.domain.matching.llm_cache import TTLCache
+from app.domain.matching.policy_conditions import is_already_known_verification_question
 from app.infrastructure.models.scheduler import ExecutionBudget, ModelCallResult, ModelScheduler
 
 logger = logging.getLogger(__name__)
@@ -33,7 +34,7 @@ CLAUSE_VERIFY_SYSTEM_PROMPT = """你是江西省智能帮扶系统的「政策�
    - 必须引用对应的政策原文条款短句（policy_clause_evidence）；
 2. 核验结论（verdict）只能取以下三者之一：
    - "ELIGIBLE"：家庭原文已有明确事实满足该政策的核心适用对象与条件；
-   - "NEEDS_VERIFICATION"：家庭情况与该政策语义高度相关（如有考证、就医、务工、创业、就学或待核实身份线索），但还缺 1 个关键条件未在原文明确交代。此时必须在 missing_condition_question 中只提一个最具体、可直接向农户核实的问题（例如：“请核实该成员是否属于初次参加职业技能鉴定并已取得证书？”）；
+   - "NEEDS_VERIFICATION"：家庭情况与该政策语义高度相关（如有考证、就医、务工、创业、就学或待核实身份线索），但还缺 1 个关键条件未在原文明确交代。此时必须在 missing_condition_question 中只提一个最具体、可直接向农户核实的问题（例如：“请核实该成员是否属于初次参加职业技能鉴定并已取得证书？”）；严禁对家庭事实中已经明确的客观信息重复提问（如成员0岁即属新生儿、已写明学段/年龄/医保险种/属地/种养意向等均不得再追问）；
    - "INELIGIBLE"：家庭事实与政策适用对象或排他条件明确不符（如年龄、学段、身份、意愿或已享待遇冲突）。
 3. 只输出一个紧凑单行合法 JSON 对象（不要换行缩进或 Markdown 代码块，evidence 控制在 25 字内）：
 {"verifications":[{"measure_id":"","verdict":"ELIGIBLE|NEEDS_VERIFICATION|INELIGIBLE","beneficiary_member":"适用成员或整户","household_evidence":"25字内家庭依据","policy_clause_evidence":"25字内政策依据","missing_condition_question":"NEEDS_VERIFICATION时问一个具体问题，否则为空串"}]}"""
@@ -263,9 +264,15 @@ async def verify_candidates_with_llm(
             {
                 "role_name": m.get("role_name"),
                 "age": m.get("age"),
+                "newborn": m.get("newborn") if m.get("newborn") is not None else (True if m.get("age") == 0 else None),
+                "pregnant": m.get("pregnant"),
                 "is_student": m.get("is_student"),
                 "education_stages": m.get("education_stages") or [],
                 "health_tags": m.get("health_tags") or [],
+                "special_tags": m.get("special_tags") or [],
+                "resident_medicare": m.get("resident_medicare"),
+                "employee_medicare": m.get("employee_medicare"),
+                "medicare_enrolled": m.get("medicare_enrolled"),
                 "labor_capacity": m.get("labor_capacity"),
                 "work_location": m.get("work_location"),
                 "confirmed_out_of_province_work": m.get("confirmed_out_of_province_work"),
@@ -409,8 +416,17 @@ async def verify_candidates_with_llm(
             # 若该项原本只是弱规则命中且模型明确指出与原文已享待遇或事实冲突，则降为待核实或移除
             if verdict_str == "NEEDS_VERIFICATION" and item.get("_needs_clause_review"):
                 q_one = str(v.get("missing_condition_question") or "").strip()
+                if q_one and is_already_known_verification_question(q_one, eligibility_facts, item.get("beneficiaries")):
+                    q_one = ""
                 if not q_one:
-                    q_one = (item.get("missing_fields") or [item.get("_default_question") or "请核实该项政策的具体办理条件"])[0]
+                    existing_mf = [
+                        mf for mf in (item.get("missing_fields") or [])
+                        if not is_already_known_verification_question(mf, eligibility_facts, item.get("beneficiaries"))
+                    ]
+                    if not existing_mf and item.get("eligibility_status") == "MATCHED_CONDITIONS":
+                        kept_items.append(item)
+                        continue
+                    q_one = existing_mf[0] if existing_mf else (item.get("_default_question") or "请核实该项政策的具体办理条件")
                 item["eligibility_status"] = "PENDING_FACTS"
                 item["eligibility_label"] = "待核验"
                 item["missing_fields"] = [q_one]
@@ -441,7 +457,7 @@ async def verify_candidates_with_llm(
                 lead["matched_reasons"] = [*lead["matched_reasons"], dual_reason]
                 lead["short_summary"] = f"{lead.get('short_summary') or ''} ｜ {dual_reason}".strip(" ｜ ")
             q_one = str(v.get("missing_condition_question") or "").strip()
-            if q_one:
+            if q_one and not is_already_known_verification_question(q_one, eligibility_facts, lead.get("beneficiaries")):
                 lead["missing_fields"] = [q_one]
 
     # 3. 处理词表未命中但送交模型复核的候选（review_candidates）

@@ -24,6 +24,7 @@ from app.domain.matching.policy_conditions import (
     reconcile_household_hukou,
 )
 from app.domain.matching.regions import extract_household_address, extract_town
+from app.domain.survey.interpreter import SurveyInterpreter
 
 
 IDENTITIES = {
@@ -57,7 +58,13 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
     member_identities = {"低保对象": "receives_dibao", "特困人员": "receives_tek"}
     for turn in history:
         previous_role = None
-        for sentence in re.split(r"[。；;！!\n]+|[，,](?=\s*(?:想了解|想咨询|能否|能不能|可不可以|可以(?:申请|办理|享受)|能(?:申请|办|领)|请问|是否(?:可以|符合|能)|准备|计划|打算))", turn):
+        # 先拆分出农户意向调查/发展意愿问卷段落，避免问卷题目/备选项（如“想种植水稻还是养殖”）
+        # 污染当前客观档案的 industry_crops / has_industry_need / poverty_causes。
+        archive_turn, survey_turn = SurveyInterpreter.split_archive_and_survey(turn)
+        effective_turn = archive_turn if archive_turn.strip() else turn
+        if survey_turn and re.search(r"耕地(?:面积)?\s*[：:=为是]?\s*[1-9]\d*(?:\.\d+)?\s*亩", survey_turn) and not re.search(r"无耕地|没有耕地", survey_turn):
+            facts["has_farmland"] = True
+        for sentence in re.split(r"[。；;！!\n]+|[，,](?=\s*(?:想了解|想咨询|能否|能不能|可不可以|可以(?:申请|办理|享受)|能(?:申请|办|领)|请问|是否(?:可以|符合|能)|准备|计划|打算))", effective_turn):
             sentence = sentence.strip()
             if not sentence or UNCERTAIN.search(sentence):
                 # 含咨询、假设或申请意向的句子不算已确认事实，直接跳过
@@ -224,6 +231,11 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
                 facts["housing_safe"] = True
             if re.search(r"不存在义务教育阶段失学或辍学学生|无失学辍学", sentence):
                 facts["no_compulsory_dropout"] = True
+            if (
+                re.search(r"耕地(?:面积)?\s*[：:=为是]?\s*[1-9]|承包(?:耕地|水田|旱地|田地)|水田\s*[1-9]|旱地\s*[1-9]", sentence)
+                and not re.search(r"无耕地|没有耕地|耕地(?:面积)?\s*[：:=为是]?\s*0(?:\.0+)?\s*亩", sentence)
+            ):
+                facts["has_farmland"] = True
             crops = extract_industry_crops(conditions=sentence)
             if crops and not re.search(r"未种植|未养殖|没有种植|没有养殖|不种植|不养殖", sentence):
                 existing_crops = facts.setdefault("industry_crops", [])

@@ -271,7 +271,7 @@ INDUSTRY_CROP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("牛", re.compile(r"肉牛|奶牛|黄牛|养牛|牛舍")),
     ("猪", re.compile(r"生猪|能繁母猪|养猪")),
     ("羊", re.compile(r"肉羊|山羊|黑山羊|养羊")),
-    ("家禽", re.compile(r"家禽|蛋鸡|肉鸡|土鸡|麻鸭|养鸭|养鹅|肉鸽")),
+    ("家禽", re.compile(r"家禽|肉禽|蛋禽|水禽|禽类|蛋鸡|肉鸡|土鸡|乌鸡|三黄鸡|麻鸭|番鸭|蛋鸭|肉鸭|养鸡|养鸭|养鹅|肉鸽|鸡鸭鹅|(?:养殖|散养|饲养|养)[^，。；\n]{0,8}(?:鸡|鸭|鹅)|(?:鸡|鸭|鹅)(?:、|/|和|及)(?:鸡|鸭|鹅)")),
     ("水产", re.compile(r"水产|养鱼|小龙虾|稻渔|稻虾|特种水产")),
     ("食用菌", re.compile(r"食用菌|香菇|木耳|竹荪")),
     ("蜜蜂", re.compile(r"蜜蜂|养蜂|中蜂")),
@@ -284,6 +284,124 @@ INDUSTRY_CROP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("蚕桑", re.compile(r"蚕桑|桑蚕")),
     ("林果", re.compile(r"林果|果树|猕猴桃|杨梅|蓝莓|桃树|水蜜桃|黄桃|蜜桃|李子|奈李|梨树|雪梨|翠冠梨|葡萄|火龙果")),
 ]
+
+# 非具体种养品种的泛化/设施/农机/耕地类标签，不应作为具体农作物品种强匹配
+NON_CROP_INDUSTRY_PLACEHOLDER_RE = re.compile(
+    r"农机购置|农业机械|农机具|农机补贴|农业机械化|承包耕地|耕地地力|耕地保护|^耕地$|"
+    r"农业设施|设施设备|产业奖补|到户产业奖补|经营主体奖补|联农带农|产业帮扶|"
+    r"一般农户|其他种植|其他养殖|其他产业|^其他$|^综合$|^通用$|^一般$"
+)
+
+PLANTING_CROP_CANONICALS: frozenset[str] = frozenset({
+    "水稻", "油茶", "蜜柚", "脐橙", "茶叶", "蔬菜", "中药材", "烟叶",
+    "食用菌", "红薯", "牧草", "花生", "大豆", "玉米", "竹", "蚕桑", "林果",
+})
+BREEDING_CROP_CANONICALS: frozenset[str] = frozenset({
+    "牛", "猪", "羊", "家禽", "水产", "蜜蜂",
+})
+
+# 种养品种双向同义词与上下位词簇（用于规则引擎与意向匹配协同）
+# 注意：窄品种（鸡/鸭/鹅、猪/牛/羊）不得共享泛词“畜禽”，避免家禽与牛羊互相误命中；
+# 仅“家畜”覆盖猪牛羊兔、“家禽”覆盖鸡鸭鹅鸽、“畜禽”覆盖家禽+家畜。
+_CROP_SYNONYM_CLUSTERS: dict[str, set[str]] = {
+    "家禽": {
+        "家禽", "肉禽", "蛋禽", "蛋禽（种禽）", "水禽", "禽类", "其他家禽",
+        "鸡", "鸭", "鹅", "土鸡", "肉鸡", "蛋鸡", "乌鸡", "三黄鸡", "泰和乌鸡",
+        "麻鸭", "番鸭", "蛋鸭", "肉鸭", "灰鹅", "狮头鹅", "朗德鹅", "鸡鸭鹅", "鸡鸭鹅养殖",
+        "鸽", "肉鸽", "鹌鹑",
+    },
+    "鸡": {
+        "鸡", "土鸡", "肉鸡", "蛋鸡", "乌鸡", "三黄鸡", "泰和乌鸡", "鸡鸭鹅", "鸡鸭鹅养殖",
+        "家禽", "肉禽", "蛋禽", "蛋禽（种禽）", "其他家禽", "禽类",
+    },
+    "鸭": {
+        "鸭", "麻鸭", "番鸭", "蛋鸭", "肉鸭", "水禽", "鸡鸭鹅", "鸡鸭鹅养殖",
+        "家禽", "肉禽", "蛋禽", "蛋禽（种禽）", "其他家禽", "禽类",
+    },
+    "鹅": {
+        "鹅", "灰鹅", "狮头鹅", "朗德鹅", "水禽", "鸡鸭鹅", "鸡鸭鹅养殖",
+        "家禽", "肉禽", "其他家禽", "禽类",
+    },
+    "家畜": {
+        "家畜", "牲畜", "其他牲畜", "猪", "生猪", "能繁母猪", "肥猪", "肥猪养殖",
+        "牛", "肉牛", "肉牛养殖", "黄牛", "奶牛", "羊", "肉羊", "山羊", "黑山羊", "兔", "肉兔", "驴",
+    },
+    "畜禽": {
+        "畜禽", "家禽", "家畜", "牲畜", "其他家禽", "其他牲畜", "肉禽", "蛋禽", "蛋禽（种禽）",
+        "水禽", "禽类", "鸡", "鸭", "鹅", "鸡鸭鹅", "鸡鸭鹅养殖", "猪", "生猪", "肥猪",
+        "牛", "肉牛", "羊", "肉羊", "山羊", "兔", "鸽", "肉鸽",
+    },
+    "猪": {"猪", "生猪", "能繁母猪", "肥猪", "肥猪养殖"},
+    "牛": {"牛", "肉牛", "肉牛养殖", "黄牛", "奶牛"},
+    "羊": {"羊", "肉羊", "山羊", "黑山羊"},
+    "水产": {"水产", "水产养殖", "畜禽水产业", "鱼", "养鱼", "淡水鱼", "小龙虾", "虾", "蟹", "甲鱼", "蛙", "稻渔", "稻虾", "泥鳅", "黄鳝"},
+    "蜜蜂": {"蜜蜂", "中蜂", "养蜂", "蜜蜂养殖"},
+    "水稻": {"水稻", "稻谷", "早稻", "晚稻", "双季稻", "再生稻", "粮食作物", "粮油"},
+    "蔬菜": {"蔬菜", "大棚蔬菜", "高山蔬菜", "设施蔬菜", "辣椒", "莲藕", "白莲"},
+    "林果": {"林果", "果业", "果树", "水果", "脐橙", "柑橘", "蜜柚", "柚子", "猕猴桃", "杨梅", "蓝莓", "桃", "桃树", "李子", "奈李", "梨", "葡萄", "火龙果"},
+    "中药材": {"中药材", "药材", "黄精", "吴茱萸", "栀子", "白芷", "枳壳", "艾草", "金银花"},
+    "油茶": {"油茶", "茶油"},
+    "茶叶": {"茶叶", "茶园", "白茶", "绿茶", "红茶"},
+}
+
+
+def is_non_crop_industry_placeholder(label: str) -> bool:
+    """判断三级分类或品种字段是否属于农机/耕地/泛化类非具体品种占位标签。"""
+    s = (label or "").strip()
+    if not s:
+        return True
+    return bool(NON_CROP_INDUSTRY_PLACEHOLDER_RE.search(s))
+
+
+def _expand_crop_tokens(term: str) -> set[str]:
+    """把单个种养品种词扩展为自身 + 规范品种 + 所属同义上下位词集合。"""
+    t = (term or "").strip()
+    if not t:
+        return set()
+    out: set[str] = {t}
+    # 剥除常见括号说明与“养殖/种植”后缀便于对齐
+    bare = re.sub(r"[（(][^）)]*[）)]", "", t).strip()
+    if bare:
+        out.add(bare)
+    stripped = re.sub(r"(?:养殖|种植|栽培|补助|补贴|奖补)$", "", bare or t).strip()
+    if stripped and len(stripped) >= 1:
+        out.add(stripped)
+    for canonical in extract_industry_crops(title=t):
+        out.add(canonical)
+    # 若本身命中小词簇，加入该簇所有同义词
+    seeds = list(out)
+    for seed in seeds:
+        if seed in _CROP_SYNONYM_CLUSTERS:
+            out.update(_CROP_SYNONYM_CLUSTERS[seed])
+    return out
+
+
+def crops_semantically_match(fam_crops: list[str], allowed_crops: list[str]) -> list[str]:
+    """判断家庭种养品种与政策要求品种是否语义匹配，返回命中的家庭品种列表。"""
+    if not fam_crops or not allowed_crops:
+        return []
+    allowed_clean = [str(a).strip() for a in allowed_crops if str(a).strip()]
+    if not allowed_clean:
+        return []
+    allowed_expanded: set[str] = set()
+    for a in allowed_clean:
+        allowed_expanded.update(_expand_crop_tokens(a))
+    hits: list[str] = []
+    for fc in fam_crops:
+        fc_str = str(fc).strip()
+        if not fc_str:
+            continue
+        fc_tokens = _expand_crop_tokens(fc_str)
+        matched = bool(fc_tokens & allowed_expanded)
+        if not matched:
+            for a in allowed_clean:
+                a_bare = re.sub(r"[（(][^）)]*[）)]", "", a).strip()
+                if (len(fc_str) >= 2 and fc_str in a_bare) or (len(a_bare) >= 2 and a_bare in fc_str):
+                    matched = True
+                    break
+        if matched and fc_str not in hits:
+            hits.append(fc_str)
+    return hits
 
 
 def extract_industry_crops(
@@ -445,9 +563,9 @@ def detect_mutex_group(title: str) -> Optional[tuple[str, str]]:
 # 7. Farming-fact assessment & willingness-driven policy gate
 # ---------------------------------------------------------------------------
 _FARMING_FACT_RE = re.compile(
-    r"务农|耕地\s*[1-9]|耕地面积.{0,6}[1-9]|农田|水田|旱地|林地|果园|"
-    r"(?:种植|养殖).{0,12}(?:\d+|水稻|稻谷|油茶|蔬菜|果|牛|羊|猪|鸡|鸭|鱼|蜜蜂|茶叶|脐橙|蜜柚)|"
-    r"农林产品|农业生产|生产经营性收入.{0,12}总收入\s*[1-9]"
+    r"务农|耕地\s*[1-9]|耕地面积.{0,6}[1-9]|承包(?:耕地|地|田)|农田|水田|旱地|林地|果园|"
+    r"(?:种植|养殖).{0,12}(?:\d+|水稻|稻谷|油茶|蔬菜|果|牛|羊|猪|鸡|鸭|鹅|家禽|家畜|鱼|蜜蜂|茶叶|脐橙|蜜柚)|"
+    r"农林产品|农业生产|生产经营性收入.{0,12}(?:总收入\s*[1-9]|[1-9]\d*)"
 )
 _NO_FARMING_RE = re.compile(r"无耕地|没有耕地|不务农|未务农|无农田|无人务农")
 
@@ -462,8 +580,22 @@ def assess_household_farming_facts(
     中文说明：产业类政策只在家庭确有务农事实或调研表达出种植/养殖意愿时才推送；
     文本命中“无耕地/不务农”等否定表述时不算务农，避免给纯务工家庭误推农业补贴。
     """
-    if facts.get("has_industry_need") or (facts.get("industry_crops") or []):
+    if facts.get("has_industry_need") or (facts.get("industry_crops") or []) or facts.get("has_farmland"):
         return True
+    try:
+        if float(facts.get("business_income") or 0) > 0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    for res_src in (facts.get("family_resources"), (survey_profile or {}).get("family_resources") if isinstance(survey_profile, dict) else None):
+        if isinstance(res_src, dict):
+            for rk, rv in res_src.items():
+                if any(k in str(rk) for k in ("耕地", "林地", "林果", "牧草", "水面", "水田", "旱地")):
+                    try:
+                        if float(rv) > 0:
+                            return True
+                    except (TypeError, ValueError):
+                        pass
     if isinstance(survey_profile, dict) and survey_profile.get("has_survey"):
         directives = survey_profile.get("directives") or {}
         if directives.get("supplement_planting") or directives.get("supplement_breeding"):
@@ -489,7 +621,7 @@ def classify_policy_intent_gate(
     c1 = (category_1 or "").strip()
 
     # 1. 农机购置/农林生产设施类（生产生活条件改善）
-    if any(w in t for w in ("农机购置", "农机报废", "农业机械", "耕地地力保护")):
+    if any(w in t for w in ("农机购置", "农机补贴", "农机报废", "农业机械", "耕地地力保护")):
         return "AGRI_EQUIPMENT"
 
     # 2. 金融信贷/贴息类（小额信贷、创业担保贷款等）

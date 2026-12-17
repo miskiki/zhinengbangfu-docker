@@ -16,6 +16,7 @@ from app.domain.matching.policy_taxonomy import (
     extract_industry_crops,
     extract_policy_education_stages,
     extract_policy_special_tags,
+    is_non_crop_industry_placeholder,
 )
 
 
@@ -495,7 +496,13 @@ class AutoRuleBuilder:
                 "", "其他", "综合", "通用", "一般", "其他种植", "其他养殖",
                 "产业奖补", "到户产业奖补", "经营主体奖补", "联农带农", "产业帮扶",
             }
-            if not crops and "产业" in cat and category_3 and category_3.strip() not in _GENERIC_CAT3:
+            if (
+                not crops
+                and "产业" in cat
+                and category_3
+                and category_3.strip() not in _GENERIC_CAT3
+                and not is_non_crop_industry_placeholder(category_3.strip())
+            ):
                 crops = [category_3.strip()]
             if crops and "产业" in cat:
                 conds.append(

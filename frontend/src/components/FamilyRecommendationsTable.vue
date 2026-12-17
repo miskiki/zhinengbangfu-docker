@@ -63,7 +63,7 @@
           }}
         </h2>
         <span>
-          <template v-if="compact">状态代号：0 · </template>共 {{ recommendationItems(fg).length }} 项<template v-if="verifiedItems(fg).length"> · 符合条件 {{ verifiedItems(fg).length }} 项</template><template v-if="willingnessItems(fg).length"> · 未来意愿辅助 {{ willingnessItems(fg).length }} 项</template><template v-if="pendingLeads(fg).length"> · 待核验 {{ pendingLeads(fg).length }} 项</template><template v-if="policyLeads(fg).length > pendingLeads(fg).length"> · 参考 {{ policyLeads(fg).length - pendingLeads(fg).length }} 项</template>
+          <template v-if="compact">状态代号：0 · </template>共 {{ recommendationItems(fg).length }} 项<template v-if="directVerifiedItems(fg).length"> · 符合条件 {{ directVerifiedItems(fg).length }} 项</template><template v-if="willingnessItems(fg).length"> · 意向辅助 {{ willingnessItems(fg).length }} 项</template><template v-if="pendingLeads(fg).length"> · 待核验 {{ pendingLeads(fg).length }} 项</template><template v-if="reviewLeads(fg).length"> · 扩展备选 {{ reviewLeads(fg).length }} 项</template>
         </span>
       </div>
 
@@ -120,15 +120,21 @@
                         : 'gray'
                     "
                   >
-                    {{ item.eligibility_status === 'PENDING_FACTS'
-                      ? '待核验'
-                      : ((item.fit_verdict || item._fit) === 'MISFIT' ? '参考' : item.eligibility_label) }}
+                    {{
+                      item.eligibility_status === 'PENDING_FACTS'
+                        ? '待核验'
+                        : item.eligibility_status === 'POLICY_UNVERIFIED'
+                        ? '规则待校核'
+                        : ((item.fit_verdict || item._fit) === 'MISFIT' || item.eligibility_status === 'SEMANTIC_MISFIT'
+                          ? '扩展备选'
+                          : item.eligibility_label)
+                    }}
                   </span>
                   <span v-if="isSurveyBoosted(item)" class="pill compact-tag survey-boost">
-                    {{ item.willingness_tag || '未来发展意愿辅助' }}
+                    {{ item.willingness_tag || '未来发展意愿辅助推荐' }}
                   </span>
                   <span v-else-if="isSurveyDemoted(item)" class="pill compact-tag survey-demote">
-                    意愿后置参考
+                    意向低优先
                   </span>
                   <span class="arrow-col">
                     <svg class="ic ic-sm"><use href="#i-chevron" /></svg>
@@ -197,6 +203,10 @@ function verifiedItems(group: any) {
   return (group.items || []).filter((item: any) => item.eligibility_status === 'MATCHED_CONDITIONS')
 }
 
+function directVerifiedItems(group: any) {
+  return verifiedItems(group).filter((item: any) => !isSurveyBoosted(item))
+}
+
 function policyLeads(group: any) {
   const fromLeads = Array.isArray(group.policy_leads) ? group.policy_leads : []
   const nonMatchedInItems = (group.items || []).filter(
@@ -210,13 +220,20 @@ function policyLeads(group: any) {
   return [...fromLeads, ...extra]
 }
 
-// 语义判定“不对症”的条目只是参考，政策侧口径未落地的条目属于政策库待校核，
-// 二者都不属于“家庭缺信息待核验”，不计入待核验数量。
+// 语义判定扩展备选的条目与政策库规则待校核条目不属于“家庭缺信息待核验”，单独归入扩展备选计数。
 function pendingLeads(group: any) {
   return policyLeads(group).filter(
     (lead: any) =>
       (lead.fit_verdict || lead._fit) !== 'MISFIT'
       && !['SEMANTIC_MISFIT', 'POLICY_UNVERIFIED'].includes(lead.eligibility_status),
+  )
+}
+
+function reviewLeads(group: any) {
+  return policyLeads(group).filter(
+    (lead: any) =>
+      (lead.fit_verdict || lead._fit) === 'MISFIT'
+      || ['SEMANTIC_MISFIT', 'POLICY_UNVERIFIED'].includes(lead.eligibility_status),
   )
 }
 
@@ -232,7 +249,7 @@ function recommendationItems(group: any) {
 }
 
 function willingnessItems(group: any) {
-  return recommendationItems(group).filter((item: any) => isSurveyBoosted(item))
+  return verifiedItems(group).filter((item: any) => isSurveyBoosted(item))
 }
 
 function eligibleTargetsLabel(item: any): string {
@@ -307,7 +324,8 @@ function isSurveyBoosted(item: any): boolean {
 }
 
 function isSurveyDemoted(item: any): boolean {
-  if (String(item?.willingness_tag || '').includes('后置')) return true
+  const wtag = String(item?.willingness_tag || '')
+  if (wtag.includes('后置') || wtag.includes('低优先')) return true
   const reasons = (item?.matched_reasons || []) as string[]
   return (
     reasons.some((r) => typeof r === 'string' && r.includes('[发展意愿弱化]')) ||

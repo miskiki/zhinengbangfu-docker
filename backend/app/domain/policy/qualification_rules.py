@@ -10,7 +10,11 @@ from app.domain.policy.source_quality import source_issues
 from app.domain.matching.policy_conditions import (
     ADDITIONAL_PERSON_FACTS, FAMILY_POLICY_FACTS, MEDICARE_SCHEMES, POLICY_FACTS,
 )
-from app.domain.matching.policy_taxonomy import extract_policy_education_stages, extract_policy_special_tags
+from app.domain.matching.policy_taxonomy import (
+    extract_policy_education_stages,
+    extract_policy_special_tags,
+    is_non_crop_industry_placeholder,
+)
 
 
 def _condition(key, op="EQ", value=True, *, label=None, scope="person", **limits):
@@ -328,6 +332,23 @@ def apply_member_requirements(rule, title, target, conditions, content):
         requirements.append(_condition(
             "special_tags", "IN", special_tags, label=f"特定受众资格：{'/'.join(special_tags)}"
         ))
+    # 清理历史规则中把“农机购置与应用补贴/承包耕地/农业机械”等非具体农作物品种误编译进 family.industry_crops 的条件节点，
+    # 避免已入库农机/耕地类普惠政策因字面品种不等而漏判或被压到参考
+    all_nodes = eligibility.get("all", [])
+    cleaned_non_crop_nodes = False
+    sanitized_all = []
+    for node in all_nodes:
+        if isinstance(node, dict) and node.get("field") == "family.industry_crops":
+            vals = node.get("value")
+            val_list = vals if isinstance(vals, list) else ([vals] if vals is not None else [])
+            if val_list and all(is_non_crop_industry_placeholder(str(v)) for v in val_list):
+                cleaned_non_crop_nodes = True
+                continue
+        sanitized_all.append(node)
+    if cleaned_non_crop_nodes:
+        eligibility = {**eligibility, "all": sanitized_all}
+        rule = {**rule, "eligibility": eligibility}
+
     if not requirements and not replace:
         return rule
     replace.update(c["field"] for c in requirements if "field" in c)

@@ -78,6 +78,7 @@ from app.domain.matching.recommender_service import (
     evaluate_family_recommendations,
     run_batch_recommendations,
 )
+from app.domain.matching.policy_categories import extract_policy_category_path
 from app.domain.matching.recommendations import explicit_policy_reference
 from app.domain.matching.attribution import build_deterministic_attribution, generate_attribution, stream_attribution
 from app.domain.matching.regions import DISTRICT_CITY, is_hierarchy_related
@@ -954,6 +955,30 @@ async def get_policy_measure_detail(
                     )
                 ).scalar_one_or_none()
 
+    # 提取完整政策分类路径（一级→二级→三级→四级/五级…），必要时从原表字段兜底补齐，确保详情页准确落地「政策分类」
+    category_path = extract_policy_category_path(pm, pmv)
+    if len(category_path) <= 1 and src_ref is not None:
+        raw_fields = {
+            **(src_ref.raw_all_fields_json or {}),
+            **(src_ref.business_fields_json or {}),
+        }
+        raw_levels: list[str] = []
+        for keys in (
+            ("政策一级分类", "一级分类", "帮扶大类", "政策分类", "类别"),
+            ("政策二级分类", "二级分类", "帮扶子类", "子分类"),
+            ("政策三级分类", "三级分类", "细分品类", "明细分类"),
+            ("政策四级分类", "四级分类"),
+            ("政策五级分类", "五级分类"),
+        ):
+            for k in keys:
+                val = str(raw_fields.get(k) or "").strip()
+                if val and val not in ("无", "None", "null", "-") and val not in raw_levels:
+                    raw_levels.append(val)
+                    break
+        if len(raw_levels) > len(category_path):
+            category_path = raw_levels
+    category_display = " > ".join(category_path) if category_path else (pm.category_1 or "待补分类")
+
     # 若携带了 match_task_id，校验匹配任务所属会话归属当前用户，防止跨账号越权读取家庭匹配上下文
     match_context = None
     if match_task_id:
@@ -981,6 +1006,12 @@ async def get_policy_measure_detail(
                             "family_display_name": fg.get("family_display_name"),
                             "eligibility_status": it.get("eligibility_status"),
                             "eligibility_label": it.get("eligibility_label"),
+                            "category_primary": it.get("category_primary") or pm.category_1,
+                            "category_secondary": it.get("category_secondary") or pm.category_2,
+                            "category_tertiary": it.get("category_tertiary") or pm.category_3,
+                            "category_path": it.get("category_path") or category_path,
+                            "willingness_assisted": bool(it.get("willingness_assisted")),
+                            "willingness_tag": it.get("willingness_tag"),
                             "matched_reasons": it.get("matched_reasons", []),
                             "missing_fields": it.get("missing_fields", []),
                             "rule_version_id": it.get("rule_version_id") or (prv.rule_version_id if prv else ""),
@@ -1066,6 +1097,8 @@ async def get_policy_measure_detail(
         "category_1": pm.category_1,
         "category_2": pm.category_2,
         "category_3": pm.category_3,
+        "category_path": category_path,
+        "category_display": category_display,
         "policy_attribute": pm.policy_attribute,
         "region_text": pmv.region_text or "江西省",
         "applicable_regions": pmv.applicable_regions or [],

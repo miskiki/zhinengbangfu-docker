@@ -63,11 +63,12 @@ from app.domain.matching.recommendations import (
 )
 from app.domain.matching.policy_conditions import (
     ADDITIONAL_PERSON_FACTS, FAMILY_POLICY_FACTS, POLICY_FACTS, reconcile_household_hukou,
-    apply_household_medicare, extract_policy_member_facts,
+    apply_household_medicare, extract_policy_member_facts, is_already_known_verification_question,
 )
 from app.domain.policy.amounts import format_policy_amount
 from app.domain.matching.policy_taxonomy import (
     assess_household_farming_facts,
+    classify_policy_intent_gate,
     classify_policy_role,
     detect_mutex_group,
     extract_industry_crops,
@@ -1272,6 +1273,13 @@ async def evaluate_family_recommendations(
     fam_has_farming = assess_household_farming_facts(
         eligibility_facts, raw_segment, survey_profile=survey_profile
     )
+    # 将问卷画像、耕地资源与务农事实同步到 eval_facts，确保下游对症判断与证据守卫能完整看到户情
+    if survey_profile and not eval_facts.get("survey_profile"):
+        eval_facts = {**eval_facts, "survey_profile": survey_profile}
+    if isinstance(survey_profile, dict) and survey_profile.get("family_resources") and not eval_facts.get("family_resources"):
+        eval_facts = {**eval_facts, "family_resources": dict(survey_profile["family_resources"])}
+    if fam_has_farming:
+        eval_facts = {**eval_facts, "_fam_has_farming": True}
     survey_directives = (survey_profile.get("directives") or {}) if survey_active and isinstance(survey_profile, dict) else {}
     willingness_deferred = False
     has_exact_planting = False
@@ -1345,6 +1353,36 @@ async def evaluate_family_recommendations(
                     family_facts=eval_facts,
                     ask_unrelated_disability=explicit,
                 )
+            # 普惠直享农机购置补贴、耕地地力保护补贴等已审核政策：
+            # 当属地符合且家庭确有耕地/务农/种养事实时，具备明确业务依据，不得因规则仅含属地/泛化条件而误降为“政策规则待校核/参考”。
+            if (
+                eval_res["eligibility_status"] == "MATCHED_CONDITIONS"
+                and version["region_verdict"] == "TRUE"
+                and not has_substantive_evidence(eval_res)
+                and prv
+                and prv.status == "APPROVED"
+            ):
+                _direct_title_meta = f"{pm.canonical_name or ''} {pm.category_2 or ''} {pm.category_3 or ''}"
+                _direct_gate = classify_policy_intent_gate(
+                    pm.canonical_name or "", pm.category_1 or "", pmv.conditions_text or ""
+                )
+                _is_inclusive_agri = (
+                    "普惠" in (pm.policy_attribute or "")
+                    or any(w in (pmv.target_groups_text or "") for w in ("所有农户", "一般农户", "种粮农民", "农业生产经营", "农民"))
+                )
+                if _is_inclusive_agri and _direct_gate == "AGRI_EQUIPMENT" and fam_has_farming:
+                    eval_res["matched_reasons"] = [
+                        *eval_res["matched_reasons"],
+                        "具备农业生产经营条件，符合农机/生产普惠直享范围",
+                    ]
+                elif _is_inclusive_agri and any(
+                    w in _direct_title_meta for w in ("耕地地力", "耕地保护", "承包耕地")
+                ) and (fam_has_farming or eval_facts.get("has_farmland")):
+                    eval_res["matched_reasons"] = [
+                        *eval_res["matched_reasons"],
+                        "具备承包耕地及农业生产基础，符合普惠直享条件",
+                    ]
+
             if eval_res["eligibility_status"] == "MATCHED_CONDITIONS" and (
                 version["region_verdict"] != "TRUE"
                 or not has_substantive_evidence(eval_res)
@@ -1448,6 +1486,20 @@ async def evaluate_family_recommendations(
                     family_facts=eligibility_facts,
                 )
 
+            if (
+                survey_active
+                and not explicit
+                and v_survey_tag in ("DEMOTE_UNRELATED_PLANTING", "DEMOTE_UNRELATED_BREEDING")
+            ):
+                # 跨方向冲突抑制：农户意向调查明确仅愿养殖（无种植意向且档案无在种作物）时，不推荐无关农作物种植政策；
+                # 反之仅愿种植（无养殖意向且档案无在养畜禽）时，不推荐无关养殖政策。
+                record_exclusion(
+                    "SURVEY_DIRECTION_CONFLICT",
+                    pm.measure_id,
+                    pm.canonical_name,
+                )
+                continue
+
             _norm_cat_pre = version.get("norm_category") if version.get("norm_category") is not None else normalize_category(pm.category_1)
             if (
                 survey_active
@@ -1478,7 +1530,14 @@ async def evaluate_family_recommendations(
                 elif v_survey_tag == "SUPPLEMENT_OTHER_FUTURE":
                     supp_group = "OTHER_FUTURE"
 
-                if supp_group and supplement_counts[supp_group] < 2:
+                # 当农户明确列出 3 个及以上具体品类（如鸡、鸭、鹅）时，按品类数放宽单向增补上限至 4 项
+                supp_cap = 2
+                if supp_group == "PLANTING":
+                    supp_cap = min(4, max(2, len(survey_directives.get("target_plant_subtypes") or [])))
+                elif supp_group == "BREEDING":
+                    supp_cap = min(4, max(2, len(survey_directives.get("target_breed_subtypes") or [])))
+
+                if supp_group and supplement_counts[supp_group] < supp_cap:
                     can_supplement = eval_res["eligibility_status"] == "MATCHED_CONDITIONS"
                     # 面向未来的种植/养殖/开放式产业意愿增补：
                     # 家庭当前档案尚未实际种养该作物/家畜时，规则引擎会在 has_industry_need / industry_crops 上判不符；
@@ -1714,12 +1773,18 @@ async def evaluate_family_recommendations(
                 or (
                     survey_active
                     and bucket == "items"
-                    and v_survey_tag in ("AUX_MICRO_LOAN", "AUX_ENTREPRENEURSHIP")
+                    and v_survey_tag in (
+                        "AUX_MICRO_LOAN",
+                        "AUX_ENTREPRENEURSHIP",
+                        "AUX_WORK_NEARBY",
+                        "AUX_WORK_IN_PROVINCE",
+                        "AUX_WORK_OUT_PROVINCE",
+                    )
                 )
             )
             if is_willingness_assisted and not is_survey_supplemented:
                 will_reason = (
-                    "[未来发展意愿辅助] 依据农户发展意愿问卷（贷款/创业意向），辅助推荐面向未来发展的帮扶政策"
+                    "[未来发展意愿辅助] 依据农户意向调查登记信息，辅助推荐面向未来发展的帮扶政策"
                 )
                 if will_reason not in eval_res["matched_reasons"]:
                     eval_res = {
@@ -1729,7 +1794,7 @@ async def evaluate_family_recommendations(
             willingness_tag = (
                 "未来发展意愿辅助推荐"
                 if is_willingness_assisted
-                else ("意愿后置参考" if is_survey_demoted else None)
+                else ("意向低优先" if is_survey_demoted else None)
             )
 
             is_prov = is_province_scope([pmv.region_text] if pmv.region_text else (pmv.applicable_regions or []))
@@ -2066,6 +2131,17 @@ async def evaluate_family_recommendations(
             q for q in pending_questions_set
             if not _MONITOR_VERIFY_RE.search(str(q))
         ]
+    # 二次事实去假核验扫尾：若某条待核验提示在家庭/成员客观事实中已明确证实（如0岁即属新生儿、已明示学段/医保/属地等），一律剔除
+    for _row in items_dto + policy_leads:
+        if _row.get("missing_fields"):
+            _row["missing_fields"] = [
+                f for f in _row["missing_fields"]
+                if not is_already_known_verification_question(str(f), eval_facts, _row.get("beneficiaries"))
+            ]
+    pending_questions_set = [
+        q for q in pending_questions_set
+        if not is_already_known_verification_question(str(q), eval_facts)
+    ]
     for item in policy_leads:
         if item["eligibility_status"] == "PENDING_FACTS":
             pending_questions_set.extend(item["missing_fields"])

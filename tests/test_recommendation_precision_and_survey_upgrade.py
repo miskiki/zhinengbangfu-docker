@@ -1,0 +1,667 @@
+"""覆盖帮扶推荐与智能对话五大系统性优化的端到端回归测试：
+1. 消除基于家庭已知客观事实的虚假待核验（0岁新生儿、孕周、医保险种互斥、住宿费、非学龄学生判定等）；
+2. 意向辅助推荐标签升级与「推荐表 ↔ 文字归因 ↔ 智能对话」条目与数量严格一致；
+3. 普惠直享与有客观事实支撑的政策（农机购置补贴、耕地地力保护补贴、新生儿筛查等）不被误降为“参考”；
+4. 农户意向调查登记表/农户意见驱动精准辅助推荐（如鸡、鸭、鹅家畜/家禽），并抑制跨方向冲突作物种植推荐；
+5. 政策详情与原件溯源接口及抽屉完整落地展示「政策分类」。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "backend"))
+
+from app.domain.agent.policy_agent import PolicyAdvisorAgent
+from app.domain.conversation.fact_admission import admit_household_facts
+from app.domain.matching.attribution import (
+    _enforce_labor_attribution_guard,
+    build_deterministic_attribution,
+)
+from app.domain.matching.policy_conditions import is_already_known_verification_question
+from app.domain.matching.policy_fit_judge import apply_fit_verdicts, build_fit_payload
+from app.domain.matching.recommender_service import evaluate_family_recommendations
+from app.domain.matching.rule_engine import DeterministicRuleEngine
+from app.domain.policy.qualification_rules import effective_matching_rule
+from app.domain.policy.rule_builder import AutoRuleBuilder
+from app.domain.survey.interpreter import SurveyInterpreter
+from app.infrastructure.db.models import (
+    Base,
+    PolicyDocument,
+    PolicyFile,
+    PolicyMeasure,
+    PolicyMeasureSource,
+    PolicyMeasureVersion,
+    PolicyRuleVersion,
+    PolicySourceRef,
+)
+from app.infrastructure.db.session import SyncToAsyncSessionAdapter, get_db
+from app.main import app
+
+
+def _make_sqlite_db():
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+        future=True,
+    )
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    return engine, factory
+
+
+def test_zero_year_old_newborn_and_fact_derived_conditions_have_no_false_pending():
+    """0岁成员及孕周、医保互斥、寄宿费、非学龄等已知事实必须直接判定，绝不产生虚假待核验。"""
+    nb_rule = AutoRuleBuilder.build_rule_dsl(
+        business_data={
+            "policy_name": "免费新生儿疾病筛查",
+            "target_group": "新生儿",
+            "category_1": "健康帮扶",
+            "applicable_region": "江西省全省",
+            "eligibility_condition": "适用对象为江西省新生儿",
+            "policy_content": "为新生儿免费开展遗传代谢病筛查",
+            "labor_age_range": "0-110",
+        },
+        source_ref_id="SRC_NB",
+    )
+    # 0岁孙子邓安泽：仅提供 age=0（未手工传 newborn=True），必须直接 MATCHED_CONDITIONS，零待核验
+    fam_0yo = {
+        "region": "莲花县",
+        "members": [
+            {"member_ref_id": "P01", "role_name": "邓某（户主）", "age": 58, "labor_capacity": "普通劳动力"},
+            {"member_ref_id": "P02", "role_name": "邓安泽（之孙子）", "age": 0, "labor_capacity": "无劳动力"},
+        ],
+    }
+    res_0 = DeterministicRuleEngine.evaluate_measure(
+        rule_json=nb_rule, approval_state="APPROVED", family_facts=fam_0yo
+    )
+    assert res_0["verdict"] == "TRUE"
+    assert res_0["eligibility_status"] == "MATCHED_CONDITIONS"
+    assert res_0["missing_fields"] == []
+    assert [b["role_name"] for b in res_0["beneficiaries"]] == ["邓安泽（之孙子）"]
+
+    # 1岁幼儿不再适用新生儿筛查
+    fam_1yo = {
+        "region": "莲花县",
+        "members": [{"member_ref_id": "P02", "role_name": "幼儿（之孙子）", "age": 1}],
+    }
+    res_1 = DeterministicRuleEngine.evaluate_measure(
+        rule_json=nb_rule, approval_state="APPROVED", family_facts=fam_1yo
+    )
+    assert res_1["verdict"] == "FALSE"
+
+    # 孕周已明确 -> pregnant 自动为 TRUE
+    preg_rule = {
+        "schema_version": "1.2",
+        "scope": "PERSON",
+        "eligibility": {"all": [{"field": "person.pregnant", "op": "EQ", "value": True}]},
+    }
+    res_preg = DeterministicRuleEngine.evaluate_measure(
+        rule_json=preg_rule,
+        approval_state="APPROVED",
+        family_facts={"members": [{"role_name": "儿媳", "age": 26, "gestational_weeks": 16}]},
+    )
+    assert res_preg["verdict"] == "TRUE" and res_preg["missing_fields"] == []
+
+    # 职工医保已明确 -> resident_medicare 互斥判 FALSE，medicare_enrolled 判 TRUE
+    res_med_rule = {
+        "schema_version": "1.2",
+        "scope": "PERSON",
+        "eligibility": {"all": [{"field": "person.resident_medicare", "op": "EQ", "value": True}]},
+    }
+    res_emp = DeterministicRuleEngine.evaluate_measure(
+        rule_json=res_med_rule,
+        approval_state="APPROVED",
+        family_facts={"members": [{"role_name": "户主", "age": 42, "employee_medicare": True}]},
+    )
+    assert res_emp["verdict"] == "FALSE"
+
+    basic_med_rule = {
+        "schema_version": "1.2",
+        "scope": "PERSON",
+        "eligibility": {"all": [{"field": "person.medicare_enrolled", "op": "EQ", "value": True}]},
+    }
+    res_basic = DeterministicRuleEngine.evaluate_measure(
+        rule_json=basic_med_rule,
+        approval_state="APPROVED",
+        family_facts={"members": [{"role_name": "户主", "age": 42, "resident_medicare": True}]},
+    )
+    assert res_basic["verdict"] == "TRUE"
+
+    # 0岁婴幼儿未标注 is_student 时直接判非在校学生；已注明学段成员直接判在校学生
+    stu_rule = {
+        "schema_version": "1.2",
+        "scope": "PERSON",
+        "eligibility": {"all": [{"field": "person.is_student", "op": "EQ", "value": True}]},
+    }
+    res_infant_stu = DeterministicRuleEngine.evaluate_measure(
+        rule_json=stu_rule,
+        approval_state="APPROVED",
+        family_facts={"members": [{"role_name": "邓安泽（之孙子）", "age": 0}]},
+    )
+    assert res_infant_stu["verdict"] == "FALSE" and res_infant_stu["missing_fields"] == []
+    res_stage_stu = DeterministicRuleEngine.evaluate_measure(
+        rule_json=stu_rule,
+        approval_state="APPROVED",
+        family_facts={"members": [{"role_name": "孙女", "age": 10, "education_stages": ["小学"]}]},
+    )
+    assert res_stage_stu["verdict"] == "TRUE" and res_stage_stu["missing_fields"] == []
+
+    # 已知事实过滤函数：拦截“适用对象为新生儿”，保留具体的“出生已满48小时”
+    assert is_already_known_verification_question(
+        "适用对象为新生儿", fam_0yo, [{"role_name": "邓安泽（之孙子）"}]
+    ) is True
+    assert is_already_known_verification_question(
+        "初筛：出生已满48小时", fam_0yo, [{"role_name": "邓安泽（之孙子）"}]
+    ) is False
+
+
+def test_agri_machinery_rule_sanitization_and_fit_judge_evidence_protection():
+    """农机购置补贴/耕地地力补贴不得被误编译进具体农作物品种，且客观直享政策不被对症模型误压为参考。"""
+    built_mach = AutoRuleBuilder.build_rule_dsl(
+        business_data={
+            "policy_name": "中央农机购置与应用补贴",
+            "target_group": "从事农业生产的农民和农业生产经营组织",
+            "category_1": "产业帮扶",
+            "category_2": "农机购置补贴",
+            "category_3": "农机购置与应用补贴",
+            "applicable_region": "江西省全省",
+            "eligibility_condition": "从事农业生产的农民购置补贴范围内农机具",
+            "policy_content": "定额补贴",
+        },
+        source_ref_id="SRC_MACH",
+    )
+    fields_compiled = [c.get("field") for c in built_mach["eligibility"]["all"]]
+    assert "family.industry_crops" not in fields_compiled
+
+    # 历史已入库的脏规则（category_3 被编译成 family.industry_crops=["农机购置与应用补贴"]）运行时自动净化并通过
+    legacy_dirty_rule = {
+        "schema_version": "1.2",
+        "scope": "FAMILY",
+        "eligibility": {
+            "all": [
+                {"field": "family.region", "op": "REGION_APPLIES", "value": ["莲花县"]},
+                {"field": "family.has_industry_need", "op": "EQ", "value": True},
+                {"field": "family.industry_crops", "op": "IN", "value": ["农机购置与应用补贴"]},
+            ]
+        },
+    }
+    ver_stub = SimpleNamespace(target_groups_text="所有农户", conditions_text="农机购置补贴", content_text="")
+    cleaned_rule = effective_matching_rule(legacy_dirty_rule, "中央农机购置与应用补贴", ver_stub)
+    assert all(c.get("field") != "family.industry_crops" for c in cleaned_rule["eligibility"]["all"])
+    res_mach = DeterministicRuleEngine.evaluate_measure(
+        rule_json=legacy_dirty_rule,
+        approval_state="APPROVED",
+        family_facts={"region": "莲花县", "has_farmland": True, "has_industry_need": True},
+    )
+    assert res_mach["eligibility_status"] == "MATCHED_CONDITIONS"
+
+    # 对症判断：因病家庭同时有耕地/0岁新生儿时，农机购置补贴与新生儿筛查均不得被 MISFIT 压入参考
+    facts_mixed = {
+        "region": "莲花县",
+        "identities": ["监测对象(防止返贫致贫对象)"],
+        "poverty_causes": ["因病"],
+        "has_medical_need": True,
+        "has_farmland": True,
+        "_fam_has_farming": True,
+        "family_resources": {"耕地面积": 3.0},
+        "members": [
+            {"role_name": "邓某（户主）", "age": 55, "labor_capacity": "普通劳动力", "health_tags": ["患有大病"]},
+            {"role_name": "邓安泽（之孙子）", "age": 0, "labor_capacity": "无劳动力"},
+        ],
+    }
+    items = [
+        {
+            "measure_id": "M_MACH",
+            "measure_title": "农机购置补贴标准",
+            "category_primary": "生产生活条件改善",
+            "eligibility_status": "MATCHED_CONDITIONS",
+            "matched_reasons": ["具备农业生产经营条件，符合农机/生产普惠直享范围"],
+            "_rule_verdict": "TRUE",
+        },
+        {
+            "measure_id": "M_NB",
+            "measure_title": "免费新生儿疾病筛查",
+            "category_primary": "健康帮扶",
+            "eligibility_status": "MATCHED_CONDITIONS",
+            "matched_reasons": ["特定受众符合（新生儿）"],
+            "beneficiaries": [{"role_name": "邓安泽（之孙子）"}],
+            "_rule_verdict": "TRUE",
+        },
+        {
+            "measure_id": "M_UNREL",
+            "measure_title": "无关专项测试政策",
+            "category_primary": "社会帮扶",
+            "eligibility_status": "MATCHED_CONDITIONS",
+            "matched_reasons": ["属地符合"],
+            "_rule_verdict": "TRUE",
+        },
+    ]
+    leads: list[dict] = []
+    payload = build_fit_payload(eligibility_facts=facts_mixed, candidates=items)
+    assert payload["household"]["has_farming"] is True
+    assert payload["household"]["members"][1]["newborn"] is True
+
+    stats = apply_fit_verdicts(
+        items_dto=items,
+        policy_leads=leads,
+        judgements={
+            "M_MACH": {"fit": "MISFIT", "reason": "因病致贫", "matched_members": [], "evidence_need": ""},
+            "M_NB": {"fit": "MISFIT", "reason": "非核心困难", "matched_members": [], "evidence_need": ""},
+            "M_UNREL": {"fit": "MISFIT", "reason": "无关联", "matched_members": [], "evidence_need": ""},
+        },
+        eligibility_facts=facts_mixed,
+    )
+    kept_ids = {it["measure_id"] for it in items}
+    assert "M_MACH" in kept_ids
+    assert "M_NB" in kept_ids
+    assert "M_UNREL" not in kept_ids
+    assert stats["misfit_overridden"] == 2
+    assert len(leads) == 1 and leads[0]["measure_id"] == "M_UNREL"
+    assert "参考" not in leads[0]["eligibility_label"]
+    assert leads[0]["eligibility_label"] == "扩展备选（待复核）"
+
+
+def test_farmer_intention_survey_breeding_end_to_end_and_suppresses_planting():
+    """农户意向调查登记表（农户意见：愿意养殖鸡、鸭、鹅家畜）端到端测试：
+    - 正确拆分并解析养殖品种，不污染档案作物；
+    - 精准推荐家禽/家畜养殖辅助政策并纳入正式 items；
+    - 抑制无关农作物种植政策（水稻/蔬菜）；
+    - 普惠农机购置补贴与0岁新生儿筛查直接进入 items（不降为待校核/参考，零假核验）。
+    """
+    raw_input = (
+        "江西省萍乡市莲花县\n"
+        "一、家庭基本情况：\n"
+        "脱贫户，全家3人。邓建国，户主，54岁，普通劳动力，患长期慢性病；"
+        "李梅，配偶，52岁，弱劳动力或半劳动力；邓安泽，之孙子，0岁，无劳动力。\n"
+        "二、家庭收入与资源：\n"
+        "家庭年收入18000元，承包耕地3亩，生产经营性收入2000元，住房安全稳固。\n"
+        "农户意向调查登记表\n"
+        "家庭资源情况：耕地面积：3亩\n"
+        "农户意见：愿意养殖（鸡、鸭、鹅家畜），不愿种植农作物。\n"
+    )
+    archive_part, survey_part = SurveyInterpreter.split_archive_and_survey(raw_input)
+    assert "农户意向调查登记表" in survey_part
+    assert "愿意养殖" not in archive_part
+
+    admitted, _, _ = admit_household_facts([raw_input])
+    assert admitted.get("has_farmland") is True
+    assert not admitted.get("industry_crops")  # 问卷意愿不得污染当前在种作物
+
+    sp = SurveyInterpreter.parse_and_analyze(
+        survey_text=survey_part,
+        household_members=admitted.get("members") or [],
+    )
+    assert sp["has_survey"] is True
+    dirs = sp["directives"]
+    assert dirs["supplement_breeding"] is True
+    assert dirs["supplement_planting"] is False
+    assert dirs["suppress_unrelated_planting"] is True
+    for species in ("鸡", "鸭", "鹅", "家畜"):
+        assert species in dirs["target_breed_subtypes"]
+
+    async def scenario():
+        engine, factory = _make_sqlite_db()
+        sync_db = factory()
+        db = SyncToAsyncSessionAdapter(sync_db)
+        try:
+            db.add(PolicyFile(file_id="PF_T1", name="莲花县政策.xlsx", mime="xlsx", object_key="test/t1.xlsx", size=100, sha256="t1"))
+            db.add(PolicyDocument(document_id="DOC_T1", file_id="PF_T1", title="莲花县帮扶政策汇编", doc_no="莲政发〔2026〕1号"))
+
+            catalog = [
+                # 1. 养殖业：鸡/鸭/鹅/肉禽/蛋禽（应纳入 items 且带未来发展意愿辅助推荐）
+                ("PM_POULTRY_1", "PMV_P1", "PRV_P1", "SRC_P1", "到户产业奖补", "产业帮扶", "养殖业", "肉禽",
+                 "倾斜", "莲花县", "脱贫户、监测对象", "脱贫户发展肉禽（鸡、鸭、鹅）养殖达标予以奖补", "50元/羽",
+                 {"scope": "FAMILY", "eligibility": {"all": [
+                     {"field": "family.region", "op": "REGION_APPLIES", "value": ["莲花县"]},
+                     {"field": "family.identities", "op": "IN", "value": ["脱贫户/脱贫人口", "监测对象(防止返贫致贫对象)"]},
+                     {"field": "family.has_industry_need", "op": "EQ", "value": True},
+                     {"field": "family.industry_crops", "op": "IN", "value": ["肉禽"]},
+                 ]}}),
+                ("PM_POULTRY_2", "PMV_P2", "PRV_P2", "SRC_P2", "家禽养殖奖补", "产业帮扶", "养殖业", "蛋禽（种禽）",
+                 "倾斜", "莲花县", "脱贫户、监测对象", "脱贫户发展蛋禽（土鸡、麻鸭、鹅）养殖予以奖补", "40元/羽",
+                 {"scope": "FAMILY", "eligibility": {"all": [
+                     {"field": "family.region", "op": "REGION_APPLIES", "value": ["莲花县"]},
+                     {"field": "family.identities", "op": "IN", "value": ["脱贫户/脱贫人口", "监测对象(防止返贫致贫对象)"]},
+                     {"field": "family.has_industry_need", "op": "EQ", "value": True},
+                     {"field": "family.industry_crops", "op": "IN", "value": ["蛋禽（种禽）"]},
+                 ]}}),
+                ("PM_LIVESTOCK_3", "PMV_P3", "PRV_P3", "SRC_P3", "畜禽养殖补助", "产业帮扶", "养殖业", "生猪",
+                 "倾斜", "莲花县", "脱贫户、监测对象", "脱贫户发展生猪等家畜养殖予以奖补", "500元/头",
+                 {"scope": "FAMILY", "eligibility": {"all": [
+                     {"field": "family.region", "op": "REGION_APPLIES", "value": ["莲花县"]},
+                     {"field": "family.identities", "op": "IN", "value": ["脱贫户/脱贫人口", "监测对象(防止返贫致贫对象)"]},
+                     {"field": "family.has_industry_need", "op": "EQ", "value": True},
+                     {"field": "family.industry_crops", "op": "IN", "value": ["生猪"]},
+                 ]}}),
+                # 2. 冲突农作物种植政策（农户明确仅愿养殖、不愿种植，必须抑制）
+                ("PM_RICE", "PMV_RICE", "PRV_RICE", "SRC_RICE", "水稻种植奖补", "产业帮扶", "种植业", "水稻",
+                 "倾斜", "莲花县", "脱贫户、监测对象", "脱贫户种植水稻予以奖补", "300元/亩",
+                 {"scope": "FAMILY", "eligibility": {"all": [
+                     {"field": "family.region", "op": "REGION_APPLIES", "value": ["莲花县"]},
+                     {"field": "family.identities", "op": "IN", "value": ["脱贫户/脱贫人口", "监测对象(防止返贫致贫对象)"]},
+                 ]}}),
+                ("PM_VEG", "PMV_VEG", "PRV_VEG", "SRC_VEG", "蔬菜种植奖补", "产业帮扶", "种植业", "蔬菜",
+                 "倾斜", "莲花县", "脱贫户、监测对象", "脱贫户种植蔬菜予以奖补", "400元/亩",
+                 {"scope": "FAMILY", "eligibility": {"all": [
+                     {"field": "family.region", "op": "REGION_APPLIES", "value": ["莲花县"]},
+                     {"field": "family.identities", "op": "IN", "value": ["脱贫户/脱贫人口", "监测对象(防止返贫致贫对象)"]},
+                 ]}}),
+                # 3. 农机购置补贴（仅有属地条件的普惠规则，应直享进入 items 而非降级为待校核/参考）
+                ("PM_MACH", "PMV_MACH", "PRV_MACH", "SRC_MACH", "农机购置补贴标准", "生产生活条件改善", "农机购置补贴", "农机购置补贴",
+                 "普惠", "江西省", "所有农户", "购置补贴范围内农机具按标准补贴", "定额补贴",
+                 {"scope": "FAMILY", "eligibility": {"all": [
+                     {"field": "family.region", "op": "REGION_APPLIES", "value": ["江西省"]},
+                 ]}}),
+                # 4. 免费新生儿疾病筛查（0岁孙子邓安泽直接符合，零待核验）
+                ("PM_NB", "PMV_NB", "PRV_NB", "SRC_NB", "免费新生儿疾病筛查", "健康帮扶", "疾病筛查", "新生儿筛查",
+                 "普惠", "江西省", "新生儿", "适用对象为江西省新生儿", "免费",
+                 {"schema_version": "1.2", "scope": "PERSON", "screening_measure": True, "eligibility": {"all": [
+                     {"field": "family.region", "op": "REGION_APPLIES", "value": ["江西省"]},
+                     {"field": "person.special_tags", "op": "IN", "value": ["新生儿"]},
+                     {"field": "person.newborn", "op": "EQ", "value": True, "label": "适用对象为新生儿"},
+                 ]}}),
+            ]
+
+            for idx, (mid, vid, rid, sid, title, c1, c2, c3, attr, reg, tgt, cond, amt, rule) in enumerate(catalog, start=1):
+                db.add(PolicyMeasure(
+                    measure_id=mid, canonical_name=title, category_1=c1, category_2=c2, category_3=c3, policy_attribute=attr
+                ))
+                db.add(PolicyMeasureVersion(
+                    version_id=vid, measure_id=mid, applicable_regions=[reg], region_text=reg,
+                    target_groups_text=tgt, conditions_text=cond, content_text=cond,
+                    amount_spec={"standard_value": amt, "display_text": amt},
+                    workflow_spec={"implement_department": "莲花县农业农村局"},
+                    status="PUBLISHED",
+                ))
+                db.add(PolicyRuleVersion(
+                    rule_version_id=rid, version_id=vid, rule_json=rule, status="APPROVED", review_note="ok"
+                ))
+                db.add(PolicySourceRef(
+                    source_ref_id=sid, file_id="PF_T1", locator_json={"sheet": "政策", "row_index": idx},
+                    natural_summary=title, business_fields_json={"政策名称": title}, raw_all_fields_json={"政策名称": title},
+                ))
+                db.add(PolicyMeasureSource(version_id=vid, document_id="DOC_T1", source_ref_id=sid))
+            await db.commit()
+
+            search_facts = {**admitted, "survey_profile": sp, "summary_text": "莲花县脱贫户3人，有耕地3亩，0岁孙子"}
+            eval_out = await evaluate_family_recommendations(
+                db,
+                eligibility_facts=admitted,
+                search_facts=search_facts,
+                raw_segment=raw_input,
+                raw_query_text=raw_input,
+                allow_online_rerank=False,
+                use_online_embedding=False,
+                use_clause_verify=False,
+            )
+
+            item_ids = {it["measure_id"] for it in eval_out["items"]}
+            lead_ids = {ld["measure_id"] for ld in eval_out["policy_leads"]}
+            all_ids = item_ids | lead_ids
+
+            # 1) 养殖政策进入正式 items，且带未来发展意愿辅助推荐标签（非“参考”）
+            assert "PM_POULTRY_1" in item_ids
+            assert "PM_POULTRY_2" in item_ids
+            for mid in ("PM_POULTRY_1", "PM_POULTRY_2"):
+                row = next(it for it in eval_out["items"] if it["measure_id"] == mid)
+                assert row["eligibility_status"] == "MATCHED_CONDITIONS"
+                assert row["willingness_assisted"] is True
+                assert row["willingness_tag"] == "未来发展意愿辅助推荐"
+
+            # 2) 农作物种植政策（水稻、蔬菜）必须被抑制，绝不出现在推荐表或线索中
+            assert "PM_RICE" not in all_ids
+            assert "PM_VEG" not in all_ids
+
+            # 3) 农机购置补贴直接进入 items（MATCHED_CONDITIONS），不降为 POLICY_UNVERIFIED/参考
+            assert "PM_MACH" in item_ids
+            mach_row = next(it for it in eval_out["items"] if it["measure_id"] == "PM_MACH")
+            assert mach_row["eligibility_status"] == "MATCHED_CONDITIONS"
+
+            # 4) 0岁孙子邓安泽直接符合新生儿疾病筛查，零待核验
+            assert "PM_NB" in item_ids
+            assert "PM_NB" not in lead_ids
+            nb_row = next(it for it in eval_out["items"] if it["measure_id"] == "PM_NB")
+            assert nb_row["eligibility_status"] == "MATCHED_CONDITIONS"
+            assert nb_row["missing_fields"] == []
+            assert any("邓安泽" in str(b.get("role_name") or "") for b in nb_row["beneficiaries"])
+
+            # 5) 归因文字与推荐表内容完全同步（覆盖全部大类与政策）
+            fg = {
+                "family_ref_id": "F1",
+                "family_display_name": "邓建国户",
+                "household_facts": search_facts,
+                "survey_profile": sp,
+                "items": eval_out["items"],
+                "policy_leads": eval_out["policy_leads"],
+                "pending_questions": eval_out["pending_questions"],
+                "coverage_gaps": eval_out["coverage_gaps"],
+            }
+            det_attr = build_deterministic_attribution(fg)
+            assert "农机购置补贴标准" in det_attr
+            assert "免费新生儿疾病筛查" in det_attr
+            assert "未来发展意愿辅助推荐" in det_attr
+            assert "水稻种植奖补" not in det_attr
+        finally:
+            sync_db.close()
+            engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_attribution_smart_chat_and_table_sync_without_reference_label():
+    """验证归因漏项自动回填、智能对话证据透传真实意向与受益人、离线回复零技术词，且前端推荐表去“参考”字样。"""
+    fg = {
+        "family_ref_id": "F_SYNC_2",
+        "family_display_name": "邓建国户",
+        "extracted_facts_summary": "莲花县脱贫户，3人，0岁孙子，有耕地",
+        "household_facts": {
+            "region": "莲花县",
+            "household_size": 3,
+            "identities": ["脱贫户/脱贫人口"],
+            "members": [
+                {"role_name": "邓建国（户主）", "age": 54, "labor_capacity": "普通劳动力"},
+                {"role_name": "邓安泽（之孙子）", "age": 0, "labor_capacity": "无劳动力"},
+            ],
+        },
+        "survey_profile": {
+            "has_survey": True,
+            "summary_label": "发展意愿：邓建国(务农+养殖鸡/鸭/鹅·6分)，整户6分(中意愿)",
+            "other_willingness": "愿意养殖鸡、鸭、鹅家畜",
+            "directives": {"supplement_breeding": True, "target_breed_subtypes": ["鸡", "鸭", "鹅", "家畜"]},
+        },
+        "items": [
+            {
+                "measure_id": "M1",
+                "measure_title": "到户产业奖补（养殖业·肉禽）",
+                "category_primary": "产业帮扶",
+                "category_path": ["产业帮扶", "养殖业", "肉禽"],
+                "region_text": "莲花县",
+                "amount_display": "50元/羽",
+                "eligibility_status": "MATCHED_CONDITIONS",
+                "willingness_assisted": True,
+                "willingness_tag": "未来发展意愿辅助推荐",
+                "beneficiaries": [{"role_name": "整户"}],
+                "matched_reasons": ["[发展意愿增补] 计划养殖鸡/鸭/鹅"],
+            },
+            {
+                "measure_id": "M2",
+                "measure_title": "家禽养殖奖补（养殖业·蛋禽）",
+                "category_primary": "产业帮扶",
+                "category_path": ["产业帮扶", "养殖业", "蛋禽"],
+                "region_text": "莲花县",
+                "amount_display": "40元/羽",
+                "eligibility_status": "MATCHED_CONDITIONS",
+                "willingness_assisted": True,
+                "willingness_tag": "未来发展意愿辅助推荐",
+                "beneficiaries": [{"role_name": "整户"}],
+                "matched_reasons": ["[发展意愿增补] 计划养殖鸡/鸭/鹅"],
+            },
+            {
+                "measure_id": "M3",
+                "measure_title": "免费新生儿疾病筛查",
+                "category_primary": "健康帮扶",
+                "category_path": ["健康帮扶", "疾病筛查"],
+                "region_text": "江西省",
+                "amount_display": "免费",
+                "eligibility_status": "MATCHED_CONDITIONS",
+                "willingness_assisted": False,
+                "beneficiaries": [{"role_name": "邓安泽（之孙子）"}],
+                "matched_reasons": ["特定受众符合（新生儿）"],
+            },
+        ],
+        "policy_leads": [
+            {
+                "measure_id": "M4",
+                "measure_title": "某项扩展备选政策",
+                "category_primary": "综合保障",
+                "region_text": "莲花县",
+                "eligibility_status": "SEMANTIC_MISFIT",
+                "eligibility_label": "扩展备选（待复核）",
+                "fit_verdict": "MISFIT",
+            }
+        ],
+        "pending_questions": [],
+        "coverage_gaps": [],
+    }
+
+    # 1. 模型归因在【产业帮扶】中漏写了第2条政策，且未提及扩展备选 -> 后置护栏必须自动补齐
+    partial_llm = (
+        "该户为莲花县脱贫户，共3人，综合研判匹配以下产业帮扶、健康帮扶帮扶政策，因人施策如下：\n"
+        "【产业帮扶】\n"
+        "整户：有养殖意向，匹配到户产业奖补（养殖业·肉禽），支持家禽养殖增收（未来发展意愿辅助推荐）。\n"
+        "【健康帮扶】\n"
+        "邓安泽（之孙子）：0岁新生儿，匹配免费新生儿疾病筛查，做好新生儿健康筛查。"
+    )
+    synced = _enforce_labor_attribution_guard(partial_llm, fg["household_facts"], family_group=fg)
+    assert "家禽养殖奖补" in synced
+    assert "【扩展备选与待校核】" in synced
+    assert "某项扩展备选政策" in synced
+
+    # 2. 智能对话证据格式化：必须真实读取 survey_profile 与 beneficiaries.role_name 并同步总项数
+    ev = PolicyAdvisorAgent._format_evidence_for_prompt(
+        overview=None,
+        scope_stats=None,
+        detail_bundle=None,
+        cited_policies=[],
+        family_groups=[fg],
+        max_chars=5000,
+    )
+    assert "意向养殖:鸡、鸭、鹅、家畜" in ev
+    assert "对象:邓安泽（之孙子）" in ev
+    assert "下方推荐表共 4 项" in ev
+    assert "未来意愿辅助 2 项" in ev
+    assert "扩展备选/待校核政策（1项）" in ev
+
+    # 3. 智能对话离线兜底回复：不得使用“命中”，数量与推荐表完全一致
+    offline = PolicyAdvisorAgent._build_offline_grounded_reply(
+        user_text="帮我评估这户",
+        overview=None,
+        detail_bundle=None,
+        cited_policies=[],
+        family_groups=[fg],
+        plan={"asks_overview": False},
+    )
+    assert "命中" not in offline
+    assert "共 **4** 项" in offline
+    assert "未来发展意愿辅助推荐 **2** 项" in offline
+
+    # 4. 智能对话严格家庭锚点必须识别「农户意向调查登记表」与「农户意见：」
+    assert PolicyAdvisorAgent._STRICT_HOUSEHOLD_ANCHOR.search("农户意向调查登记表\n农户意见：愿意养殖鸡鸭鹅")
+
+    # 5. 前端推荐表组件检查：去除不恰当的“参考”/“意愿后置参考”，使用不重叠分项统计
+    table_vue = (ROOT / "frontend" / "src" / "components" / "FamilyRecommendationsTable.vue").read_text(encoding="utf-8")
+    assert "意愿后置参考" not in table_vue
+    assert "· 参考 {{" not in table_vue
+    assert "'MISFIT' ? '参考'" not in table_vue
+    assert "directVerifiedItems" in table_vue
+    assert "reviewLeads" in table_vue
+    assert "扩展备选" in table_vue
+    assert "意向低优先" in table_vue
+
+
+def test_policy_detail_api_and_drawer_expose_policy_classification():
+    """政策详情与原件溯源接口与前端抽屉必须明确落地展示完整多级「政策分类」。"""
+    async def scenario():
+        engine, factory = _make_sqlite_db()
+        sync_db = factory()
+        db = SyncToAsyncSessionAdapter(sync_db)
+        try:
+            db.add(PolicyFile(file_id="PF_DET", name="分类测试.xlsx", mime="xlsx", object_key="test/det.xlsx", size=10, sha256="det"))
+            db.add(PolicyDocument(document_id="DOC_DET", file_id="PF_DET", title="分类测试文件"))
+            db.add(PolicyMeasure(
+                measure_id="PM_CAT_3",
+                canonical_name="家禽养殖奖补",
+                category_1="产业帮扶",
+                category_2="养殖业",
+                category_3="家禽",
+                policy_attribute="倾斜",
+            ))
+            db.add(PolicyMeasureVersion(
+                version_id="PMV_CAT_3",
+                measure_id="PM_CAT_3",
+                applicable_regions=["莲花县"],
+                region_text="莲花县",
+                target_groups_text="脱贫户、监测对象",
+                conditions_text="发展鸡鸭鹅家禽养殖",
+                content_text="按羽补助",
+                amount_spec={"standard_value": "50元/羽", "display_text": "50元/羽"},
+                status="PUBLISHED",
+            ))
+            db.add(PolicyRuleVersion(
+                rule_version_id="PRV_CAT_3",
+                version_id="PMV_CAT_3",
+                rule_json={"scope": "FAMILY", "eligibility": {"all": []}},
+                status="APPROVED",
+            ))
+            db.add(PolicySourceRef(
+                source_ref_id="SRC_CAT_3",
+                file_id="PF_DET",
+                locator_json={"sheet": "Sheet1", "row_index": 2},
+                natural_summary="家禽养殖奖补",
+                business_fields_json={"政策一级分类": "产业帮扶", "政策二级分类": "养殖业", "政策三级分类": "家禽"},
+                raw_all_fields_json={"政策一级分类": "产业帮扶", "政策二级分类": "养殖业", "政策三级分类": "家禽"},
+            ))
+            db.add(PolicyMeasureSource(version_id="PMV_CAT_3", document_id="DOC_DET", source_ref_id="SRC_CAT_3"))
+            await db.commit()
+        finally:
+            sync_db.close()
+
+        async def override_get_db():
+            s = factory()
+            try:
+                yield SyncToAsyncSessionAdapter(s)
+            finally:
+                s.close()
+
+        app.dependency_overrides[get_db] = override_get_db
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                resp = await client.get("/api/v1/policy-measures/PM_CAT_3")
+                assert resp.status_code == 200
+                data = resp.json()
+                assert data["category_path"] == ["产业帮扶", "养殖业", "家禽"]
+                assert data["category_display"] == "产业帮扶 > 养殖业 > 家禽"
+                assert data["policy_attribute"] == "倾斜"
+        finally:
+            app.dependency_overrides.clear()
+            engine.dispose()
+
+    asyncio.run(scenario())
+
+    app_vue = (ROOT / "frontend" / "src" / "App.vue").read_text(encoding="utf-8")
+    assert "<dt>政策分类</dt>" in app_vue
+    assert "formatPolicyCategoryPath(activePolicyDetail)" in app_vue
+    assert "<dt>政策属性</dt>" in app_vue

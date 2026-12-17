@@ -83,9 +83,19 @@ DOMAIN_SYNONYM_GROUPS: list[tuple[set[str], list[str], str]] = [
         "义务教育保障",
     ),
     (
-        {"种", "养", "产业", "稻", "粮", "果", "蜜柚", "油茶", "蔬菜", "牛", "羊", "猪", "鸡", "合作社", "农田", "亩"},
-        ["产业帮扶", "种植", "养殖", "稻谷", "奖补", "以奖代补", "农业"],
+        {"种植", "种地", "稻谷", "水稻", "粮油", "油茶", "蜜柚", "脐橙", "蔬菜", "茶叶", "中药材", "果树", "烟叶", "食用菌"},
+        ["产业帮扶", "种植业", "种植补助", "奖补", "以奖代补"],
         "产业帮扶",
+    ),
+    (
+        {"养殖", "家禽", "家畜", "畜禽", "生猪", "肉牛", "养牛", "养羊", "养猪", "养鸡", "养鸭", "养鹅", "鸡", "鸭", "鹅", "牛", "羊", "猪", "水产", "养鱼", "蜜蜂", "养蜂"},
+        ["产业帮扶", "养殖业", "养殖补助", "奖补", "以奖代补"],
+        "产业帮扶",
+    ),
+    (
+        {"农机", "拖拉机", "收割机", "旋耕机", "微耕机", "耕地", "农田", "合作社"},
+        ["生产生活条件改善", "农机购置补贴", "耕地地力保护补贴", "产业帮扶"],
+        "生产生活条件改善",
     ),
     (
         {"贷款", "信贷", "借钱", "贴息", "资金", "创业资金", "防贫保", "保险"},
@@ -581,12 +591,23 @@ class HybridPolicyRetriever:
             expanded_terms.extend([ident, ident.split("(")[0].split("/")[0]])
 
         survey_profile = family_facts.get("survey_profile")
+        survey_dirs = (survey_profile.get("directives") or {}) if SurveyOptimizer.is_active(survey_profile) else {}
         if SurveyOptimizer.is_active(survey_profile):
             expanded_terms.extend(survey_profile.get("retrieval_keywords") or [])
 
         combined_query = cls.build_query_text(family_facts, raw_query_text)
+        fam_archive_crops = set(qualification_facts.get("industry_crops") or [])
         for trigger_words, expansion_list, cat_name in DOMAIN_SYNONYM_GROUPS:
             if any(tw in combined_query for tw in trigger_words):
+                # 问卷明确仅愿养殖（无种植意向）且档案无实际在种作物时，禁止扩展种植类同义词，避免污染召回池
+                if "种植业" in expansion_list and survey_dirs.get("suppress_unrelated_planting") and not (
+                    fam_archive_crops - {"牛", "猪", "羊", "家禽", "水产", "蜜蜂"}
+                ):
+                    continue
+                if "养殖业" in expansion_list and survey_dirs.get("suppress_unrelated_breeding") and not (
+                    fam_archive_crops & {"牛", "猪", "羊", "家禽", "水产", "蜜蜂"}
+                ):
+                    continue
                 expanded_terms.extend(expansion_list)
                 inferred_categories.add(cat_name)
 

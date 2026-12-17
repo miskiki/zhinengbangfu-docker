@@ -18,6 +18,7 @@ from typing import Any, Optional
 
 from app.config import settings
 from app.domain.matching.llm_cache import TTLCache
+from app.domain.matching.policy_conditions import is_already_known_verification_question
 from app.infrastructure.models.scheduler import ModelScheduler
 
 logger = logging.getLogger(__name__)
@@ -25,7 +26,7 @@ logger = logging.getLogger(__name__)
 FIT_VALUES: tuple[str, ...] = ("FIT", "PARTIAL", "MISFIT")
 
 # 提示词语义版本：提示词或判定口径调整时必须 +1，使旧缓存自动失效
-FIT_PROMPT_VERSION = 7
+FIT_PROMPT_VERSION = 8
 
 # 对症判断结果缓存：同一户（事实指纹相同）+ 同一批候选政策可直接复用，
 # 避免用户反复重算/补充信息后再次全量调用模型。容量与 TTL 见 TTLCache 说明。
@@ -101,12 +102,12 @@ def _cache_put(key: str, value: dict[str, dict[str, Any]]) -> None:
     _FIT_CACHE.put(key, value)
 
 
-FIT_JUDGE_SYSTEM_PROMPT = """你是江西省基层帮扶政策对症研判助手。结合户情、成员详情、辅助数据与未来发展意愿，对编号 1..N 的每条候选政策判档：
-- F(FIT)：直接缓解核心困难/致贫原因且对象吻合（患大病/慢病/住院时的医保/医疗救助/大病保险/资助参保/先诊疗后付费/一站式结算均判 F）；或标「意愿辅助」且契合未来意愿且户内有劳动力。
-- P(PARTIAL)：有一定关联、覆盖次要需求或个别业务条件待核实。
-- M(MISFIT)：与困难及意愿均无实质关联；或受众/医保险种/学段/产业明显不符。
-规则：逐号输出不得漏号；困难户默认已认定监测对象，勿因身份或金额小判 M；有劳动力户的「意愿辅助」勿因因病/残/学判 M；理由≤8字；只输出单行紧凑JSON（无换行无代码块，仅待核验缺具体业务条件时加第3项核实问题）：
-{"j":{"1":["F","大病医疗减负"],"2":["P","次要保障"],"3":["M","与户情无关"]}}"""
+FIT_JUDGE_SYSTEM_PROMPT = """你是江西省基层帮扶政策对症研判助手。结合户情、成员详情、耕地/产业资源、辅助数据与未来发展意愿，对编号 1..N 的每条候选政策判档：
+- F(FIT)：直接缓解核心困难/致贫原因且对象吻合（患大病/慢病/住院时的医保/医疗救助/大病保险/资助参保/先诊疗后付费/一站式结算均判 F）；规则已核验符合的客观直享政策（具备耕地/务农的农机购置补贴与耕地地力保护补贴、0岁新生儿筛查、在校生学段资助、高龄/残疾/低保/特困/防贫保等）判 F 或 P；标「意愿辅助」且契合农户意向且户内有劳动力判 F。
+- P(PARTIAL)：有一定关联、覆盖次要需求、具备普惠/直享基础条件或个别业务条件待核实。
+- M(MISFIT)：与家庭客观事实、困难及农户意向均无实质关联；或受众/医保险种/学段/种养方向明显冲突（例如农户明确仅愿养殖、档案无在种作物却推荐农作物种植政策）。
+规则：逐号输出不得漏号；困难户默认已认定监测对象，勿因身份或金额小或主要致困原因属其他类别而对直享政策判 M；有劳动力户的「意愿辅助」勿因因病/残/学判 M；evidence_need 严禁重复追问已知事实（如0岁新生儿/已知学段/医保/属地）；理由≤8字；只输出单行紧凑JSON（无换行无代码块，仅待核验缺具体业务条件时加第3项核实问题）：
+{"j":{"1":["F","大病医疗减负"],"2":["P","农机普惠直享"],"3":["M","与户情意向不符"]}}"""
 
 
 def _household_summary(eligibility_facts: dict[str, Any]) -> dict[str, Any]:
@@ -123,6 +124,14 @@ def _household_summary(eligibility_facts: dict[str, Any]) -> dict[str, Any]:
         }
         if m.get("age") is not None:
             entry["age"] = m["age"]
+            if m["age"] == 0:
+                entry["newborn"] = True
+        if m.get("newborn") is True:
+            entry["newborn"] = True
+        if m.get("pregnant") is True or m.get("gestational_weeks") is not None:
+            entry["pregnant"] = True
+        if m.get("special_tags"):
+            entry["special_tags"] = list(m["special_tags"])
         if h_parts:
             entry["health"] = "/".join(h_parts)
         if m.get("labor_capacity"):
@@ -168,6 +177,19 @@ def _household_summary(eligibility_facts: dict[str, Any]) -> dict[str, Any]:
         out["has_housing_need"] = True
     if eligibility_facts.get("has_water_need") is True:
         out["has_water_need"] = True
+    if eligibility_facts.get("has_disaster_need") is True:
+        out["has_disaster_need"] = True
+    if eligibility_facts.get("has_industry_need") is True or eligibility_facts.get("_fam_has_farming") is True:
+        out["has_farming"] = True
+    if eligibility_facts.get("industry_crops"):
+        out["industry_crops"] = list(eligibility_facts["industry_crops"])
+    fam_res = eligibility_facts.get("family_resources") or (
+        (eligibility_facts.get("survey_profile") or {}).get("family_resources")
+        if isinstance(eligibility_facts.get("survey_profile"), dict)
+        else None
+    )
+    if isinstance(fam_res, dict) and fam_res:
+        out["family_resources"] = {k: v for k, v in fam_res.items() if v}
     aux_ins = [str(x) for x in (eligibility_facts.get("auxiliary_insights") or []) if str(x).strip()]
     if aux_ins:
         out["auxiliary_insights"] = aux_ins[:6]
@@ -265,6 +287,14 @@ def _format_compact_fit_user_prompt(payload: dict[str, Any]) -> tuple[str, dict[
         hh_bits.append("住房需求")
     if hh.get("has_water_need"):
         hh_bits.append("饮水需求")
+    if hh.get("has_disaster_need"):
+        hh_bits.append("因灾受损")
+    if hh.get("has_farming"):
+        crop_txt = "/".join(str(x) for x in (hh.get("industry_crops") or [])[:4])
+        hh_bits.append(f"务农({crop_txt})" if crop_txt else "务农/有耕地")
+    if isinstance(hh.get("family_resources"), dict) and hh["family_resources"]:
+        res_txt = "/".join(f"{k}{v}" for k, v in list(hh["family_resources"].items())[:3])
+        hh_bits.append(f"资源:{res_txt}")
     if hh.get("portrait"):
         hh_bits.append("画像:" + str(hh["portrait"])[:45])
 
@@ -275,6 +305,10 @@ def _format_compact_fit_user_prompt(payload: dict[str, Any]) -> tuple[str, dict[
         bits = [str(m.get("role") or "成员")]
         if m.get("age") is not None:
             bits.append(f"{m['age']}岁")
+        if m.get("newborn"):
+            bits.append("新生儿")
+        if m.get("pregnant"):
+            bits.append("妊娠期")
         if m.get("health"):
             bits.append(str(m["health"])[:18])
         if m.get("labor"):
@@ -471,13 +505,26 @@ def _clean_evidence_need(need: str) -> str:
     return cleaned
 
 
-# 有确凿家庭事实支撑的大类：模型若仍判 MISFIT，只作“存疑”，不降级成待核验线索，
-# 避免“家里明明有人患大病住院，却提示先诊疗后付费需要核实”这类误导。
-_EVIDENCE_GUARDED_CATEGORIES = {"健康帮扶", "公益岗位帮扶", "就业帮扶"}
+# 有确凿家庭事实支撑的大类：模型若仍判 MISFIT，按部分对症保留，不降级成“参考/备选”线索，
+# 避免把规则已核验符合的客观直享政策（农机购置补贴、耕地地力补贴、新生儿筛查、在校资助、低保/养老等）误压到参考。
+_EVIDENCE_GUARDED_CATEGORIES = {
+    "健康帮扶",
+    "公益岗位帮扶",
+    "就业帮扶",
+    "生产生活条件改善",
+    "产业帮扶",
+    "义务教育保障",
+    "其他教育帮扶",
+    "综合保障",
+    "住房安全保障",
+    "饮水安全保障",
+    "因灾救助",
+    "金融帮扶",
+}
 
 
 def _household_has_medical_evidence(facts: Optional[dict[str, Any]]) -> bool:
-    """判断家庭是否有确凿的就医事实（医疗需求标记、大病/慢性病标签）。"""
+    """判断家庭是否有确凿的就医或特定人群健康筛查事实（医疗需求、大病/慢性病、新生儿/孕产妇）。"""
     if not facts:
         return False
     if facts.get("has_medical_need") is True:
@@ -488,7 +535,7 @@ def _household_has_medical_evidence(facts: Optional[dict[str, Any]]) -> bool:
 
 
 def _household_has_employment_need(facts: Optional[dict[str, Any]]) -> bool:
-    """判断家庭是否确有就业帮扶需求：存在未就业、弱/半劳动力或就业不稳定成员。"""
+    """判断家庭是否确有就业帮扶需求：存在未就业、弱/半劳动力、就业不稳定或明确务工/考证成员。"""
     if not facts:
         return False
     for m in facts.get("members") or []:
@@ -499,16 +546,126 @@ def _household_has_employment_need(facts: Optional[dict[str, Any]]) -> bool:
             return True
         if str(m.get("employment_stability") or "").upper() == "UNSTABLE":
             return True
+        if m.get("confirmed_out_of_province_work") is True or m.get("work_location"):
+            return True
+        if m.get("first_skill_assessment") is True or m.get("skill_assessment_certificate") is True:
+            return True
+    return False
+
+
+def _household_has_farming_evidence(facts: Optional[dict[str, Any]]) -> bool:
+    """判断家庭是否有务农、耕地/林地/水面资源或农业生产经营事实。"""
+    if not facts:
+        return False
+    if facts.get("_fam_has_farming") is True or facts.get("has_industry_need") is True or facts.get("has_farmland") is True:
+        return True
+    if facts.get("industry_crops"):
+        return True
+    try:
+        if float(facts.get("business_income") or 0) > 0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    for res in (
+        facts.get("family_resources"),
+        (facts.get("survey_profile") or {}).get("family_resources")
+        if isinstance(facts.get("survey_profile"), dict)
+        else None,
+    ):
+        if isinstance(res, dict) and any(
+            any(k in str(rk) for k in ("耕地", "林地", "林果", "牧草", "水面", "水田", "旱地"))
+            and (float(rv) > 0 if isinstance(rv, (int, float)) else False)
+            for rk, rv in res.items()
+        ):
+            return True
+    return False
+
+
+def _has_evidence_for_item(item: dict[str, Any], facts: Optional[dict[str, Any]]) -> bool:
+    """按政策大类与具体条目核验依据，判断家庭是否有确凿事实支撑规则已符合的政策不被模型误杀为 MISFIT。"""
+    if not facts:
+        return False
+    category = str(item.get("category_primary") or "")
+    title = str(item.get("measure_title") or "")
+    reasons_blob = " ".join(str(r) for r in (item.get("matched_reasons") or []))
+    members = facts.get("members") or []
+
+    # 特定窄受众或明确直享条款通过规则引擎命中时（如0岁新生儿筛查、孕产妇、重度残疾、孤儿等）直接保护
+    if "特定受众符合" in reasons_blob or "普惠直享" in reasons_blob or "符合新生儿" in reasons_blob:
+        return True
+
+    if category == "健康帮扶":
+        if _household_has_medical_evidence(facts):
+            return True
+        if "新生儿" in title and any(
+            (m.get("age") is not None and m["age"] == 0)
+            or m.get("newborn") is True
+            or m.get("birth_age_hours") is not None
+            for m in members
+        ):
+            return True
+        if any(k in title for k in ("孕妇", "产前", "孕产妇")) and any(
+            m.get("pregnant") is True or m.get("gestational_weeks") is not None for m in members
+        ):
+            return True
+        return False
+
+    if category in ("公益岗位帮扶", "就业帮扶"):
+        return _household_has_employment_need(facts)
+
+    if category == "生产生活条件改善":
+        return _household_has_farming_evidence(facts)
+
+    if category == "产业帮扶":
+        from app.domain.matching.aid_rules import is_whole_household_no_labor
+
+        if is_whole_household_no_labor(facts):
+            return False
+        if item.get("_survey_demoted"):
+            return False
+        return _household_has_farming_evidence(facts)
+
+    if category in ("义务教育保障", "其他教育帮扶"):
+        return any(m.get("is_student") is True or bool(m.get("education_stages")) for m in members)
+
+    if category == "综合保障":
+        has_ids = bool(facts.get("identities"))
+        has_elder_or_dis = any(
+            (m.get("age") is not None and m["age"] >= 60)
+            or m.get("disability_certified") is True
+            or bool(m.get("disability_level"))
+            or "残疾" in " ".join(m.get("health_tags") or [])
+            for m in members
+        )
+        return has_ids or has_elder_or_dis or ("身份符合" in reasons_blob) or ("养老" in reasons_blob)
+
+    if category == "住房安全保障":
+        return facts.get("has_housing_need") is True or facts.get("housing_hazard_grade") in ("C", "D")
+
+    if category == "饮水安全保障":
+        return facts.get("has_water_need") is True
+
+    if category == "因灾救助":
+        return (
+            facts.get("has_disaster_need") is True
+            or facts.get("disaster_housing_damage") is True
+            or any("灾" in str(c) for c in (facts.get("poverty_causes") or []))
+        )
+
+    if category == "金融帮扶":
+        if "防贫保" in title and (bool(facts.get("identities")) or bool(facts.get("poverty_causes"))):
+            return True
+        survey_dirs = ((facts.get("survey_profile") or {}).get("directives") or {}) if isinstance(facts.get("survey_profile"), dict) else {}
+        if survey_dirs.get("prefer_micro_loan"):
+            return True
+        return False
+
     return False
 
 
 def _has_evidence_for_category(category: str, facts: Optional[dict[str, Any]]) -> bool:
-    """按政策大类判断家庭是否有确凿事实，支撑“规则已符合则不应降级成待核验”。"""
-    if category == "健康帮扶":
-        return _household_has_medical_evidence(facts)
-    if category in ("公益岗位帮扶", "就业帮扶"):
-        return _household_has_employment_need(facts)
-    return False
+    """兼容旧调用入口：按政策大类判断家庭是否有确凿事实支撑。"""
+    return _has_evidence_for_item({"category_primary": category}, facts)
 
 
 def apply_fit_verdicts(
@@ -561,11 +718,12 @@ def apply_fit_verdicts(
             fit == "MISFIT"
             and item.get("_rule_verdict") == "TRUE"
             and str(item.get("category_primary") or "") in _EVIDENCE_GUARDED_CATEGORIES
-            and _has_evidence_for_category(str(item.get("category_primary") or ""), eligibility_facts)
+            and _has_evidence_for_item(item, eligibility_facts)
         ):
-            # 规则已确认符合，且家庭确有对应事实：模型“无后续需求”的判断不足以推翻，降为部分对症
+            # 规则已确认符合，且家庭确有对应客观事实（如耕地/务农直享、新生儿、在读、医疗/低保等）：
+            # 模型仅因主致困原因属其他类别而判 MISFIT 时不误压到参考，按部分对症保留在正式推荐表
             fit = "PARTIAL"
-            item["fit_note"] = "语义判定存疑（家庭已有对应事实），按部分对症保留"
+            item["fit_note"] = "规则与客观事实已符合（语义判定存疑，按部分对症保留）"
             stats["misfit_overridden"] += 1
         if fit == "FIT":
             stats["fit_count"] += 1
@@ -574,11 +732,11 @@ def apply_fit_verdicts(
         elif fit == "MISFIT":
             stats["misfit_count"] += 1
         if fit == "MISFIT":
-            # 降级为参考线索：复制一份并标注，原 item 不再保留在正式推荐。
-            # 注意：这里的问题是“模型认为不对症”，不是“缺信息”，因此不能显示为待核验。
+            # 降级为扩展备选线索：复制一份并标注，原 item 不再保留在正式推荐。
+            # 注意：这里的问题是“模型认为不对症”，不是“缺信息”，因此不能显示为待核验，也不使用含糊的“参考”字样。
             demoted = {**item}
             demoted["eligibility_status"] = "SEMANTIC_MISFIT"
-            demoted["eligibility_label"] = "仅供参考（语义判定不对症）"
+            demoted["eligibility_label"] = "扩展备选（待复核）"
             demoted["fit_note"] = "语义判定可能不对症，建议人工复核"
             demoted["semantic_reason"] = judgement.get("reason") or ""
             demoted["_fit"] = "MISFIT"
@@ -616,7 +774,7 @@ def apply_fit_verdicts(
             lead["fit_note"] = "语义判定可能不对症，建议人工复核"
         elif fit == "FIT":
             need = _clean_evidence_need(judgement.get("evidence_need") or "")
-            if need:
+            if need and not is_already_known_verification_question(need, eligibility_facts, lead.get("beneficiaries")):
                 mf = list(lead.get("missing_fields") or [])
                 if need not in mf:
                     mf.append(need)

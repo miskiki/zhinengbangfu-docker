@@ -6,6 +6,10 @@
 from typing import Any
 
 from app.domain.matching.policy_conditions import evaluate_policy_fact
+from app.domain.matching.policy_taxonomy import (
+    crops_semantically_match,
+    is_non_crop_industry_placeholder,
+)
 from app.domain.matching.poverty_causes import normalize_poverty_cause_list
 from app.domain.matching.recommendations import DEFAULT_AID_IDENTITIES
 from app.domain.matching.regions import is_town_scope, region_verdict, unresolvable_scopes
@@ -449,6 +453,8 @@ class DeterministicRuleEngine:
                 else family_facts.get("labor_capacity")
             )
             allowed = expected if isinstance(expected, list) else [str(expected)]
+            if not labor and member is not None and member.get("employment_status") == "NO_LABOR":
+                labor = "丧失劳动力,无劳动力"
             if not labor:
                 if member is not None and (
                     member.get("is_student") is True
@@ -476,7 +482,7 @@ class DeterministicRuleEngine:
                 all_tags.add("孤儿/事实无人抚养")
             if "高校毕业生" in fam_ids:
                 all_tags.add("高校毕业生")
-            if (mem_age is not None and mem_age <= 1) or member.get("newborn") is True or member.get("birth_age_hours") is not None:
+            if (mem_age is not None and mem_age == 0) or member.get("newborn") is True or member.get("birth_age_hours") is not None:
                 all_tags.add("新生儿")
             if member.get("pregnant") is True or member.get("gestational_weeks") is not None:
                 all_tags.add("孕产妇/备孕")
@@ -559,6 +565,12 @@ class DeterministicRuleEngine:
                 if member is not None
                 else family_facts.get("has_student")
             )
+            if val is None and member is not None:
+                if member.get("education_stages"):
+                    val = True
+                elif member.get("age") is not None and member["age"] < 3:
+                    # 0-2岁婴幼儿不可能在校就读，直接认定为非在校学生
+                    val = False
             if op in ("NOT_EQ", "NEQ") and expected is True:
                 if val is True:
                     return "FALSE", "", ""
@@ -579,6 +591,13 @@ class DeterministicRuleEngine:
             if member is not None:
                 stages = list(member.get("education_stages") or [])
                 if member.get("is_student") is False:
+                    return "FALSE", "", ""
+                if (
+                    not stages
+                    and member.get("is_student") is None
+                    and member.get("age") is not None
+                    and (member["age"] < 3 or member["age"] >= 30)
+                ):
                     return "FALSE", "", ""
             else:
                 stages = list(family_facts.get("education_stages") or [])
@@ -620,9 +639,20 @@ class DeterministicRuleEngine:
 
         if field == "family.industry_crops":
             allowed = expected if isinstance(expected, list) else [str(expected)]
+            # 历史导入规则可能把“农机购置与应用补贴/承包耕地/农业机械”等非具体品种的二级/三级分类写入 industry_crops；
+            # 此类农机/耕地类条目只要家庭具备务农/耕地/产业发展事实即可通过，不再要求字面品种相等。
+            if allowed and all(is_non_crop_industry_placeholder(str(a)) for a in allowed):
+                if (
+                    family_facts.get("has_industry_need")
+                    or family_facts.get("industry_crops")
+                    or family_facts.get("has_farmland")
+                    or any(k in (family_facts.get("family_resources") or {}) for k in ("耕地", "林地", "水田", "旱地", "水面"))
+                ):
+                    return "TRUE", "具备农业生产经营或耕地/种养基础条件", ""
+                return "FALSE", "", ""
             fam_crops = list(family_facts.get("industry_crops") or [])
             if fam_crops:
-                hit = [c for c in fam_crops if c in allowed]
+                hit = crops_semantically_match(fam_crops, allowed)
                 if hit:
                     return "TRUE", f"种养品种匹配（{hit[0]}）", ""
                 return "FALSE", "", ""

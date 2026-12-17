@@ -1462,11 +1462,11 @@
           <div class="drawer-chips">
             <template
               v-if="
-                (activePolicyDetail.match_context?.category_path || activePolicyDetail.dimension_tags?.category_path || []).length
+                (activePolicyDetail.category_path || activePolicyDetail.match_context?.category_path || activePolicyDetail.dimension_tags?.category_path || []).length
               "
             >
               <span
-                v-for="(lvl, lIdx) in (activePolicyDetail.match_context?.category_path || activePolicyDetail.dimension_tags?.category_path)"
+                v-for="(lvl, lIdx) in (activePolicyDetail.category_path || activePolicyDetail.match_context?.category_path || activePolicyDetail.dimension_tags?.category_path)"
                 :key="lIdx"
                 class="pill"
                 :class="lIdx === 0 ? '' : 'gray'"
@@ -1512,13 +1512,14 @@
             </span>
             <span
               v-if="
+                activePolicyDetail.match_context?.willingness_assisted ||
                 (activePolicyDetail.match_context?.matched_reasons || []).some((r: string) =>
-                  r.includes('[发展意愿增补]'),
+                  r.includes('[发展意愿增补]') || r.includes('[未来发展意愿辅助]'),
                 )
               "
               class="pill survey-boost"
             >
-              发展意愿增补
+              {{ activePolicyDetail.match_context?.willingness_tag || '发展意愿增补' }}
             </span>
           </div>
 
@@ -1571,8 +1572,12 @@
             </div>
           </section>
 
-          <!-- 2. 核心政策要素（精简去重） -->
+          <!-- 2. 核心政策要素（精简去重，明确落地政策分类与属性） -->
           <dl class="drawer-data" style="margin-top: 16px">
+            <dt>政策分类</dt>
+            <dd>{{ formatPolicyCategoryPath(activePolicyDetail) }}</dd>
+            <dt>政策属性</dt>
+            <dd>{{ activePolicyDetail.policy_attribute || '未标注' }}</dd>
             <dt>适用范围</dt>
             <dd>{{ activePolicyDetail.region_text }}（{{ activePolicyDetail.year || '2026' }}年）</dd>
             <dt>补贴标准</dt>
@@ -3100,6 +3105,28 @@ async function scrollToBottom(mode: 'recommend' | 'agent' = 'recommend') {
 }
 
 // 右侧政策详情抽屉
+function formatPolicyCategoryPath(detail: Record<string, any> | null | undefined): string {
+  if (!detail) return '待补分类'
+  if (typeof detail.category_display === 'string' && detail.category_display.trim()) {
+    return detail.category_display.trim()
+  }
+  const rawLevels: unknown[] =
+    (Array.isArray(detail.category_path) && detail.category_path.length
+      ? detail.category_path
+      : Array.isArray(detail.match_context?.category_path) && detail.match_context.category_path.length
+      ? detail.match_context.category_path
+      : Array.isArray(detail.dimension_tags?.category_path) && detail.dimension_tags.category_path.length
+      ? detail.dimension_tags.category_path
+      : [detail.category_1, detail.category_2, detail.category_3])
+  const cleaned: string[] = []
+  for (const lvl of rawLevels) {
+    const s = String(lvl || '').trim()
+    if (!s || ['无', 'None', 'null', '-'].includes(s)) continue
+    if (!cleaned.includes(s)) cleaned.push(s)
+  }
+  return cleaned.length ? cleaned.join(' > ') : '待补分类'
+}
+
 function formatDimensionConstraints(tags: Record<string, any> | undefined): string {
   if (!tags) return '无特殊限制'
   const items: string[] = []

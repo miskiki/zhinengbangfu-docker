@@ -146,6 +146,72 @@ def is_non_employee_insurance_member(member: dict | None, family_facts: dict | N
     return False
 
 
+def is_already_known_verification_question(
+    question: str,
+    eligibility_facts: dict | None,
+    beneficiaries: list[dict] | None = None,
+) -> bool:
+    """判断一条待核验提示是否在家庭/成员已知客观事实中已被明确证实，避免产生虚假待核验。"""
+    q = (question or "").strip()
+    if not q or not eligibility_facts:
+        return False
+    members = eligibility_facts.get("members") or []
+    ben_roles = {
+        str(b.get("role_name") or "").strip()
+        for b in (beneficiaries or [])
+        if str(b.get("role_name") or "").strip() not in ("", "整户", "全家", "家庭")
+    }
+    target_members = [m for m in members if str(m.get("role_name") or "").strip() in ben_roles] if ben_roles else list(members)
+    if not target_members:
+        target_members = list(members)
+
+    # 1. 新生儿身份：0 岁 / 已有出生小时数 / 已有新生儿标签时，不得再追问“是否为新生儿”（但具体的48小时/42天/初筛结果除外）
+    if "新生儿" in q and not re.search(r"48小时|42天|初筛|复筛|漏筛|出院|采血|听力", q):
+        if any(
+            (m.get("age") is not None and m["age"] == 0)
+            or m.get("newborn") is True
+            or m.get("birth_age_hours") is not None
+            or "新生儿" in (m.get("special_tags") or [])
+            for m in target_members
+        ):
+            return True
+
+    # 2. 妊娠状态：已明确记载孕周或妊娠事实，不得再仅追问“是否孕妇/妊娠”（孕周范围或地贫检测除外）
+    if re.search(r"是否(?:孕妇|怀孕|处于妊娠|妊娠期)", q) and not re.search(r"孕周|地贫|地中海|检测|筛查", q):
+        if any(m.get("pregnant") is True or m.get("gestational_weeks") is not None for m in target_members):
+            return True
+
+    # 3. 医保险种：已在目标成员上明确记载居民医保/职工医保/基本医保时，不得重复追问
+    if re.search(r"(?:是否|核实).{0,6}(?:参加|参保).{0,6}居民.{0,4}医保|居民基本医疗保险", q):
+        if target_members and all(m.get("resident_medicare") is not None for m in target_members):
+            return True
+    if re.search(r"(?:是否|核实).{0,6}(?:参加|参保).{0,6}职工.{0,4}医保|职工基本医疗保险", q):
+        if target_members and all(m.get("employee_medicare") is not None for m in target_members):
+            return True
+    if re.search(r"(?:是否|核实).{0,6}(?:参加|参保).{0,4}基本医保", q) and "职工" not in q and "居民" not in q:
+        if target_members and all(m.get("medicare_enrolled") is not None for m in target_members):
+            return True
+
+    # 4. 在校与学段：已明确在读及学段时，不得仅追问“是否在校/就读学段”（寄宿/资助档次等除外）
+    if re.search(r"(?:是否|核实).{0,4}(?:在校|在读)|具体就读学段", q) and not re.search(r"寄宿|走读|学籍|档次|学费|资助", q):
+        if target_members and all(
+            m.get("is_student") is False or (m.get("is_student") is True and bool(m.get("education_stages")))
+            for m in target_members
+        ):
+            return True
+
+    # 5. 年龄门槛：所有目标成员均已有明确年龄时，不得仅追问“年龄是否符合/是否年满X岁”
+    if re.search(r"(?:是否|核实).{0,4}(?:年满\d+周?岁|年龄是否|具体年龄)", q):
+        if target_members and all(m.get("age") is not None for m in target_members):
+            return True
+
+    # 6. 属地：家庭属地已明确，不得再仅追问“家庭所在属地/区县”
+    if re.search(r"(?:是否|核实).{0,4}(?:属地|所在县|所在区|所属地区)", q) and eligibility_facts.get("region"):
+        return True
+
+    return False
+
+
 def evaluate_policy_fact(condition, family_facts, member):
     """按条件字段取值并判定 TRUE/FALSE/UNKNOWN，返回 (判定结果, 命中说明, 缺失问题)。
 
@@ -203,20 +269,49 @@ def evaluate_policy_fact(condition, family_facts, member):
     if key in MEDICARE_SCHEMES and facts.get("medicare_enrolled") is False:
         value = False
     if value is None and scope == "person":
-        if key == "employee_medicare" and (
+        if key == "medicare_enrolled" and (
+            facts.get("resident_medicare") is True
+            or facts.get("employee_medicare") is True
+        ):
+            value = True
+        elif key == "resident_medicare" and facts.get("employee_medicare") is True:
+            # 制度互斥：已参加城镇职工基本医保者不得同时参加城乡居民基本医保
+            value = False
+        elif key == "employee_medicare" and (
             facts.get("resident_medicare") is True
             or is_non_employee_insurance_member(facts, family_facts)
         ):
             value = False
         elif key == "employee_pension_enrolled" and is_non_employee_insurance_member(facts, family_facts):
             value = False
+        elif key == "newborn" and (
+            (facts.get("age") is not None and facts["age"] == 0)
+            or facts.get("birth_age_hours") is not None
+            or "新生儿" in (facts.get("special_tags") or [])
+        ):
+            # 成员档案明确记载 0 岁或出生小时数/新生儿标签时，直接认定为新生儿，
+            # 不再生成“需核验适用对象为新生儿”的虚假待核验
+            value = True
+        elif key == "pregnant" and facts.get("gestational_weeks") is not None:
+            # 档案已明确记载孕周，直接认定处于妊娠期
+            value = True
+        elif key == "boarding" and (facts.get("boarding_fee") or 0) > 0:
+            # 档案明确记载发生校内住宿费支出，直接认定为寄宿生
+            value = True
     if value is None and key in ("newborn", "birth_age_hours", "hearing_screen_result") and (
-        (facts.get("age") or 0) >= 1
+        (facts.get("age") is not None and facts["age"] >= 1)
         or facts.get("is_student") is True
         or facts.get("currently_unemployed") is not None
     ):
         return "FALSE", "", ""
-    if value is None and key == "boarding" and facts.get("is_student") is False:
+    if value is None and key == "boarding" and (
+        facts.get("is_student") is False
+        or (
+            facts.get("is_student") is None
+            and facts.get("age") is not None
+            and (facts["age"] < 3 or facts["age"] >= 30)
+        )
+    ):
         return "FALSE", "", ""
     if value is None and key in ("pregnant", "gestational_weeks", "thalassemia_tested"):
         role = facts.get("base_role") or facts.get("role_name") or ""
@@ -233,6 +328,7 @@ def evaluate_policy_fact(condition, family_facts, member):
         or facts.get("is_student") is True
         or facts.get("home_activity") is True
         or facts.get("labor_capacity") == "丧失劳动力,无劳动力"
+        or (facts.get("age") is not None and (facts["age"] < 16 or facts["age"] >= 70))
     ):
         return "FALSE", "", ""
     if value is None and key == "housing_hazard_grade" and (
@@ -261,8 +357,15 @@ def evaluate_policy_fact(condition, family_facts, member):
         # 行为/经历类事实缺记载时判“未发生”，避免生成无法消除的虚假待核验
         if key in _BEHAVIOR_FACTS_ABSENT_IS_FALSE:
             return "FALSE", "", ""
-        # 在校/毕业类：已明确不是在校生，则不可能是职业院校在校生或应届离校生
-        if key in ("vocational_student", "months_since_graduation") and facts.get("is_student") is False:
+        # 在校/毕业类：已明确不是在校生或年龄明显不在学龄/离校范围，则直接判不成立
+        if key in ("vocational_student", "months_since_graduation") and (
+            facts.get("is_student") is False
+            or (
+                facts.get("is_student") is None
+                and facts.get("age") is not None
+                and (facts["age"] < 14 or facts["age"] >= 45)
+            )
+        ):
             return "FALSE", "", ""
         if key == "out_of_province_work_months":
             req_min = condition.get("min", 3)

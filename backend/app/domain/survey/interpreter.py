@@ -23,14 +23,16 @@ PLANT_SUBTYPE_SYNONYMS: dict[str, list[str]] = {
 }
 
 BREED_SUBTYPE_SYNONYMS: dict[str, list[str]] = {
-    "生猪": ["生猪", "猪", "能繁母猪", "仔猪", "肉猪", "黑猪"],
-    "肉牛": ["肉牛", "牛", "母牛", "黄牛", "水牛", "犊牛"],
+    "生猪": ["生猪", "猪", "能繁母猪", "仔猪", "肉猪", "黑猪", "肥猪", "肥猪养殖"],
+    "肉牛": ["肉牛", "牛", "母牛", "黄牛", "水牛", "犊牛", "肉牛养殖"],
     "羊": ["羊", "山羊", "湖羊", "肉羊", "黑山羊"],
-    "鸡": ["鸡", "家禽", "泰和乌鸡", "乌鸡", "土鸡", "肉鸡", "蛋鸡"],
-    "鸭": ["鸭", "蛋鸭", "肉鸭", "家禽"],
-    "鹅": ["鹅", "肉鹅", "家禽"],
-    "水产养殖": ["水产养殖", "内陆水产养殖", "水产", "养鱼", "鱼", "虾", "小龙虾", "泥鳅", "牛蛙", "甲鱼"],
-    "蜜蜂": ["蜜蜂", "蜂蜜", "养蜂", "中蜂", "蜂"],
+    "鸡": ["鸡", "家禽", "肉禽", "蛋禽", "蛋禽（种禽）", "其他家禽", "禽类", "泰和乌鸡", "乌鸡", "土鸡", "肉鸡", "蛋鸡", "三黄鸡", "鸡鸭鹅", "鸡鸭鹅养殖"],
+    "鸭": ["鸭", "麻鸭", "番鸭", "蛋鸭", "肉鸭", "水禽", "家禽", "肉禽", "蛋禽", "蛋禽（种禽）", "其他家禽", "禽类", "鸡鸭鹅", "鸡鸭鹅养殖"],
+    "鹅": ["鹅", "肉鹅", "灰鹅", "狮头鹅", "朗德鹅", "水禽", "家禽", "肉禽", "其他家禽", "禽类", "鸡鸭鹅", "鸡鸭鹅养殖"],
+    "家禽": ["家禽", "肉禽", "蛋禽", "蛋禽（种禽）", "水禽", "禽类", "其他家禽", "鸡", "鸭", "鹅", "土鸡", "肉鸡", "蛋鸡", "乌鸡", "麻鸭", "肉鸽", "鸡鸭鹅", "鸡鸭鹅养殖"],
+    "家畜": ["家畜", "牲畜", "畜禽", "其他牲畜", "生猪", "猪", "肥猪", "肉牛", "牛", "羊", "山羊", "肉羊", "兔"],
+    "水产养殖": ["水产养殖", "内陆水产养殖", "畜禽水产业", "水产", "养鱼", "鱼", "虾", "小龙虾", "泥鳅", "牛蛙", "甲鱼"],
+    "蜜蜂": ["蜜蜂", "蜂蜜", "养蜂", "中蜂", "蜂", "蜜蜂养殖"],
     "兔": ["兔", "肉兔", "家兔"],
 }
 
@@ -43,7 +45,10 @@ SKILL_SYNONYMS: dict[str, list[str]] = {
 }
 
 _SURVEY_HEADER_RE = re.compile(
-    r"(?:农户)?(?:发展|帮扶)?意愿(?:调研|调查)?(?:问卷|表|记录)|(?:入户随访|农户)?(?:发展|帮扶)意向|家庭资源情况\s*[：:\n]|"
+    r"(?:农户)?(?:发展|帮扶)?意愿(?:调研|调查)?(?:问卷|登记表|登记|表|记录)|"
+    r"(?:农户|入户随访)?(?:发展|帮扶)?意向(?:调查|调研)?(?:登记表|登记|问卷|表|记录)|"
+    r"(?:入户随访|农户)?(?:发展|帮扶)意向|家庭资源情况\s*[：:\n]|"
+    r"(?:^|\n)\s*农户意见\s*[：:]|"
     r"(?:^|\n)\s*问\s*[：:\s]\s*(?:家庭资源情况|为了增加[你您]家的收入)"
 )
 
@@ -180,6 +185,8 @@ class SurveyInterpreter:
             r"村里有护林员、保洁员这类公益性岗位.*?(?:愿意干吗|公益性岗位)",
             r"(?:愿意|不愿意)从事村里的公益性岗位",
             r"^其他发展意愿\s*[：:]?",
+            r"^(?:农户意见|帮扶意见|帮扶意向|发展意向|产业意向|养殖意向|种植意向|就业意向|技能意向|贷款意向)\s*[：:]",
+            r"农户意向调查登记",
         )
         return any(re.search(pat, line) for pat in survey_sentence_patterns)
 
@@ -220,6 +227,8 @@ class SurveyInterpreter:
             "retrieval_keywords": [],
             "directives": {
                 "suppress_planting": False,
+                "suppress_unrelated_planting": False,
+                "suppress_unrelated_breeding": False,
                 "supplement_planting": False,
                 "target_plant_subtypes": [],
                 "expanded_plant_terms": [],
@@ -558,8 +567,19 @@ class SurveyInterpreter:
 
         for raw_line in text.splitlines():
             line = raw_line.strip()
-            if not line or line in ("发展意愿问卷", "农户发展意愿调研问卷"):
+            if not line or re.fullmatch(
+                r"[【\[\s]*(?:农户)?(?:发展|帮扶)?(?:意愿|意向)(?:调研|调查)?(?:问卷|登记表|登记|表|记录)[】\]\s]*",
+                line,
+            ):
                 continue
+
+            # 兼容 Markdown 管道表行（如 "| 农户意见 | 愿意养殖鸡、鸭、鹅家畜 |"）
+            if line.startswith("|") and line.endswith("|") and line.count("|") >= 3:
+                cells = [c.strip() for c in line.strip("|").split("|")]
+                if all(re.fullmatch(r"[-:\s]+", c) for c in cells if c):
+                    continue
+                if len(cells) >= 2 and cells[0] and cells[1]:
+                    line = f"{cells[0]}：{cells[1]}"
 
             # 识别成员分组标题行，例如: "[-] *怀香"、"[-] *百寿"、"【张三】"、"成员：李四"
             m_header = re.match(
@@ -606,10 +626,28 @@ class SurveyInterpreter:
                 )
                 continue
 
-            # 非标准问答行（如平台单句展示："【姓名】更希望通过..." 或 "针对种植需求，【姓名】计划具体种植..."）
+            # 非标准问答行（如平台单句展示："【姓名】更希望通过..." 或 "农户意见：愿意养殖鸡、鸭、鹅家畜"）
             m_other = re.match(r"^其他发展意愿\s*[：:]\s*(.+)$", line)
             if m_other:
                 other_willingness = m_other.group(1).strip()
+                cls._apply_qa_or_sentence(get_current_member(), question="其他发展意愿", answer=other_willingness)
+                continue
+
+            m_opinion = re.match(
+                r"^(?:农户意见|帮扶意见|农户意愿|农户意向|发展意向|帮扶意向|帮扶需求|产业意向|养殖意向|种植意向|就业意向|技能意向|贷款意向)\s*[：:]\s*(.+)$",
+                line,
+            )
+            if m_opinion:
+                opinion_label = line.split("：", 1)[0].split(":", 1)[0].strip()
+                opinion_body = m_opinion.group(1).strip()
+                if opinion_body and opinion_body not in ("无", "暂无", "没有"):
+                    if not other_willingness:
+                        other_willingness = opinion_body
+                    cls._apply_qa_or_sentence(
+                        get_current_member(),
+                        question=opinion_label,
+                        answer=opinion_body,
+                    )
                 continue
 
             # 检测句子中是否自带显式主语姓名
@@ -680,34 +718,76 @@ class SurveyInterpreter:
                 "BOTH" if mem["q2_farming_type"] == "PLANTING" else "BREEDING"
             )
 
-        # Q3: 具体种植品类 (兼容标准模板及自由表述，如 "计划具体种植茶叶"、"打算种点油茶和中药材" 或问答形式)
-        m_plant = re.search(
-            r"(?:计划具体种植|具体种植|明确种植|打算种植|准备种植|想种植|愿意种植|计划种|打算种|准备种|想种|愿意种)(?:点|些|一些)?【?([\u4e00-\u9fa5A-Za-z0-9、，,/（）()和与及]+?)】?(?:[，,。；;]|$)",
-            a,
-        )
-        if m_plant and not re.search(r"不想种|不愿意种|不打算种", a):
-            cls._add_subtypes(mem["q3_plant_types"], m_plant.group(1))
-            mem["q2_farming_type"] = (
-                "BOTH" if mem["q2_farming_type"] == "BREEDING" else "PLANTING"
+        # Q3: 具体种植品类 (兼容标准模板、农户意见及自由表述，按分句判断否定以免误伤另一方向)
+        clauses = [c.strip() for c in re.split(r"[；;。！？!?]+", a) if c.strip()] or [a]
+        for clause in clauses:
+            if re.search(r"(?:不想|不愿|不愿意|不打算|无|没有|暂不|不准备)[^，,]{0,6}(?:种植|种地|种粮|种菜|种田)", clause):
+                continue
+            m_plant = re.search(
+                r"(?:计划具体种植|具体种植|明确种植|打算种植|准备种植|想种植|愿意种植|意愿种植|计划种|打算种|准备种|想种|愿意种|发展)(?:点|些|一些|几亩)?\s*"
+                r"(?:[（(【]([^）)】]+)[）)】]|([\u4e00-\u9fa5A-Za-z0-9、/和与及]+?)(?:[，,。；;]|$))",
+                clause,
             )
-        elif "种植补助" in q or "具体种点什么" in q or ("种植" in q and any(w in q for w in ("什么", "品种", "作物", "品类"))):
+            if m_plant and ("种" in m_plant.group(0) or "种植" in q):
+                cand_txt = (m_plant.group(1) or m_plant.group(2) or "").strip()
+                if cand_txt and (
+                    not re.search(r"养殖|鸡|鸭|鹅|猪|牛|羊|家禽|家畜|畜禽|水产|蜜蜂", cand_txt)
+                    or re.search(
+                        r"水稻|稻谷|油茶|茶叶|蔬菜|中药材|水果|果树|脐橙|蜜柚|油菜|食用菌|玉米|红薯|烟叶|花生|大豆|莲|林果",
+                        cand_txt,
+                    )
+                ):
+                    cls._add_subtypes(mem["q3_plant_types"], cand_txt)
+                    mem["q2_farming_type"] = (
+                        "BOTH" if mem["q2_farming_type"] == "BREEDING" else "PLANTING"
+                    )
+            elif re.search(r"(?:愿意|想|打算|准备|计划)[^，,]{0,6}(?:种植|种地|种粮|发展种植业)", clause):
+                mem["q2_farming_type"] = (
+                    "BOTH" if mem["q2_farming_type"] == "BREEDING" else "PLANTING"
+                )
+        if not mem["q3_plant_types"] and (
+            "种植补助" in q
+            or "具体种点什么" in q
+            or "种植意向" in q
+            or ("种植" in q and any(w in q for w in ("什么", "品种", "作物", "品类", "意向", "意愿")))
+        ) and not re.search(r"^(?:无|没有|暂无|不想|不愿|不愿意|否)$", a):
             cleaned = re.sub(r"^(?:计划具体种植|具体种植|明确种植|打算种植|想种|愿意种|种)\s*", "", a).strip("。；; ")
             cls._add_subtypes(mem["q3_plant_types"], cleaned)
             mem["q2_farming_type"] = (
                 "BOTH" if mem["q2_farming_type"] == "BREEDING" else "PLANTING"
             )
 
-        # Q4: 具体养殖品类 (兼容标准模板及自由表述，如 "计划具体养殖鸡"、"想养几头肉牛和蜜蜂" 或问答形式)
-        m_breed = re.search(
-            r"(?:计划具体养殖|具体养殖|明确养殖|打算养殖|准备养殖|想养殖|愿意养殖|计划养|打算养|准备养|想养|愿意养)(?:点|些|一些|几头|几只|几箱|几亩)?【?([\u4e00-\u9fa5A-Za-z0-9、，,/（）()和与及]+?)】?(?:[，,。；;]|$)",
-            a,
-        )
-        if m_breed and not re.search(r"不想养|不愿意养|不打算养", a):
-            cls._add_subtypes(mem["q4_breed_types"], m_breed.group(1))
-            mem["q2_farming_type"] = (
-                "BOTH" if mem["q2_farming_type"] == "PLANTING" else "BREEDING"
+        # Q4: 具体养殖品类 (兼容标准模板、农户意见如“愿意养殖（鸡、鸭、鹅家畜）”及自由表述)
+        for clause in clauses:
+            if re.search(r"(?:不想|不愿|不愿意|不打算|无|没有|暂不|不准备)[^，,]{0,6}(?:养殖|养鸡|养鸭|养鹅|养猪|养牛|养羊|畜禽|家禽|家畜)", clause):
+                continue
+            m_breed = re.search(
+                r"(?:计划具体养殖|具体养殖|明确养殖|打算养殖|准备养殖|想养殖|愿意养殖|意愿养殖|愿意搞养殖|愿意从事养殖|计划养|打算养|准备养|想养|愿意养)(?:点|些|一些|几头|几只|几箱|几亩)?\s*"
+                r"(?:[（(【]([^）)】]+)[）)】]|([\u4e00-\u9fa5A-Za-z0-9、/和与及等]+?)(?:[，,。；;]|$))",
+                clause,
             )
-        elif "养殖补助" in q or "具体养点什么" in q or ("养殖" in q and any(w in q for w in ("什么", "品种", "家畜", "家禽", "品类"))):
+            if m_breed:
+                cand_txt = (m_breed.group(1) or m_breed.group(2) or "").strip()
+                if cand_txt:
+                    cls._add_subtypes(mem["q4_breed_types"], cand_txt)
+                mem["q2_farming_type"] = (
+                    "BOTH" if mem["q2_farming_type"] == "PLANTING" else "BREEDING"
+                )
+            elif re.search(r"(?:愿意|想|打算|准备|计划|希望)[^，,]{0,6}(?:养殖|畜禽|家禽|家畜)", clause):
+                mem["q2_farming_type"] = (
+                    "BOTH" if mem["q2_farming_type"] == "PLANTING" else "BREEDING"
+                )
+                # 兜底抓取同句中的具体禽畜品类词
+                for b_canonical, b_syns in BREED_SUBTYPE_SYNONYMS.items():
+                    if any(syn in clause for syn in b_syns if len(syn) >= 2 or syn in ("鸡", "鸭", "鹅", "猪", "牛", "羊", "兔")):
+                        if b_canonical not in mem["q4_breed_types"]:
+                            mem["q4_breed_types"].append(b_canonical)
+        if not mem["q4_breed_types"] and (
+            "养殖补助" in q
+            or "具体养点什么" in q
+            or "养殖意向" in q
+            or ("养殖" in q and any(w in q for w in ("什么", "品种", "家畜", "家禽", "品类", "意向", "意愿")))
+        ) and not re.search(r"^(?:无|没有|暂无|不想|不愿|不愿意|否)$", a):
             cleaned = re.sub(r"^(?:计划具体养殖|具体养殖|明确养殖|打算养殖|想养|愿意养|养)\s*", "", a).strip("。；; ")
             cls._add_subtypes(mem["q4_breed_types"], cleaned)
             mem["q2_farming_type"] = (
@@ -757,12 +837,31 @@ class SurveyInterpreter:
 
     @staticmethod
     def _add_subtypes(target_list: list[str], raw_val: str) -> None:
-        """把“粮油作物（水稻、油菜）”这类带子类的选项拆分为具体品类追加到目标列表。"""
-        cleaned = re.sub(r"对应县级帮扶工具箱.*?选项内容|项目|补助|补贴", "", raw_val)
-        for part in re.split(r"[、，,/;；\s和与及]+", cleaned):
-            item = part.strip("【】（）()。 ")
-            if item and item not in ("无", "其他") and item not in target_list:
-                target_list.append(item)
+        """把“粮油作物（水稻、油菜）”或“鸡、鸭、鹅家畜”这类带子类/尾缀的选项拆分为具体品类追加到目标列表。"""
+        cleaned = re.sub(r"对应县级帮扶工具箱.*?选项内容|项目|补助|补贴|等", "、", raw_val)
+        for part in re.split(r"[、，,/;；\s和与及（）()【】]+", cleaned):
+            item = part.strip("。 ")
+            if not item or item in ("无", "其他", "一些", "点"):
+                continue
+            # 拆分无分隔符粘连尾缀（如“鹅家畜”→“鹅”+“家畜”、“鸡鸭鹅家禽”→“鸡/鸭/鹅/家禽”）
+            m_tail = re.match(r"^(.+?)(家畜|家禽|畜禽|牲畜|水产|农作物|作物)$", item)
+            pieces: list[str] = []
+            if m_tail and m_tail.group(1):
+                head, tail = m_tail.group(1).strip(), m_tail.group(2).strip()
+                if head:
+                    pieces.append(head)
+                if tail in ("家畜", "家禽", "畜禽", "水产"):
+                    pieces.append(tail)
+            else:
+                pieces.append(item)
+            for piece in pieces:
+                # 拆分连续单字家禽/家畜串（如“鸡鸭鹅”→["鸡", "鸭", "鹅"]）
+                if len(piece) >= 2 and all(ch in "鸡鸭鹅猪牛羊兔鱼" for ch in piece):
+                    for ch in piece:
+                        if ch not in target_list:
+                            target_list.append(ch)
+                elif piece and piece not in ("无", "其他", "农作物", "作物") and piece not in target_list:
+                    target_list.append(piece)
 
     @staticmethod
     def _link_household_member(
@@ -905,9 +1004,15 @@ class SurveyInterpreter:
 
         # 核心规则1：若个人意向为创业/外出务工，且户内没有任何成员表达种植意向，则弱化种植业政策
         suppress_planting = bool(has_non_farming_work_or_biz and not has_planting)
+        # 核心规则2（跨方向互斥抑制）：若农户明确仅表达养殖意向（无种植意向），则抑制无关农作物种植政策；
+        # 反之若农户明确仅表达种植意向（无养殖意向），则抑制无关养殖政策。
+        suppress_unrelated_planting = bool((has_breeding or has_non_farming_work_or_biz) and not has_planting)
+        suppress_unrelated_breeding = bool((has_planting or has_non_farming_work_or_biz) and not has_breeding)
 
         return {
             "suppress_planting": suppress_planting,
+            "suppress_unrelated_planting": suppress_unrelated_planting,
+            "suppress_unrelated_breeding": suppress_unrelated_breeding,
             "supplement_planting": has_planting,
             "target_plant_subtypes": plant_subtypes,
             "expanded_plant_terms": _expand_plant_terms(plant_subtypes),

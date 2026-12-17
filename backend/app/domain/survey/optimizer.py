@@ -8,6 +8,12 @@ from typing import Any, Optional
 
 from app.config import settings
 from app.domain.matching.policy_categories import extract_policy_category_path
+from app.domain.matching.policy_taxonomy import (
+    BREEDING_CROP_CANONICALS,
+    PLANTING_CROP_CANONICALS,
+    crops_semantically_match,
+    extract_industry_crops,
+)
 from app.domain.survey.interpreter import PLANT_SUBTYPE_SYNONYMS, BREED_SUBTYPE_SYNONYMS
 
 logger = logging.getLogger(__name__)
@@ -96,15 +102,20 @@ class SurveyOptimizer:
         full_meta = f"{title} {' '.join(cat_path)}"
         full_text = f"{full_meta} {content} {cond_txt}"
 
-        # 排除光伏电站被误判为种植或养殖
+        # 排除光伏电站、农机具、耕地保护补贴被误判为特定作物种植或养殖政策
         is_pv = "光伏" in full_meta
+        is_machinery_or_farmland = any(
+            w in full_meta
+            for w in ("农机购置", "农业机械", "农机具", "耕地地力", "耕地保护", "农业设施设备")
+        )
 
-        # 1. 种植业识别（兼容 种植/林果/粮油/果蔬/茶叶/中药材/食用菌/特色产业 等二级分类，精准对齐 category_3）
+        # 1. 种植业识别（兼容 种植/种殖/林果/果业/粮油/果蔬/茶叶/中药材/食用菌/特色产业 等二级分类，精准对齐 category_3）
         is_planting = (
             not is_pv
+            and not is_machinery_or_farmland
             and cat1 == "产业帮扶"
             and (
-                any(k in cat2 for k in ("种植", "林果", "粮油", "果树", "蔬菜", "茶叶", "中药材", "食用菌", "烟叶", "特色产业"))
+                any(k in cat2 for k in ("种植", "种殖", "林果", "果业", "粮油", "果树", "蔬菜", "茶叶", "中药材", "食用菌", "烟叶", "特色产业"))
                 or (
                     not cat2
                     and any(
@@ -123,20 +134,24 @@ class SurveyOptimizer:
                 *raw_plants,
                 *(directives.get("expanded_plant_terms") or []),
             ])) or ["油茶", "水稻"]
-            if any(_term_matches_policy_text(t, cat3, full_meta, content) for t in expanded_plants):
+            policy_plant_terms = [x for x in (cat3, *deep_cats, *extract_industry_crops(title, cat3, cond_txt)) if x]
+            if any(_term_matches_policy_text(t, cat3, full_meta, content) for t in expanded_plants) or bool(
+                crops_semantically_match(expanded_plants, policy_plant_terms)
+            ):
                 plant_exact = True
-            elif cat3 and cat3 not in ("种植业", "种植", "种植类", "其他", "承包耕地", "无") and not any(
+            elif cat3 and cat3 not in ("种植业", "种殖业", "种植", "种植类", "其他", "承包耕地", "无") and not any(
                 (t in cat3 or (len(cat3) >= 2 and cat3 in t)) for t in expanded_plants
             ):
                 # 该政策有明确的其他三级作物品类（如问卷要油茶，该政策是百合），标记品类冲突不强行增补
                 plant_conflict = True
 
-        # 2. 养殖业识别（兼容 养殖/水产/畜禽/畜牧/渔业/蜂业 等二级分类，精准对齐 category_3）
+        # 2. 养殖业识别（兼容 养殖/水产/畜禽/畜牧/渔业/蜂业/家禽/鸡鸭鹅/肥猪/肉牛 等二级分类，精准对齐 category_3）
         is_breeding = (
             not is_pv
+            and not is_machinery_or_farmland
             and (cat1 == "产业帮扶" or (cat1 == "金融帮扶" and "养殖" in cat2))
             and (
-                any(k in cat2 for k in ("养殖", "水产", "畜禽", "畜牧", "渔业", "蜂"))
+                any(k in cat2 for k in ("养殖", "水产", "畜禽", "畜牧", "渔业", "蜂", "家禽", "家畜", "鸡", "鸭", "鹅", "猪", "牛", "羊"))
                 or (
                     not cat2
                     and any(
@@ -155,9 +170,12 @@ class SurveyOptimizer:
                 *raw_breeds,
                 *(directives.get("expanded_breed_terms") or []),
             ])) or ["生猪", "猪", "肉牛", "牛"]
-            if any(_term_matches_policy_text(t, cat3, full_meta, content) for t in expanded_breeds):
+            policy_breed_terms = [x for x in (cat3, cat2, *deep_cats, *extract_industry_crops(title, f"{cat2} {cat3}", cond_txt)) if x]
+            if any(_term_matches_policy_text(t, cat3, full_meta, content) for t in expanded_breeds) or bool(
+                crops_semantically_match(expanded_breeds, policy_breed_terms)
+            ):
                 breed_exact = True
-            elif cat3 and cat3 not in ("养殖业", "养殖", "养殖类", "其他", "无") and not any(
+            elif cat3 and cat3 not in ("养殖业", "养殖", "养殖类", "其他", "其他家禽", "其他牲畜", "无") and not any(
                 (t in cat3 or (len(cat3) >= 2 and cat3 in t)) for t in expanded_breeds
             ):
                 breed_conflict = True
@@ -255,6 +273,24 @@ class SurveyOptimizer:
         if directives.get("suppress_planting") and cls_info["is_planting"]:
             return -5.0, "DEMOTE_PLANTING"
 
+        # 1b. 跨方向互斥抑制：农户明确仅愿养殖（无种植意向）且档案无实际在种农作物时，压低无关种植业政策；
+        # 反之农户明确仅愿种植（无养殖意向）且档案无实际在养畜禽时，压低无关养殖业政策。
+        fam_crops = list(family_facts.get("industry_crops") or [])
+        fam_has_actual_planting = any(c in PLANTING_CROP_CANONICALS for c in fam_crops)
+        fam_has_actual_breeding = any(c in BREEDING_CROP_CANONICALS for c in fam_crops)
+        if (
+            directives.get("suppress_unrelated_planting")
+            and cls_info["is_planting"]
+            and not fam_has_actual_planting
+        ):
+            return -6.0, "DEMOTE_UNRELATED_PLANTING"
+        if (
+            directives.get("suppress_unrelated_breeding")
+            and cls_info["is_breeding"]
+            and not fam_has_actual_breeding
+        ):
+            return -6.0, "DEMOTE_UNRELATED_BREEDING"
+
         # 2. 增补种植业（关联县级工具箱 - 产业帮扶 - 种植业：油茶、水稻等）
         if directives.get("supplement_planting") and cls_info["is_planting"]:
             # 品类完全吻合给高分；品类冲突则不增补，交由其他类别决定排序
@@ -326,9 +362,9 @@ class SurveyOptimizer:
 
         existing_ver_ids = {item["pmv"].version_id for item in dedup_candidates}
         directives = survey_profile.get("directives") or {}
-        # 种植/养殖支持农户一次填报多个具体三级品类（如油茶+水稻、肉牛+蜜蜂），每类最多保留 2 个不同三级品类
-        plant_quota = min(2, max(1, len(directives.get("target_plant_subtypes") or [])))
-        breed_quota = min(2, max(1, len(directives.get("target_breed_subtypes") or [])))
+        # 种植/养殖支持农户一次填报多个具体三级品类（如鸡、鸭、鹅或油茶+水稻），按明确品类数放宽配额至最多 4 项
+        plant_quota = min(4, max(1, len(directives.get("target_plant_subtypes") or [])))
+        breed_quota = min(4, max(1, len(directives.get("target_breed_subtypes") or [])))
         required_groups: tuple[tuple[tuple[str, ...], int], ...] = (
             (("SUPPLEMENT_PLANTING_EXACT", "SUPPLEMENT_PLANTING_GENERAL"), plant_quota),
             (("SUPPLEMENT_BREEDING_EXACT", "SUPPLEMENT_BREEDING_GENERAL"), breed_quota),

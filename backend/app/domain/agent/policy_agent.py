@@ -72,7 +72,7 @@ AGENT_SYSTEM_PROMPT = """你是江西省智能帮扶系统的政策与帮扶研�
 4. **务实清晰的结构与排版规范**：
    - 查询政策时，先结合库内范围统计说明该地区/分类的真实覆盖情况，再逐条标明政策名称、分类路径、适用区域、补助标准与核心条件；
    - 咨询申请方式/流程时，清晰列出适用条件、办理流程、实施/经办部门与联系电话（若原表未列明则如实告知“原表未列明”）；
-   - 当 <database_evidence> 中包含 `[家庭资格研判结果]` 时，这是系统统一资格匹配引擎的正式研判结果，且界面下方会同步展示完整的「智能帮扶计划推荐表」：请结合该户与成员真实情况、辅助信息及发展意愿，按大类与子类做精炼归因总结（先总述覆盖哪些大类，再逐类对应说明包含的政策子类、受益对象——全员符合统一称“整户”、未来意愿倾向建议及待核实线索），不必把每条冗长的政策原文逐字重复抄写，严禁编造未在清单中的政策；
+   - 当 <database_evidence> 中包含 `[家庭资格研判结果]` 时，这是系统统一资格匹配引擎的正式研判结果，且界面下方会同步展示完整的「智能帮扶计划推荐表」：请结合该户与成员真实情况、辅助信息及农户意向调查登记信息，按大类与子类做精炼归因总结（先总述推荐表总项数与覆盖大类，再逐类完整覆盖所有直接符合条件政策与未来发展意愿辅助推荐政策，标明受益对象——全员符合统一称“整户”、待核验事项及扩展备选项，确保回答中提及的政策数量和清单与下方推荐表严格一致，不得遗漏政策，不得把意向辅助推荐或直享政策说成“参考”，严禁使用“命中/召回/筛中”等技术词，严禁编造未在清单中的政策）；
    - **序号排版要求**：列举多条政策时，请使用单一连续编号（如 `1.`、`2.`、`3.`），每条下方的细节使用缩进无序列表（`   - `），**严禁出现 `1. 1、`、`1. (1)` 等序号重叠，严禁在同一回答中把连续条目反复重置为 `1.`**；避免滥用分割线（如 `***` / `---`）。"""
 
 CN_ORDINAL_MAP = {
@@ -787,7 +787,7 @@ class PolicyAdvisorAgent:
         r"这户|该户|本户|一、家庭基本情况|二、家庭成员|"
         r"户主\s*[：:]\s*[\u4e00-\u9fa5]{2,4}|"
         r"家庭人口\s*[：:]?\s*\d|人均纯收入|主要致贫(?:返贫)?原因|风险类型\s*[：:]|户类型\s*[：:]|"
-        r"农户发展意愿调研问卷|家庭编号|第[1-9一二三四五]户\s*[：:]|"
+        r"农户发展意愿调研问卷|农户意向调查登记|农户意向调查|意向调查登记|农户意见\s*[：:]|家庭编号|第[1-9一二三四五]户\s*[：:]|"
         r"村民\s*[，,]\s*\d+\s*人|"
         r"[\u4e00-\u9fa5]{2,4}\s*[,，]\s*户主\s*[,，]?\s*\d+\s*岁|"
         r"户主[\u4e00-\u9fa5]{1,4}\s*\d+\s*岁|"
@@ -1109,19 +1109,61 @@ class PolicyAdvisorAgent:
                 sp = fg.get("survey_profile")
                 if isinstance(sp, dict) and sp.get("has_survey"):
                     summary_parts = []
-                    for key in ("willingness_summary", "development_intent", "industry_intent", "employment_intent"):
+                    for key in ("summary_label", "other_willingness", "willingness_summary", "development_intent", "industry_intent", "employment_intent"):
                         val = sp.get(key)
-                        if val:
-                            summary_parts.append(str(val))
+                        if val and str(val).strip() not in summary_parts:
+                            summary_parts.append(str(val).strip())
+                    dirs = sp.get("directives") or {}
+                    dir_bits: list[str] = []
+                    if dirs.get("target_breed_subtypes"):
+                        dir_bits.append("意向养殖:" + "、".join(dirs["target_breed_subtypes"]))
+                    elif dirs.get("supplement_breeding"):
+                        dir_bits.append("意向养殖")
+                    if dirs.get("target_plant_subtypes"):
+                        dir_bits.append("意向种植:" + "、".join(dirs["target_plant_subtypes"]))
+                    elif dirs.get("supplement_planting"):
+                        dir_bits.append("意向种植")
+                    if dirs.get("target_skill_types"):
+                        dir_bits.append("意向技能:" + "、".join(dirs["target_skill_types"]))
+                    if dirs.get("supplement_public_job"):
+                        dir_bits.append("意向公益岗")
+                    if dirs.get("prefer_micro_loan"):
+                        dir_bits.append("意向小额信贷")
+                    if dirs.get("target_other_topics"):
+                        dir_bits.append("其他方向:" + "、".join(dirs["target_other_topics"]))
+                    if dir_bits:
+                        summary_parts.append("；".join(dir_bits))
                     if summary_parts:
-                        lines.append(f"- 农户发展意愿：{'；'.join(summary_parts[:3])}")
+                        lines.append(f"- 农户意向调查与意愿：{'；'.join(summary_parts[:4])}")
                 items = fg.get("items") or []
-                lines.append(f"- 已匹配帮扶政策共 {len(items)} 项：")
+                leads = fg.get("policy_leads") or []
+                direct_items = [x for x in items if not x.get("willingness_assisted")]
+                will_items = [x for x in items if x.get("willingness_assisted")]
+                pending_leads = [
+                    ld for ld in leads
+                    if ld.get("eligibility_status") == "PENDING_FACTS"
+                    or (
+                        (ld.get("fit_verdict") or ld.get("_fit")) != "MISFIT"
+                        and ld.get("eligibility_status") not in ("SEMANTIC_MISFIT", "POLICY_UNVERIFIED")
+                    )
+                ]
+                other_leads = [ld for ld in leads if ld not in pending_leads]
+                total_table = len(items) + len(leads)
+                count_bits = [f"符合条件 {len(direct_items)} 项"]
+                if will_items:
+                    count_bits.append(f"未来意愿辅助 {len(will_items)} 项")
+                if pending_leads:
+                    count_bits.append(f"待核验 {len(pending_leads)} 项")
+                if other_leads:
+                    count_bits.append(f"扩展备选/待校核 {len(other_leads)} 项")
+                lines.append(
+                    f"- 下方推荐表共 {total_table} 项（{'、'.join(count_bits)}），其中已匹配帮扶政策共 {len(items)} 项："
+                )
                 for idx, it in enumerate(items, start=1):
                     cpath = " > ".join(
                         str(x) for x in (
                             it.get("category_path")
-                            or [x for x in (it.get("category_1"), it.get("category_2"), it.get("category_3")) if x]
+                            or [x for x in (it.get("category_primary") or it.get("category_1"), it.get("category_secondary") or it.get("category_2"), it.get("category_tertiary") or it.get("category_3")) if x]
                         )
                         if x
                     )
@@ -1129,10 +1171,10 @@ class PolicyAdvisorAgent:
                     ben_labels: list[str] = []
                     for b in raw_bens:
                         if isinstance(b, dict):
-                            lbl = b.get("display_label") or b.get("label") or b.get("name") or ""
-                            if lbl:
+                            lbl = b.get("role_name") or b.get("display_label") or b.get("label") or b.get("name") or ""
+                            if lbl and str(lbl) not in ben_labels:
                                 ben_labels.append(str(lbl))
-                        elif b:
+                        elif b and str(b) not in ben_labels:
                             ben_labels.append(str(b))
                     bens = "、".join(ben_labels) or "整户"
                     will_tag = " [意愿辅助/未来倾向]" if it.get("willingness_assisted") else ""
@@ -1141,13 +1183,20 @@ class PolicyAdvisorAgent:
                         f"  {idx}. {it.get('measure_title')} | 分类:{cpath} | 地区:{it.get('region_text')} | "
                         f"对象:{bens}{will_tag} | 标准:{it.get('amount_display')} | 依据:{reasons}"
                     )
-                leads = fg.get("policy_leads") or []
-                if leads:
+                if pending_leads:
                     lead_str = "；".join(
-                        f"{ld.get('measure_title')}({ld.get('region_text')}，{ld.get('eligibility_label')})"
-                        for ld in leads[:6]
+                        f"{ld.get('measure_title')}({ld.get('region_text')}，待核验"
+                        + (f"：{'、'.join(str(mf) for mf in (ld.get('missing_fields') or [])[:2])}" if ld.get("missing_fields") else "")
+                        + ")"
+                        for ld in pending_leads
                     )
-                    lines.append(f"- 待核实政策线索（{len(leads)}项）：{lead_str}")
+                    lines.append(f"- 待核验政策（{len(pending_leads)}项）：{lead_str}")
+                if other_leads:
+                    other_str = "；".join(
+                        f"{ld.get('measure_title')}({ld.get('region_text')}，{ld.get('eligibility_label') or '扩展备选'})"
+                        for ld in other_leads
+                    )
+                    lines.append(f"- 扩展备选/待校核政策（{len(other_leads)}项）：{other_str}")
                 if fg.get("coverage_gaps"):
                     lines.append(f"- 覆盖缺口提示：{'；'.join(str(x) for x in fg['coverage_gaps'][:4])}")
                 if fg.get("pending_questions"):
@@ -1231,13 +1280,29 @@ class PolicyAdvisorAgent:
         if family_groups:
             fg = family_groups[0]
             verified = [x for x in fg["items"] if x["eligibility_status"] == "MATCHED_CONDITIONS"]
+            direct_cnt = sum(1 for x in verified if not x.get("willingness_assisted"))
+            will_cnt = sum(1 for x in verified if x.get("willingness_assisted"))
             leads = fg.get("policy_leads") or []
+            pending_cnt = sum(
+                1 for ld in leads
+                if (ld.get("fit_verdict") or ld.get("_fit")) != "MISFIT"
+                and ld.get("eligibility_status") not in ("SEMANTIC_MISFIT", "POLICY_UNVERIFIED")
+            )
+            other_cnt = len(leads) - pending_cnt
+            total_cnt = len(verified) + len(leads)
+            breakdown = [f"符合已知条件 **{direct_cnt}** 项"]
+            if will_cnt:
+                breakdown.append(f"未来发展意愿辅助推荐 **{will_cnt}** 项")
+            if pending_cnt:
+                breakdown.append(f"待核验 **{pending_cnt}** 项")
+            if other_cnt:
+                breakdown.append(f"扩展备选/待校核 **{other_cnt}** 项")
             sections.append(
-                f"结合您描述的家庭情况（{fg['extracted_facts_summary']}），已为您执行规则核验："
-                f"命中已知条件 **{len(verified)}** 项，可对照核验政策线索 **{len(leads)}** 项（详见下方推荐清单，点击任意一行可查看原件与申领流程）。"
+                f"结合您提供的家庭情况（{fg['extracted_facts_summary']}），已完成确定性规则研判，"
+                f"下方推荐表共 **{total_cnt}** 项（{'、'.join(breakdown)}；点击任意一行可查看政策分类、原件溯源与申领流程）。"
             )
             if fg.get("pending_questions"):
-                sections.append(f"建议进一步补充确认：{'；'.join(fg['pending_questions'])}。")
+                sections.append(f"建议进一步补充核实：{'；'.join(fg['pending_questions'])}。")
 
         if cited_policies and not detail_bundle:
             lines = []
