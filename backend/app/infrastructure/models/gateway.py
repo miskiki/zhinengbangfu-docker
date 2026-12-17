@@ -71,6 +71,7 @@ class _LoopHttpClientPool:
                 timeout=httpx.Timeout(connect=2.0, read=60.0, write=10.0, pool=2.0),
                 limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
                 event_hooks={"request": [_route_local_model]},
+                trust_env=False,  # 模型服务为本机/局域网直连，禁止读取系统 http_proxy/HTTP_PROXY，避免失效代理导致 ConnectError 无法建立连接。
             )
             self._clients[loop] = client
         return client
@@ -107,11 +108,12 @@ class ModelGateway:
     def _client(timeout: httpx.Timeout | float):
         """返回带本地路由钩子的 httpx 客户端；测试替换过 AsyncClient 时直接新建，不共用连接池。"""
         if httpx.AsyncClient is not _ORIGINAL_ASYNC_CLIENT:  # 测试替换过 AsyncClient 时不能走连接池，否则 mock 不会生效。
-            return httpx.AsyncClient(timeout=timeout, event_hooks={"request": [_route_local_model]})
+            return httpx.AsyncClient(timeout=timeout, event_hooks={"request": [_route_local_model]}, trust_env=False)
         pooled = _HTTP_CLIENT_POOL.get()
         if pooled is not None:
             return _BorrowedAsyncClient(pooled)
-        return _ORIGINAL_ASYNC_CLIENT(timeout=timeout, event_hooks={"request": [_route_local_model]})
+        # trust_env=False：模型调用固定走配置端点直连，不继承 HTTP_PROXY/HTTPS_PROXY（失效或无关代理会直接 ConnectError）。
+        return _ORIGINAL_ASYNC_CLIENT(timeout=timeout, event_hooks={"request": [_route_local_model]}, trust_env=False)
 
     @staticmethod
     def _url(endpoint: str, operation: str) -> str:

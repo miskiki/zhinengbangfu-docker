@@ -109,7 +109,8 @@ async def detect_server_slots(endpoint: str) -> Optional[int]:
         try:
             async with httpx.AsyncClient(
                 timeout=httpx.Timeout(connect=_PROBE_TIMEOUT_SEC, read=_PROBE_TIMEOUT_SEC,
-                                      write=_PROBE_TIMEOUT_SEC, pool=_PROBE_TIMEOUT_SEC)
+                                      write=_PROBE_TIMEOUT_SEC, pool=_PROBE_TIMEOUT_SEC),
+                trust_env=False,  # 槽位探测直连模型端点，不读取系统代理环境变量。
             ) as client:
                 response = await client.get(props_url(endpoint))
                 if response.status_code == 200:
