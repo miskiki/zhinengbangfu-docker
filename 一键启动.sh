@@ -55,8 +55,10 @@ pause_before_exit() {
     else
       err "  一键启动失败（退出码 $rc），请查看上方报错信息。"
     fi
-    echo "  按回车键关闭本窗口..."
-    read -r _ || true
+    # 限时停留：避免每次双击都残留一个永久等待回车的窗口、越积越多互相遮挡。
+    # 后端/前端日志窗口是独立终端，关闭本窗口不会影响已启动的服务。
+    echo "  本窗口 20 秒后自动关闭；按回车键可立即关闭。"
+    read -r -t 20 _ || true
   fi
 }
 trap pause_before_exit EXIT
