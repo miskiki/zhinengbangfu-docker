@@ -70,10 +70,42 @@ echo "============================================================"
 info "正在检查并启动服务，请稍候..."
 
 # ---------- 1. 依赖检测 ----------
+# 注意：从文件管理器右键「以程序方式运行」时，进程的 PATH 可能是干净的系统路径，
+# 看不到 WorkBuddy/nvm 等目录下的 Node.js。这里主动探测常见安装位置，补全 PATH 后再检测。
+resolve_npm() {
+  local candidate found=""
+  # 1) 当前 PATH 里若有 npm，直接用
+  candidate="$(command -v npm 2>/dev/null || true)"
+  if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+    echo "$candidate"; return 0
+  fi
+  # 2) 常见安装位置（WorkBuddy 内置 Node、nvm、系统路径等），按优先级取第一个可用
+  local candidates=()
+  for candidate in \
+    "$HOME"/.workbuddy/binaries/node/versions/*/bin/npm \
+    "$HOME"/.nvm/versions/node/*/bin/npm \
+    "$HOME"/.local/bin/npm \
+    /usr/local/bin/npm /usr/bin/npm; do
+    [ -x "$candidate" ] && candidates+=("$candidate")
+  done
+  # 版本目录按名称倒序（取较新的版本）
+  if [ "${#candidates[@]}" -gt 0 ]; then
+    found="$(printf '%s\n' "${candidates[@]}" | sort -r | head -n 1)"
+    echo "$found"; return 0
+  fi
+  return 1
+}
+
+NPM_BIN="$(resolve_npm || true)"
+if [ -z "$NPM_BIN" ]; then
+  err "错误：未检测到 Node.js / npm，请先安装 Node.js 20+。"
+  exit 1
+fi
+# 把 npm 所在目录加入 PATH：npm 的 shebang 是 env node，前端子进程需要能找到 node
+export PATH="$(dirname "$NPM_BIN"):$PATH"
+
 command -v docker >/dev/null 2>&1 || { err "错误：未检测到 docker，请先安装 Docker Engine / Docker Desktop。"; exit 1; }
 docker compose version >/dev/null 2>&1 || { err "错误：未检测到 docker compose 插件。"; exit 1; }
-command -v npm >/dev/null 2>&1 || { err "错误：未检测到 Node.js / npm，请先安装 Node.js 20+。"; exit 1; }
-NPM_BIN="$(command -v npm)"
 
 # 选择 Python：优先 .venv / backend/.venv，其次传入的环境变量，最后 PATH 中能 import 关键包的 python
 resolve_python() {
