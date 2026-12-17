@@ -978,6 +978,22 @@ async def get_policy_measure_detail(
         if len(raw_levels) > len(category_path):
             category_path = raw_levels
     category_display = " > ".join(category_path) if category_path else (pm.category_1 or "待补分类")
+    _cn_levels = ("一级", "二级", "三级", "四级", "五级", "六级")
+    category_level = len(category_path)
+    category_level_label = (
+        f"{_cn_levels[category_level - 1]}分类"
+        if 1 <= category_level <= len(_cn_levels)
+        else (f"{category_level}级分类" if category_level > 0 else "待补分类")
+    )
+    category_detailed_display = (
+        " > ".join(
+            f"{_cn_levels[idx] if idx < len(_cn_levels) else f'{idx + 1}级'}：{lvl}"
+            for idx, lvl in enumerate(category_path)
+        )
+        + f"（落实至{category_level_label}）"
+        if category_path
+        else (pm.category_1 or "待补分类")
+    )
 
     # 若携带了 match_task_id，校验匹配任务所属会话归属当前用户，防止跨账号越权读取家庭匹配上下文
     match_context = None
@@ -1010,6 +1026,9 @@ async def get_policy_measure_detail(
                             "category_secondary": it.get("category_secondary") or pm.category_2,
                             "category_tertiary": it.get("category_tertiary") or pm.category_3,
                             "category_path": it.get("category_path") or category_path,
+                            "category_level": category_level,
+                            "category_level_label": category_level_label,
+                            "category_detailed_display": category_detailed_display,
                             "willingness_assisted": bool(it.get("willingness_assisted")),
                             "willingness_tag": it.get("willingness_tag"),
                             "matched_reasons": it.get("matched_reasons", []),
@@ -1099,6 +1118,9 @@ async def get_policy_measure_detail(
         "category_3": pm.category_3,
         "category_path": category_path,
         "category_display": category_display,
+        "category_level": category_level,
+        "category_level_label": category_level_label,
+        "category_detailed_display": category_detailed_display,
         "policy_attribute": pm.policy_attribute,
         "region_text": pmv.region_text or "江西省",
         "applicable_regions": pmv.applicable_regions or [],

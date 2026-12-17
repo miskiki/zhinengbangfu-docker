@@ -58,6 +58,9 @@ class PolicyMeasureSummaryDTO(BaseModel):
     category_3: Optional[str] = None
     category_path: list[str] = Field(default_factory=list)
     category_display: str = ""
+    category_level: int = 0
+    category_level_label: str = ""
+    category_detailed_display: str = ""
     policy_attribute: str
     region_text: str
     year: Optional[str] = None
@@ -96,6 +99,9 @@ class PolicyDetailDTO(BaseModel):
     category_3: Optional[str] = None
     category_path: list[str] = Field(default_factory=list)
     category_display: str = ""
+    category_level: int = 0
+    category_level_label: str = ""
+    category_detailed_display: str = ""
     policy_attribute: str
     region_text: str
     applicable_regions: list[str]

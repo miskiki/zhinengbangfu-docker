@@ -16,7 +16,7 @@ PLANT_SUBTYPE_SYNONYMS: dict[str, list[str]] = {
     "茶叶": ["茶叶", "茶园", "白茶", "绿茶", "红茶", "茶树", "茶"],
     "中药材": ["中药材", "药材", "艾草", "黄精", "白莲", "枳壳", "栀子"],
     "蔬菜": ["蔬菜", "大棚蔬菜", "西瓜", "香瓜", "辣椒", "萝卜", "红薯", "竹篙薯", "百合"],
-    "水果": ["水果", "果树", "柑橘", "脐橙", "蜜柚", "柚子", "杨梅", "葡萄", "桃", "梨", "猕猴桃", "林果"],
+    "水果": ["水果", "水果种植", "果业", "果树", "果木", "柑橘", "柑桔", "脐橙", "蜜柚", "柚子", "杨梅", "葡萄", "桃", "黄桃", "梨", "雪梨", "猕猴桃", "蓝莓", "火龙果", "林果"],
     "油菜": ["油菜", "油料作物", "花生", "芝麻"],
     "食用菌": ["食用菌", "香菇", "木耳", "蘑菇", "菌菇"],
     "玉米": ["玉米", "大豆", "旱粮"],
@@ -49,6 +49,8 @@ _SURVEY_HEADER_RE = re.compile(
     r"(?:农户|入户随访)?(?:发展|帮扶)?意向(?:调查|调研)?(?:登记表|登记|问卷|表|记录)|"
     r"(?:入户随访|农户)?(?:发展|帮扶)意向|家庭资源情况\s*[：:\n]|"
     r"(?:^|\n)\s*农户意见\s*[：:]|"
+    r"(?:^|\n)\s*意愿等级\s*[：:]|"
+    r"(?:^|\n)\s*为了增加家庭收入[，,]?\s*(?:农户)?[\u4e00-\u9fa5\*]{2,5}更倾向于|"
     r"(?:^|\n)\s*问\s*[：:\s]\s*(?:家庭资源情况|为了增加[你您]家的收入)"
 )
 
@@ -187,6 +189,10 @@ class SurveyInterpreter:
             r"^其他发展意愿\s*[：:]?",
             r"^(?:农户意见|帮扶意见|帮扶意向|发展意向|产业意向|养殖意向|种植意向|就业意向|技能意向|贷款意向)\s*[：:]",
             r"农户意向调查登记",
+            r"^意愿等级\s*[：:]",
+            r"为了增加家庭收入[，,]?\s*(?:农户)?[\u4e00-\u9fa5\*]{1,6}更倾向于",
+            r"参与(?:种植|养殖)产业|具体倾向(?:种植|养殖|省外|省内|就近)",
+            r"发展(?:种植|养殖|创业)(?:不)?需要启动资金",
         )
         return any(re.search(pat, line) for pat in survey_sentence_patterns)
 
@@ -565,7 +571,27 @@ class SurveyInterpreter:
                 current_name, cls._new_member_record(current_name)
             )
 
+        # 预处理总结性/叙述性多成员段落：剥离行首“意愿等级:无。”等前缀，并按分号拆分为逐成员子行，
+        # 避免同一行中多个成员（如“农户刘检发…；为了增加家庭收入，农户刘天盛…；为了增加家庭收入，农户周亲…”）被揉成同一人。
+        expanded_lines: list[str] = []
         for raw_line in text.splitlines():
+            ln = raw_line.strip()
+            if not ln:
+                continue
+            ln = re.sub(r"^意愿等级\s*[：:]\s*(?:高|中|低|无|暂无|未评定)?[。；;，,\s]*", "", ln).strip()
+            if not ln:
+                continue
+            if re.search(r"[；;]", ln) and (
+                ln.count("为了增加家庭收入") >= 2
+                or len(re.findall(r"(?:农户)?[\u4e00-\u9fa5\*]{2,4}更倾向于", ln)) >= 2
+            ):
+                for seg in re.split(r"[；;]+", ln):
+                    if seg.strip():
+                        expanded_lines.append(seg.strip())
+            else:
+                expanded_lines.append(ln)
+
+        for raw_line in expanded_lines:
             line = raw_line.strip()
             if not line or re.fullmatch(
                 r"[【\[\s]*(?:农户)?(?:发展|帮扶)?(?:意愿|意向)(?:调研|调查)?(?:问卷|登记表|登记|表|记录)[】\]\s]*",
@@ -659,8 +685,9 @@ class SurveyInterpreter:
 
     @staticmethod
     def _extract_inline_member_name(line: str) -> Optional[str]:
-        """从文本行首识别“针对种植/养殖需求，某某希望……”这类内联成员姓名。"""
+        """从文本行首识别“针对种植/养殖需求，某某希望……”“为了增加家庭收入，农户某某更倾向于……”这类内联成员姓名。"""
         patterns = (
+            r"^(?:为了增加家庭收入[，,]?\s*)?(?:农户)?【?(\*[\u4e00-\u9fa5]{1,6}|[\u4e00-\u9fa5]{2,4})】?更倾向于",
             r"^(?:针对(?:种植|养殖)需求，)?【?(\*[\u4e00-\u9fa5]{1,6}|[\u4e00-\u9fa5]{2,4})】?更(?:希望通过|倾向于开展)",
             r"^针对(?:种植|养殖)需求，【?(\*[\u4e00-\u9fa5]{1,6}|[\u4e00-\u9fa5]{2,4})】?计划具体(?:种植|养殖)",
             r"^【?(\*[\u4e00-\u9fa5]{1,6}|[\u4e00-\u9fa5]{2,4})】?选择外出打工，倾向于在",
@@ -687,15 +714,15 @@ class SurveyInterpreter:
         combined = f"{q} {a}"
 
         # Q1: 增收方式 (在家务农 / 创业 / 外出打工 / 都不想)
-        if re.search(r"更希望通过【?在家务农】?的方式|^在家务农$", a) or (
+        if re.search(r"更(?:希望通过|倾向于)【?在家务农】?|参与(?:种植|养殖)产业|^在家务农$", a) or (
             "为了增加" in q and "在家务农" in a and "不想" not in a
         ):
             mem["q1_income_way"] = "FARMING"
-        elif re.search(r"更希望通过【?(?:外出打工|外出务工)】?的方式|选择外出打工|^外出(?:打工|务工)$", a) or (
+        elif re.search(r"更(?:希望通过|倾向于)【?(?:外出打工|外出务工)】?|选择外出打工|^外出(?:打工|务工)$", a) or (
             "为了增加" in q and ("外出打工" in a or "外出务工" in a) and "不想" not in a
         ):
             mem["q1_income_way"] = "MIGRANT_WORK"
-        elif re.search(r"更希望通过【?创业】?的方式|^创业$", a) or (
+        elif re.search(r"更(?:希望通过|倾向于)【?(?:自主)?创业】?|^创业$", a) or (
             "为了增加" in q and "创业" in a and "不想" not in a
         ):
             mem["q1_income_way"] = "ENTREPRENEURSHIP"
@@ -705,32 +732,34 @@ class SurveyInterpreter:
             mem["q1_income_way"] = "NONE"
 
         # Q2: 种植 vs 养殖
-        if re.search(r"更倾向于开展【?种植】?项目|^种植(?:业)?$", a) or (
+        if re.search(r"更倾向于开展【?种植】?项目|参与种植产业|^种植(?:业)?$", a) or (
             "搞点种植，还是养殖" in q and "种植" in a and "养殖" not in a
         ):
             mem["q2_farming_type"] = (
                 "BOTH" if mem["q2_farming_type"] == "BREEDING" else "PLANTING"
             )
-        elif re.search(r"更倾向于开展【?养殖】?项目|^养殖(?:业)?$", a) or (
+        elif re.search(r"更倾向于开展【?养殖】?项目|参与养殖产业|^养殖(?:业)?$", a) or (
             "搞点种植，还是养殖" in q and "养殖" in a and "种植" not in a
         ):
             mem["q2_farming_type"] = (
                 "BOTH" if mem["q2_farming_type"] == "PLANTING" else "BREEDING"
             )
 
-        # Q3: 具体种植品类 (兼容标准模板、农户意见及自由表述，按分句判断否定以免误伤另一方向)
+        # Q3: 具体种植品类 (兼容标准模板、总结性叙述“具体倾向种植稻谷/水果”、农户意见及自由表述)
         clauses = [c.strip() for c in re.split(r"[；;。！？!?]+", a) if c.strip()] or [a]
         for clause in clauses:
+            if "启动资金" in clause or "小额贷款" in clause:
+                continue
             if re.search(r"(?:不想|不愿|不愿意|不打算|无|没有|暂不|不准备)[^，,]{0,6}(?:种植|种地|种粮|种菜|种田)", clause):
                 continue
             m_plant = re.search(
-                r"(?:计划具体种植|具体种植|明确种植|打算种植|准备种植|想种植|愿意种植|意愿种植|计划种|打算种|准备种|想种|愿意种|发展)(?:点|些|一些|几亩)?\s*"
+                r"(?:具体倾向种植|倾向种植|计划具体种植|具体种植|明确种植|打算种植|准备种植|想种植|愿意种植|意愿种植|计划种|打算种|准备种|想种|愿意种|发展)(?:点|些|一些|几亩)?\s*"
                 r"(?:[（(【]([^）)】]+)[）)】]|([\u4e00-\u9fa5A-Za-z0-9、/和与及]+?)(?:[，,。；;]|$))",
                 clause,
             )
             if m_plant and ("种" in m_plant.group(0) or "种植" in q):
                 cand_txt = (m_plant.group(1) or m_plant.group(2) or "").strip()
-                if cand_txt and (
+                if cand_txt and not re.search(r"^(?:产业|需要|不需要|启动资金)", cand_txt) and (
                     not re.search(r"养殖|鸡|鸭|鹅|猪|牛|羊|家禽|家畜|畜禽|水产|蜜蜂", cand_txt)
                     or re.search(
                         r"水稻|稻谷|油茶|茶叶|蔬菜|中药材|水果|果树|脐橙|蜜柚|油菜|食用菌|玉米|红薯|烟叶|花生|大豆|莲|林果",
@@ -741,7 +770,7 @@ class SurveyInterpreter:
                     mem["q2_farming_type"] = (
                         "BOTH" if mem["q2_farming_type"] == "BREEDING" else "PLANTING"
                     )
-            elif re.search(r"(?:愿意|想|打算|准备|计划)[^，,]{0,6}(?:种植|种地|种粮|发展种植业)", clause):
+            elif re.search(r"(?:愿意|想|打算|准备|计划|参与)[^，,]{0,6}(?:种植|种地|种粮|发展种植业)", clause):
                 mem["q2_farming_type"] = (
                     "BOTH" if mem["q2_farming_type"] == "BREEDING" else "PLANTING"
                 )
@@ -751,29 +780,31 @@ class SurveyInterpreter:
             or "种植意向" in q
             or ("种植" in q and any(w in q for w in ("什么", "品种", "作物", "品类", "意向", "意愿")))
         ) and not re.search(r"^(?:无|没有|暂无|不想|不愿|不愿意|否)$", a):
-            cleaned = re.sub(r"^(?:计划具体种植|具体种植|明确种植|打算种植|想种|愿意种|种)\s*", "", a).strip("。；; ")
+            cleaned = re.sub(r"^(?:具体倾向种植|倾向种植|计划具体种植|具体种植|明确种植|打算种植|想种|愿意种|种)\s*", "", a).strip("。；; ")
             cls._add_subtypes(mem["q3_plant_types"], cleaned)
             mem["q2_farming_type"] = (
                 "BOTH" if mem["q2_farming_type"] == "BREEDING" else "PLANTING"
             )
 
-        # Q4: 具体养殖品类 (兼容标准模板、农户意见如“愿意养殖（鸡、鸭、鹅家畜）”及自由表述)
+        # Q4: 具体养殖品类 (兼容标准模板、总结性叙述“具体倾向养殖鸡鸭鹅”、农户意见及自由表述)
         for clause in clauses:
+            if "启动资金" in clause or "小额贷款" in clause:
+                continue
             if re.search(r"(?:不想|不愿|不愿意|不打算|无|没有|暂不|不准备)[^，,]{0,6}(?:养殖|养鸡|养鸭|养鹅|养猪|养牛|养羊|畜禽|家禽|家畜)", clause):
                 continue
             m_breed = re.search(
-                r"(?:计划具体养殖|具体养殖|明确养殖|打算养殖|准备养殖|想养殖|愿意养殖|意愿养殖|愿意搞养殖|愿意从事养殖|计划养|打算养|准备养|想养|愿意养)(?:点|些|一些|几头|几只|几箱|几亩)?\s*"
+                r"(?:具体倾向养殖|倾向养殖|计划具体养殖|具体养殖|明确养殖|打算养殖|准备养殖|想养殖|愿意养殖|意愿养殖|愿意搞养殖|愿意从事养殖|计划养|打算养|准备养|想养|愿意养)(?:点|些|一些|几头|几只|几箱|几亩)?\s*"
                 r"(?:[（(【]([^）)】]+)[）)】]|([\u4e00-\u9fa5A-Za-z0-9、/和与及等]+?)(?:[，,。；;]|$))",
                 clause,
             )
             if m_breed:
                 cand_txt = (m_breed.group(1) or m_breed.group(2) or "").strip()
-                if cand_txt:
+                if cand_txt and not re.search(r"^(?:产业|需要|不需要|启动资金)", cand_txt):
                     cls._add_subtypes(mem["q4_breed_types"], cand_txt)
                 mem["q2_farming_type"] = (
                     "BOTH" if mem["q2_farming_type"] == "PLANTING" else "BREEDING"
                 )
-            elif re.search(r"(?:愿意|想|打算|准备|计划|希望)[^，,]{0,6}(?:养殖|畜禽|家禽|家畜)", clause):
+            elif re.search(r"(?:愿意|想|打算|准备|计划|希望|参与)[^，,]{0,6}(?:养殖|畜禽|家禽|家畜)", clause):
                 mem["q2_farming_type"] = (
                     "BOTH" if mem["q2_farming_type"] == "PLANTING" else "BREEDING"
                 )
@@ -788,24 +819,28 @@ class SurveyInterpreter:
             or "养殖意向" in q
             or ("养殖" in q and any(w in q for w in ("什么", "品种", "家畜", "家禽", "品类", "意向", "意愿")))
         ) and not re.search(r"^(?:无|没有|暂无|不想|不愿|不愿意|否)$", a):
-            cleaned = re.sub(r"^(?:计划具体养殖|具体养殖|明确养殖|打算养殖|想养|愿意养|养)\s*", "", a).strip("。；; ")
+            cleaned = re.sub(r"^(?:具体倾向养殖|倾向养殖|计划具体养殖|具体养殖|明确养殖|打算养殖|想养|愿意养|养)\s*", "", a).strip("。；; ")
             cls._add_subtypes(mem["q4_breed_types"], cleaned)
             mem["q2_farming_type"] = (
                 "BOTH" if mem["q2_farming_type"] == "PLANTING" else "BREEDING"
             )
 
-        # Q5: 启动资金与免息小额贷款意愿
+        # Q5: 启动资金与免息小额贷款意愿（兼容“发展种植需要启动资金”与“发展种植不需要启动资金”）
         if "启动资金" in combined or "免息小额贷款" in combined or "小额贷款" in combined:
-            if re.search(r"不需要(?:启动资金)?|自有资金充足", a):
+            if re.search(r"(?:不需要|无需|不缺)(?:启动资金)?|自有资金充足", a):
                 mem["q5_loan_intent"] = "NOT_NEEDED"
             elif re.search(r"不愿意(?:申请)?", a):
                 mem["q5_loan_intent"] = "DECLINED"
-            elif re.search(r"愿意申请|需要.*愿意|愿意", a):
+            elif re.search(r"愿意申请|需要启动资金|需要.*贷款|需要.*愿意|愿意", a):
                 mem["q5_loan_intent"] = "WILLING"
 
-        # Q6: 外出打工地点倾向
-        if "倾向在哪里打工" in q or "倾向于在" in a and "务工" in a:
-            if any(w in a for w in ("村里", "乡镇", "就近")):
+        # Q6: 外出打工地点倾向（兼容“具体倾向省外打工/省内打工/就近打工”）
+        if (
+            "倾向在哪里打工" in q
+            or ("倾向于在" in a and ("务工" in a or "打工" in a))
+            or re.search(r"(?:具体)?倾向(?:于)?(?:在)?(?:村里|乡镇|就近|县内|本省内|省内|外省|省外)(?:地区)?(?:打工|务工)", a)
+        ):
+            if any(w in a for w in ("村里", "乡镇", "就近", "县内")):
                 mem["q6_work_location"] = "NEARBY"
             elif "本省内" in a or "省内" in a:
                 mem["q6_work_location"] = "IN_PROVINCE"
@@ -814,17 +849,22 @@ class SurveyInterpreter:
             elif "没想好" in a:
                 mem["q6_work_location"] = "UNDECIDED"
 
-        # Q7: 技能学习意向
-        if "想学点什么技能" in q or "开展打工相关工作" in a or "技能" in combined:
-            if "不想学" in a:
+        # Q7: 技能学习意向（兼容“想学点电焊技能”等任意开放技能词）
+        if "想学点什么技能" in q or "开展打工相关工作" in a or "技能" in combined or "手艺" in combined:
+            if "不想学" in a or "不愿学" in a:
                 mem["q7_skill_intent"] = False
             elif "想学" in a or ("想学点什么技能" in q and a not in ("不想", "不愿意", "无")):
                 mem["q7_skill_intent"] = True
-                m_skill = re.search(r"具体想学习【?([\u4e00-\u9fa5A-Za-z0-9、，,/]+?)】?(?:[。；;]|$)", a)
+                m_skill = re.search(
+                    r"(?:具体想学习|想学点|想学习|想学一门|想学)【?([\u4e00-\u9fa5A-Za-z0-9、，,/]+?)】?(?:技能|技术|手艺|[。；;]|$)",
+                    a,
+                )
                 if m_skill:
-                    cls._add_subtypes(mem["q7_skill_types"], m_skill.group(1))
-                else:
-                    for sk in ("烹饪", "电焊", "家政", "电商", "汽修", "厨师", "焊工", "电工", "育婴", "护理"):
+                    sk_raw = m_skill.group(1).strip()
+                    if sk_raw and sk_raw not in ("点", "些", "一些", "什么", "一门"):
+                        cls._add_subtypes(mem["q7_skill_types"], sk_raw)
+                if not mem["q7_skill_types"]:
+                    for sk in ("烹饪", "电焊", "家政", "电商", "汽修", "厨师", "焊工", "电工", "育婴", "护理", "叉车", "挖掘机"):
                         if sk in a and sk not in mem["q7_skill_types"]:
                             mem["q7_skill_types"].append(sk)
 

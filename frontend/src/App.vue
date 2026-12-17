@@ -1519,7 +1519,12 @@
               "
               class="pill survey-boost"
             >
-              {{ activePolicyDetail.match_context?.willingness_tag || '发展意愿增补' }}
+              {{
+                activePolicyDetail.match_context?.willingness_tag &&
+                !String(activePolicyDetail.match_context.willingness_tag).includes('未来发展意愿辅助')
+                  ? activePolicyDetail.match_context.willingness_tag
+                  : '意向辅助'
+              }}
             </span>
           </div>
 
@@ -1572,10 +1577,19 @@
             </div>
           </section>
 
-          <!-- 2. 核心政策要素（精简去重，明确落地政策分类与属性） -->
+          <!-- 2. 核心政策要素（精简去重，明确落地多级政策分类及落实层级与政策属性） -->
           <dl class="drawer-data" style="margin-top: 16px">
             <dt>政策分类</dt>
-            <dd>{{ formatPolicyCategoryPath(activePolicyDetail) }}</dd>
+            <dd>
+              <span>{{ formatPolicyCategoryPath(activePolicyDetail) }}</span>
+              <span
+                v-if="formatPolicyCategoryLevelBadge(activePolicyDetail)"
+                class="pill compact-tag gray"
+                style="margin-left: 6px"
+              >
+                {{ formatPolicyCategoryLevelBadge(activePolicyDetail) }}
+              </span>
+            </dd>
             <dt>政策属性</dt>
             <dd>{{ activePolicyDetail.policy_attribute || '未标注' }}</dd>
             <dt>适用范围</dt>
@@ -3105,11 +3119,8 @@ async function scrollToBottom(mode: 'recommend' | 'agent' = 'recommend') {
 }
 
 // 右侧政策详情抽屉
-function formatPolicyCategoryPath(detail: Record<string, any> | null | undefined): string {
-  if (!detail) return '待补分类'
-  if (typeof detail.category_display === 'string' && detail.category_display.trim()) {
-    return detail.category_display.trim()
-  }
+function extractPolicyCategoryLevels(detail: Record<string, any> | null | undefined): string[] {
+  if (!detail) return []
   const rawLevels: unknown[] =
     (Array.isArray(detail.category_path) && detail.category_path.length
       ? detail.category_path
@@ -3124,7 +3135,28 @@ function formatPolicyCategoryPath(detail: Record<string, any> | null | undefined
     if (!s || ['无', 'None', 'null', '-'].includes(s)) continue
     if (!cleaned.includes(s)) cleaned.push(s)
   }
-  return cleaned.length ? cleaned.join(' > ') : '待补分类'
+  return cleaned
+}
+
+function formatPolicyCategoryPath(detail: Record<string, any> | null | undefined): string {
+  const levels = extractPolicyCategoryLevels(detail)
+  if (!levels.length) return '待补分类'
+  const cnLevels = ['一级', '二级', '三级', '四级', '五级', '六级']
+  return levels
+    .map((lvl, idx) => `${cnLevels[idx] || `${idx + 1}级`}：${lvl}`)
+    .join(' > ')
+}
+
+function formatPolicyCategoryLevelBadge(detail: Record<string, any> | null | undefined): string {
+  if (!detail) return ''
+  if (typeof detail.category_level_label === 'string' && detail.category_level_label.trim()) {
+    return `落实至${detail.category_level_label.trim()}`
+  }
+  const levels = extractPolicyCategoryLevels(detail)
+  if (!levels.length) return ''
+  const cnLevels = ['一级', '二级', '三级', '四级', '五级', '六级']
+  const lbl = cnLevels[levels.length - 1] ? `${cnLevels[levels.length - 1]}分类` : `${levels.length}级分类`
+  return `落实至${lbl}`
 }
 
 function formatDimensionConstraints(tags: Record<string, any> | undefined): string {

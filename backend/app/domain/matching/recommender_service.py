@@ -1609,6 +1609,11 @@ async def evaluate_family_recommendations(
             ):
                 is_survey_demoted = True
 
+            # 规则待校核（未审批或规则不可执行）的政策不得纳入政策匹配推荐结果，仅保留在政策校核工作台待人工审阅
+            if (not prv or prv.status != "APPROVED") or eval_res.get("eligibility_status") == "POLICY_UNVERIFIED":
+                record_exclusion("POLICY_UNVERIFIED_EXCLUDED", pm.measure_id, pm.canonical_name)
+                continue
+
             # 待核验自检（自动执行，无需手工跑脚本）：
             # 对判为待核验的政策拆到条件叶子，标记“家庭已有值却仍判未知”的字段，
             # 结果汇总到 pipeline_trace.verification_audit，并在这里按 measure 暂存。
@@ -1792,7 +1797,7 @@ async def evaluate_family_recommendations(
                         "matched_reasons": [will_reason, *eval_res["matched_reasons"]],
                     }
             willingness_tag = (
-                "未来发展意愿辅助推荐"
+                "意向辅助"
                 if is_willingness_assisted
                 else ("意向低优先" if is_survey_demoted else None)
             )
@@ -2021,6 +2026,27 @@ async def evaluate_family_recommendations(
         )
     else:
         _fit_stats = {"promoted": 0, "kept": 0, "demoted_to_leads": 0, "missing": 0}
+    # 严格收口推荐表线索：不对症（SEMANTIC_MISFIT）与规则待校核（POLICY_UNVERIFIED）均不进入面向用户的推荐表，
+    # 仅保留真正“缺家庭信息待现场核实”的 PENDING_FACTS 条目，并在 exclusion_counts 中留痕审计。
+    kept_leads: list[dict[str, Any]] = []
+    for _ld in policy_leads:
+        _st = _ld.get("eligibility_status")
+        if _st == "SEMANTIC_MISFIT" or (_ld.get("fit_verdict") or _ld.get("_fit")) == "MISFIT":
+            record_exclusion(
+                "SEMANTIC_MISFIT_EXCLUDED",
+                str(_ld.get("measure_id") or ""),
+                str(_ld.get("measure_title") or ""),
+            )
+            continue
+        if _st == "POLICY_UNVERIFIED":
+            record_exclusion(
+                "POLICY_UNVERIFIED_EXCLUDED",
+                str(_ld.get("measure_id") or ""),
+                str(_ld.get("measure_title") or ""),
+            )
+            continue
+        kept_leads.append(_ld)
+    policy_leads[:] = kept_leads
     if not include_unverified_leads:
         policy_leads.clear()
 

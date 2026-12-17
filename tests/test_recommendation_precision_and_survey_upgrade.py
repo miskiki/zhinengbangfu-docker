@@ -371,6 +371,13 @@ def test_farmer_intention_survey_breeding_end_to_end_and_suppresses_planting():
                      {"field": "person.special_tags", "op": "IN", "value": ["新生儿"]},
                      {"field": "person.newborn", "op": "EQ", "value": True, "label": "适用对象为新生儿"},
                  ]}}),
+                # 5. 规则待校核（PENDING_REVIEW）政策：绝对不允许进入匹配推荐表或线索
+                ("PM_UNAPPROVED", "PMV_UNAPP", "PRV_UNAPP", "SRC_UNAPP", "未审阅测试补助", "综合保障", "临时救助", "临时救助",
+                 "倾斜", "莲花县", "脱贫户、监测对象", "脱贫户临时救助", "1000元",
+                 {"scope": "FAMILY", "eligibility": {"all": [
+                     {"field": "family.region", "op": "REGION_APPLIES", "value": ["莲花县"]},
+                     {"field": "family.identities", "op": "IN", "value": ["脱贫户/脱贫人口"]},
+                 ]}}),
             ]
 
             for idx, (mid, vid, rid, sid, title, c1, c2, c3, attr, reg, tgt, cond, amt, rule) in enumerate(catalog, start=1):
@@ -385,7 +392,11 @@ def test_farmer_intention_survey_breeding_end_to_end_and_suppresses_planting():
                     status="PUBLISHED",
                 ))
                 db.add(PolicyRuleVersion(
-                    rule_version_id=rid, version_id=vid, rule_json=rule, status="APPROVED", review_note="ok"
+                    rule_version_id=rid,
+                    version_id=vid,
+                    rule_json=rule,
+                    status="PENDING_REVIEW" if mid == "PM_UNAPPROVED" else "APPROVED",
+                    review_note="pending" if mid == "PM_UNAPPROVED" else "ok",
                 ))
                 db.add(PolicySourceRef(
                     source_ref_id=sid, file_id="PF_T1", locator_json={"sheet": "政策", "row_index": idx},
@@ -410,14 +421,21 @@ def test_farmer_intention_survey_breeding_end_to_end_and_suppresses_planting():
             lead_ids = {ld["measure_id"] for ld in eval_out["policy_leads"]}
             all_ids = item_ids | lead_ids
 
-            # 1) 养殖政策进入正式 items，且带未来发展意愿辅助推荐标签（非“参考”）
+            # 1) 养殖政策进入正式 items，且带「意向辅助」标签（非“参考”）
             assert "PM_POULTRY_1" in item_ids
             assert "PM_POULTRY_2" in item_ids
             for mid in ("PM_POULTRY_1", "PM_POULTRY_2"):
                 row = next(it for it in eval_out["items"] if it["measure_id"] == mid)
                 assert row["eligibility_status"] == "MATCHED_CONDITIONS"
                 assert row["willingness_assisted"] is True
-                assert row["willingness_tag"] == "未来发展意愿辅助推荐"
+                assert row["willingness_tag"] == "意向辅助"
+
+            # 1b) 规则待校核（PENDING_REVIEW）政策绝不进入推荐项或线索
+            assert "PM_UNAPPROVED" not in all_ids
+            assert all(
+                ld.get("eligibility_status") not in ("POLICY_UNVERIFIED", "SEMANTIC_MISFIT")
+                for ld in eval_out["policy_leads"]
+            )
 
             # 2) 农作物种植政策（水稻、蔬菜）必须被抑制，绝不出现在推荐表或线索中
             assert "PM_RICE" not in all_ids
@@ -490,7 +508,7 @@ def test_attribution_smart_chat_and_table_sync_without_reference_label():
                 "amount_display": "50元/羽",
                 "eligibility_status": "MATCHED_CONDITIONS",
                 "willingness_assisted": True,
-                "willingness_tag": "未来发展意愿辅助推荐",
+                "willingness_tag": "意向辅助",
                 "beneficiaries": [{"role_name": "整户"}],
                 "matched_reasons": ["[发展意愿增补] 计划养殖鸡/鸭/鹅"],
             },
@@ -503,7 +521,7 @@ def test_attribution_smart_chat_and_table_sync_without_reference_label():
                 "amount_display": "40元/羽",
                 "eligibility_status": "MATCHED_CONDITIONS",
                 "willingness_assisted": True,
-                "willingness_tag": "未来发展意愿辅助推荐",
+                "willingness_tag": "意向辅助",
                 "beneficiaries": [{"role_name": "整户"}],
                 "matched_reasons": ["[发展意愿增补] 计划养殖鸡/鸭/鹅"],
             },
@@ -523,30 +541,29 @@ def test_attribution_smart_chat_and_table_sync_without_reference_label():
         "policy_leads": [
             {
                 "measure_id": "M4",
-                "measure_title": "某项扩展备选政策",
-                "category_primary": "综合保障",
+                "measure_title": "跨省务工交通补贴",
+                "category_primary": "就业帮扶",
                 "region_text": "莲花县",
-                "eligibility_status": "SEMANTIC_MISFIT",
-                "eligibility_label": "扩展备选（待复核）",
-                "fit_verdict": "MISFIT",
+                "eligibility_status": "PENDING_FACTS",
+                "eligibility_label": "待核验",
+                "missing_fields": ["省外稳定务工时长是否已满3个月"],
             }
         ],
-        "pending_questions": [],
+        "pending_questions": ["省外稳定务工时长是否已满3个月"],
         "coverage_gaps": [],
     }
 
-    # 1. 模型归因在【产业帮扶】中漏写了第2条政策，且未提及扩展备选 -> 后置护栏必须自动补齐
+    # 1. 模型归因在【产业帮扶】中漏写了第2条政策 -> 后置护栏必须自动补齐
     partial_llm = (
         "该户为莲花县脱贫户，共3人，综合研判匹配以下产业帮扶、健康帮扶帮扶政策，因人施策如下：\n"
         "【产业帮扶】\n"
-        "整户：有养殖意向，匹配到户产业奖补（养殖业·肉禽），支持家禽养殖增收（未来发展意愿辅助推荐）。\n"
+        "整户：有养殖意向，匹配到户产业奖补（养殖业·肉禽），支持家禽养殖增收（意向辅助·未来发展意愿辅助推荐）。\n"
         "【健康帮扶】\n"
         "邓安泽（之孙子）：0岁新生儿，匹配免费新生儿疾病筛查，做好新生儿健康筛查。"
     )
     synced = _enforce_labor_attribution_guard(partial_llm, fg["household_facts"], family_group=fg)
     assert "家禽养殖奖补" in synced
-    assert "【扩展备选与待校核】" in synced
-    assert "某项扩展备选政策" in synced
+    assert "扩展备选" not in synced
 
     # 2. 智能对话证据格式化：必须真实读取 survey_profile 与 beneficiaries.role_name 并同步总项数
     ev = PolicyAdvisorAgent._format_evidence_for_prompt(
@@ -560,8 +577,9 @@ def test_attribution_smart_chat_and_table_sync_without_reference_label():
     assert "意向养殖:鸡、鸭、鹅、家畜" in ev
     assert "对象:邓安泽（之孙子）" in ev
     assert "下方推荐表共 4 项" in ev
-    assert "未来意愿辅助 2 项" in ev
-    assert "扩展备选/待校核政策（1项）" in ev
+    assert "意向辅助 2 项" in ev
+    assert "待核验政策（1项）" in ev
+    assert "扩展备选" not in ev
 
     # 3. 智能对话离线兜底回复：不得使用“命中”，数量与推荐表完全一致
     offline = PolicyAdvisorAgent._build_offline_grounded_reply(
@@ -574,19 +592,22 @@ def test_attribution_smart_chat_and_table_sync_without_reference_label():
     )
     assert "命中" not in offline
     assert "共 **4** 项" in offline
-    assert "未来发展意愿辅助推荐 **2** 项" in offline
+    assert "意向辅助推荐 **2** 项" in offline
 
-    # 4. 智能对话严格家庭锚点必须识别「农户意向调查登记表」与「农户意见：」
+    # 4. 智能对话严格家庭锚点必须识别「农户意向调查登记表」「农户意见：」「意愿等级:」
     assert PolicyAdvisorAgent._STRICT_HOUSEHOLD_ANCHOR.search("农户意向调查登记表\n农户意见：愿意养殖鸡鸭鹅")
+    assert PolicyAdvisorAgent._STRICT_HOUSEHOLD_ANCHOR.search("意愿等级:无。为了增加家庭收入，农户王细玉更倾向于在家务农")
 
-    # 5. 前端推荐表组件检查：去除不恰当的“参考”/“意愿后置参考”，使用不重叠分项统计
+    # 5. 前端推荐表组件检查：模板中去除“参考/规则待校核/扩展备选”，使用“意向辅助”及不重叠三项统计
     table_vue = (ROOT / "frontend" / "src" / "components" / "FamilyRecommendationsTable.vue").read_text(encoding="utf-8")
-    assert "意愿后置参考" not in table_vue
-    assert "· 参考 {{" not in table_vue
-    assert "'MISFIT' ? '参考'" not in table_vue
+    table_tpl = table_vue.split("<script", 1)[0]
+    assert "意愿后置参考" not in table_tpl
+    assert "· 参考 {{" not in table_tpl
+    assert "'MISFIT' ? '参考'" not in table_tpl
+    assert "扩展备选" not in table_tpl
+    assert "规则待校核" not in table_tpl
     assert "directVerifiedItems" in table_vue
-    assert "reviewLeads" in table_vue
-    assert "扩展备选" in table_vue
+    assert "意向辅助" in table_vue
     assert "意向低优先" in table_vue
 
 
@@ -654,6 +675,9 @@ def test_policy_detail_api_and_drawer_expose_policy_classification():
                 data = resp.json()
                 assert data["category_path"] == ["产业帮扶", "养殖业", "家禽"]
                 assert data["category_display"] == "产业帮扶 > 养殖业 > 家禽"
+                assert data["category_level"] == 3
+                assert data["category_level_label"] == "三级分类"
+                assert data["category_detailed_display"] == "一级：产业帮扶 > 二级：养殖业 > 三级：家禽（落实至三级分类）"
                 assert data["policy_attribute"] == "倾斜"
         finally:
             app.dependency_overrides.clear()
@@ -664,4 +688,47 @@ def test_policy_detail_api_and_drawer_expose_policy_classification():
     app_vue = (ROOT / "frontend" / "src" / "App.vue").read_text(encoding="utf-8")
     assert "<dt>政策分类</dt>" in app_vue
     assert "formatPolicyCategoryPath(activePolicyDetail)" in app_vue
+    assert "formatPolicyCategoryLevelBadge(activePolicyDetail)" in app_vue
     assert "<dt>政策属性</dt>" in app_vue
+
+
+def test_narrative_summary_willingness_multi_member_parsing_and_llm_trigger():
+    """验证总结性/叙述性农户意愿描述（示例1/2/3）可正确拆解多成员意向并触发大模型抽取。"""
+    from app.domain.conversation.llm_extractor import needs_llm_fact_extraction
+
+    s1 = (
+        "江西省吉安市泰和县脱贫户，3人。\n"
+        "意愿等级:无。为了增加家庭收入，农户刘检发更倾向于在家务农，参与种植产业，具体倾向种植稻谷。"
+        "发展种植需要启动资金；为了增加家庭收入，农户刘天盛更倾向于外出务工，具体倾向省外打工；"
+        "为了增加家庭收入，农户周亲更倾向于外出务工，具体倾向省外打工"
+    )
+    arch1, surv1 = SurveyInterpreter.split_archive_and_survey(s1)
+    assert "刘检发" in surv1 and "稻谷" not in arch1
+    sp1 = SurveyInterpreter.parse_and_analyze(survey_text=surv1)
+    assert len(sp1["member_surveys"]) == 3
+    assert [m["member_name"] for m in sp1["member_surveys"]] == ["刘检发", "刘天盛", "周亲"]
+    assert sp1["directives"]["target_plant_subtypes"] == ["稻谷"]
+    assert sp1["directives"]["prefer_micro_loan"] is True
+    assert sp1["directives"]["work_location_hints"] == ["OUT_PROVINCE"]
+    assert sp1["directives"]["suppress_unrelated_breeding"] is True
+    ok1, trg1 = needs_llm_fact_extraction(s1)
+    assert ok1 is True and "SURVEY_WILLINGNESS_PRESENT" in trg1
+
+    s2 = (
+        "意愿等级:无。为了增加家庭收入，农户蔡贤标更倾向于外出务工，具体倾向省外打工，为了方便更好的打工，想学点电焊技能；"
+        "为了增加家庭收入，农户曾日平更倾向于在家务农，参与种植产业，具体倾向种植水果。发展种植不需要启动资金；"
+        "为了增加家庭收入，农户曾日娣更倾向于在家务农，参与种植产业，具体倾向种植水果。发展种植不需要启动资金 。"
+    )
+    sp2 = SurveyInterpreter.parse_and_analyze(survey_text=s2)
+    assert [m["member_name"] for m in sp2["member_surveys"]] == ["蔡贤标", "曾日平", "曾日娣"]
+    assert sp2["directives"]["target_skill_types"] == ["电焊"]
+    assert sp2["directives"]["target_plant_subtypes"] == ["水果"]
+    assert sp2["directives"]["prefer_micro_loan"] is False
+    assert sp2["directives"]["suppress_unrelated_breeding"] is True
+
+    s3 = "意愿等级:无。为了增加家庭收入，农户王细玉更倾向于在家务农，参与养殖产业，具体倾向养殖鸡鸭鹅。发展养殖需要启动资金"
+    sp3 = SurveyInterpreter.parse_and_analyze(survey_text=s3)
+    assert [m["member_name"] for m in sp3["member_surveys"]] == ["王细玉"]
+    assert sp3["directives"]["target_breed_subtypes"] == ["鸡", "鸭", "鹅"]
+    assert sp3["directives"]["prefer_micro_loan"] is True
+    assert sp3["directives"]["suppress_unrelated_planting"] is True

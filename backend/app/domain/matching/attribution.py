@@ -76,24 +76,12 @@ def _verified_items(family_group: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _lead_items(family_group: dict[str, Any]) -> list[dict[str, Any]]:
-    """取出真正缺信息待核验的线索（PENDING_FACTS）列表，过滤掉语义扩展备选与政策规则待校核项。"""
+    """取出真正缺信息待核验的线索（PENDING_FACTS）列表；不对症与规则待校核条目不纳入推荐与归因。"""
     return [
         x for x in (family_group.get("policy_leads") or [])
         if isinstance(x, dict)
         and x.get("_fit") != "MISFIT"
         and x.get("eligibility_status") not in ("SEMANTIC_MISFIT", "POLICY_UNVERIFIED")
-    ]
-
-
-def _secondary_lead_items(family_group: dict[str, Any]) -> list[dict[str, Any]]:
-    """取出推荐表中展示的扩展备选/规则待校核政策（SEMANTIC_MISFIT / POLICY_UNVERIFIED），确保文字归因与推荐表数量一致。"""
-    return [
-        x for x in (family_group.get("policy_leads") or [])
-        if isinstance(x, dict)
-        and (
-            x.get("_fit") == "MISFIT"
-            or x.get("eligibility_status") in ("SEMANTIC_MISFIT", "POLICY_UNVERIFIED")
-        )
     ]
 
 
@@ -262,15 +250,12 @@ def build_attribution_messages(family_group: dict[str, Any]) -> list[dict[str, s
     # 完整保留全部大类与子类政策（上限放宽到 40 条），避免截断导致首句大类、数量或下文子类漏项
     verified = _select_diverse_verified_items(_verified_items(family_group), max_items=40)
     leads = _lead_items(family_group)
-    secondary_leads = _secondary_lead_items(family_group)
-    total_table_count = len(verified) + len(leads) + len(secondary_leads)
+    total_table_count = len(verified) + len(leads)
     will_count = sum(1 for x in verified if x.get("willingness_assisted"))
     direct_count = len(verified) - will_count
     lines.append(
-        f"推荐表总计 {total_table_count} 项（直接符合条件 {direct_count} 项、未来发展意愿辅助推荐 {will_count} 项、"
-        f"待核验 {len(leads)} 项"
-        + (f"、扩展备选/待校核 {len(secondary_leads)} 项" if secondary_leads else "")
-        + "，严禁漏写任一条政策）："
+        f"推荐表总计 {total_table_count} 项（直接符合条件 {direct_count} 项、意向辅助推荐 {will_count} 项、"
+        f"待核验 {len(leads)} 项，严禁漏写任一条政策）："
     )
 
     ordered_section_titles: list[str] = []
@@ -366,14 +351,6 @@ def build_attribution_messages(family_group: dict[str, Any]) -> list[dict[str, s
             lines.append(f"- {cat_tag}{ben_prefix}{title}{q_tip}")
     elif not pending:
         lines.append("待核实状态：无待核实缺项（条件已明确，句末严禁自行编造“建议进一步核实…”）")
-    if secondary_leads:
-        sec_titles = "、".join(
-            re.sub(r"[\r\n]+", "", str(x.get("measure_title") or "")).strip()
-            for x in secondary_leads[:10]
-            if x.get("measure_title")
-        )
-        if sec_titles:
-            lines.append(f"扩展备选/待校核政策（共 {len(secondary_leads)} 项，末尾写入【扩展备选与待校核】）：{sec_titles}")
     lines.append("</可推荐帮扶政策>")
 
     gaps = family_group.get("coverage_gaps") or []
@@ -395,8 +372,6 @@ def build_attribution_messages(family_group: dict[str, Any]) -> list[dict[str, s
         final_titles.append("暂无可匹配政策")
     if leads or pending:
         final_titles.append("待核实事项")
-    if secondary_leads:
-        final_titles.append("扩展备选与待校核")
     if final_titles:
         bracket_list = "、".join(f"【{t}】" for t in final_titles)
         lines.append(
@@ -481,7 +456,7 @@ def _build_category_section_lines(
             ][:2]
             _effect_desc = f"落实{'、'.join(reasons)}对应保障" if reasons else "缓解家庭帮扶困难"
         sub_prefix = f"{sub_disp}子类" if (sub_disp and sub_disp not in title and (not ter_cat or ter_cat not in title)) else ""
-        will_suffix = "（未来发展意愿辅助推荐）" if item.get("willingness_assisted") else ""
+        will_suffix = "（意向辅助·未来发展意愿辅助推荐）" if item.get("willingness_assisted") else ""
         if sub_prefix:
             rows.append(f"{person_label}：{brief_txt}，匹配{title}（{sub_prefix}），{_effect_desc}{will_suffix}。")
         else:
@@ -588,13 +563,6 @@ def build_deterministic_attribution(family_group: dict[str, Any]) -> str:
             out_lines.append("整户：需核验" + "；".join(str(x) for x in pending[:10]) + "。")
         if lead_titles:
             out_lines.append("整户：建议核实是否适用" + "、".join(lead_titles) + "。")
-
-    # 5. 扩展备选/待校核段（仅当推荐表中存在此类条目时补充，确保推荐表与文字归因数量完全一致）
-    secondary_leads = _secondary_lead_items(family_group)
-    sec_titles = [str(x.get("measure_title")) for x in secondary_leads[:12] if x.get("measure_title")]
-    if sec_titles:
-        out_lines.append("【扩展备选与待校核】")
-        out_lines.append("整户：另有" + "、".join(sec_titles) + "列为扩展备选或规则待校核项，可结合现场情况人工复核。")
 
     return _sanitize_technical_wording("\n".join(out_lines))
 
@@ -953,7 +921,7 @@ def _reconcile_attribution_categories(
         """把当前解析到的区块归入常规大类映射或尾部特殊区块列表。"""
         if cur_cat is None or not cur_rows:
             return
-        if "暂无可匹配" in cur_cat or "待核实" in cur_cat or "扩展备选" in cur_cat:
+        if "暂无可匹配" in cur_cat or "待核实" in cur_cat:
             special_sections.append((cur_cat, list(cur_rows)))
         elif cur_cat in expected_set:
             regular_sections.setdefault(cur_cat, []).extend(cur_rows)
@@ -988,16 +956,6 @@ def _reconcile_attribution_categories(
                 rows.extend(_build_category_section_lines(cat, missing_in_cat, facts))
         if rows:
             aligned_sections.append((cat, rows))
-
-    # 若推荐表中存在扩展备选/待校核政策但模型未提及，补齐尾部说明以防表文数量脱节
-    sec_leads = _secondary_lead_items(family_group)
-    if sec_leads and not any("扩展备选" in sp_cat for sp_cat, _ in special_sections):
-        sec_titles = [str(x.get("measure_title")) for x in sec_leads[:12] if x.get("measure_title")]
-        if sec_titles:
-            special_sections.append((
-                "扩展备选与待校核",
-                ["整户：另有" + "、".join(sec_titles) + "列为扩展备选或规则待校核项，可结合现场情况人工复核。"],
-            ))
 
     # 同步首句总述中的大类清单，使首句大类与下方展开大类严格 1:1 对应
     cat_phrase = "、".join(cat for cat, _ in aligned_sections)

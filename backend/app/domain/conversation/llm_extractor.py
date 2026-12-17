@@ -24,7 +24,7 @@ from app.infrastructure.models.scheduler import ExecutionBudget, ModelCallResult
 logger = logging.getLogger(__name__)
 
 # 家庭深度理解结果缓存：提示词或契约变更时必须递增版本号使旧缓存自动失效
-EXTRACT_PROMPT_VERSION = 10
+EXTRACT_PROMPT_VERSION = 11
 _EXTRACT_CACHE = TTLCache(max_entries=128, ttl_sec=900.0)
 
 _OTHER_AMBIGUITY_CUES_RE = re.compile(
@@ -87,8 +87,8 @@ _EXTRACT_MULTI_TABLE_ADDON = (
 )
 
 _EXTRACT_SURVEY_ADDON = (
-    '\n[未来发展意愿抽取] 通读意愿/农户意向调查登记表/农户意见（不限固定问法），勿将未实施的未来意愿混入致贫原因或已种养品种，提炼到 intent_signals、future_willingness_hints，并务必输出 survey_intent（仅填非空项；若农户只愿养殖则只填 breeding_items 勿填 planting_items，反之亦然）：'
-    '{"planting_items":["作物"],"breeding_items":["家畜禽水产"],"skill_topics":["技能"],"public_job_intent":true,"loan_intent":true,"entrepreneurship_intent":true,"other_future_topics":["其他方向"],"suppress_planting":false}'
+    '\n[未来发展意愿抽取] 通读全部意愿表述（既含问答问卷、农户意向调查登记表/农户意见，也含“意愿等级:…为了增加家庭收入，农户XXX更倾向于…”等总结性叙述；逐成员提取，勿将未实施的未来意愿混入致贫原因或已种养品种；需要启动资金设 loan_intent:true，不需要启动资金勿设 true），提炼到 intent_signals、future_willingness_hints，并务必输出 survey_intent（仅填非空项；若农户只愿养殖则只填 breeding_items 勿填 planting_items，反之亦然）：'
+    '{"has_willingness":true,"planting_items":["稻谷/水果"],"breeding_items":["鸡/鸭/鹅"],"skill_topics":["电焊"],"work_location_hints":["OUT_PROVINCE"],"public_job_intent":true,"loan_intent":true,"entrepreneurship_intent":true,"other_future_topics":["其他方向"],"suppress_planting":false,"member_intents":[{"member":"姓名","income_way":"FARMING|MIGRANT_WORK|ENTREPRENEURSHIP","planting_items":[],"breeding_items":[],"skill_topics":[],"work_location":"NEARBY|IN_PROVINCE|OUT_PROVINCE","loan_intent":true}]}'
 )
 
 
@@ -267,7 +267,8 @@ _AUXILIARY_DATA_CUE_RE = re.compile(
     r"部门(?:推送|共享|辅助|回流)|民政(?:数据|信息)|教育(?:数据|资助)|残联(?:数据|信息)|卫健(?:数据|信息)|人社(?:数据|信息)|农业(?:数据|信息)|辅助信息|扩展数据)"
 )
 _WILLINGNESS_TEXT_CUE_RE = re.compile(
-    r"(?:发展意愿|帮扶意愿|意愿调研|意愿调查|意愿登记|发展意向|帮扶意向|意向调查|意向登记|农户意向调查|农户意见|帮扶意见|问卷|后续打算|"
+    r"(?:发展意愿|帮扶意愿|意愿调研|意愿调查|意愿登记|意愿等级|发展意向|帮扶意向|意向调查|意向登记|农户意向调查|农户意见|帮扶意见|问卷|后续打算|"
+    r"更倾向于(?:在家务农|外出务工|外出打工|创业)|参与(?:种植|养殖)产业|具体倾向(?:种植|养殖|省外|省内|就近)|(?:不)?需要启动资金|想学点|"
     r"(?:计划|打算|准备|愿意|想要|想)(?:具体)?(?:种植|养殖|种|养|发展|申请|学习|参加|从事))"
 )
 _TABULAR_DATA_CUE_RE = re.compile(
