@@ -9,6 +9,8 @@ export default defineConfig({
   },
   server: {
     port: 5173,
+    // 允许经反向代理/域名映射访问（Vite 5.4+ 默认仅放行 localhost 与 IP）
+    allowedHosts: ['zcznbf.zjwq.net'],
     proxy: {
       '/api': {
         target: 'http://127.0.0.1:8010',
