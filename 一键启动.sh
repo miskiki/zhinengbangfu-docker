@@ -205,6 +205,8 @@ cd "$1" || { echo "无法进入目录: $1"; sleep 5; exit 1; }
 pidfile="$2"; logfile="$3"; extra_path="$4"
 shift 4
 [ -n "$extra_path" ] && export PATH="$extra_path:$PATH"
+# 清除外部代理环境变量：模型服务与内部接口均直连，避免桌面/全局代理残留导致连接失败
+unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
 echo $$ > "$pidfile"
 printf '\033]0;知策·智能帮扶 - 后端 (8010)\007'
 "$@" 2>&1 | tee "$logfile"
@@ -217,6 +219,8 @@ cd "$1" || { echo "无法进入目录: $1"; sleep 5; exit 1; }
 pidfile="$2"; logfile="$3"; extra_path="$4"
 shift 4
 [ -n "$extra_path" ] && export PATH="$extra_path:$PATH"
+# 清除外部代理环境变量：前端与内部接口均直连，避免桌面/全局代理残留干扰
+unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
 echo $$ > "$pidfile"
 printf '\033]0;知策·智能帮扶 - 前端 (5173)\007'
 "$@" 2>&1 | tee "$logfile"
@@ -268,10 +272,10 @@ start_detached() {
   shift 3
   rm -f "$pidfile"
   if command -v setsid >/dev/null 2>&1; then
-    ( cd "$workdir" && exec setsid bash -c 'echo $$ > "$1"; shift; exec "$@"' _ "$pidfile" "$@" ) \
+    ( cd "$workdir" && exec setsid bash -c 'unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY; echo $$ > "$1"; shift; exec "$@"' _ "$pidfile" "$@" ) \
       > "$logfile" 2>&1 < /dev/null &
   else
-    ( cd "$workdir" && exec nohup bash -c 'echo $$ > "$1"; shift; exec "$@"' _ "$pidfile" "$@" ) \
+    ( cd "$workdir" && exec nohup bash -c 'unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY; echo $$ > "$1"; shift; exec "$@"' _ "$pidfile" "$@" ) \
       > "$logfile" 2>&1 < /dev/null &
   fi
   wait_pidfile "$pidfile" 25 || true
