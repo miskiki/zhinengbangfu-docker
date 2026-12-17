@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from app.domain.matching.aid_rules import (
@@ -21,7 +21,7 @@ from app.domain.matching.aid_rules import (
     is_whole_household_no_labor,
 )
 from app.domain.matching.heuristics import HIGH_INCOME_MEDICAL_EXCLUSION_YUAN, VECTOR_HIT_MIN_SCORE
-from app.domain.matching.policy_taxonomy import classify_policy_intent_gate
+from app.domain.matching.policy_taxonomy import classify_policy_intent_gate, compute_benefit_family_key
 from app.domain.matching.recommendations import (
     DEFAULT_AID_IDENTITIES,
     assess_household_difficulty,
@@ -69,6 +69,8 @@ class HouseholdAidContext:
     can_develop: bool
     per_capita_income: Optional[float]
     rigid_expenses: Optional[float]
+    explicit_identities: list[str] = field(default_factory=list)
+    default_monitor_injected: bool = False
 
 
 @dataclass
@@ -110,14 +112,21 @@ def resolve_household_aid_context(
         if is_aid_target
         else amb_src
     )
-    # 系统中待匹配困难家庭默认具备「监测对象(防止返贫致贫对象)」身份，不再重复要求核实监测对象身份
+    # 系统中待匹配困难家庭内部默认按「监测对象(防止返贫致贫对象)」口径参与资格匹配，不再重复要求核实监测对象身份；
+    # 同时记录 explicit_identities 与 _default_monitor_injected，仅在输入原文明确提及或推断出时才在回答中展示该身份。
+    explicit_identities = list(dict.fromkeys(eligibility_facts.get("identities") or []))
+    default_monitor_injected = bool(
+        is_aid_target and "监测对象(防止返贫致贫对象)" not in explicit_identities
+    )
     admitted_identities = list(dict.fromkeys([
-        *(eligibility_facts.get("identities") or []),
+        *explicit_identities,
         *(("监测对象(防止返贫致贫对象)",) if is_aid_target else ()),
     ]))
     eval_facts = {
         **eligibility_facts,
         "identities": admitted_identities,
+        "_explicit_identities": explicit_identities,
+        **({"_default_monitor_injected": True} if default_monitor_injected else {}),
         **({"_is_confirmed_normal": True} if is_confirmed_normal else {}),
         **({"_is_aid_target_household": True} if is_aid_target else {}),
         **({"_is_excluded_from_monitoring": True} if explicitly_excluded else {}),
@@ -145,6 +154,8 @@ def resolve_household_aid_context(
         can_develop=can_develop,
         per_capita_income=_safe_float(eligibility_facts.get("annual_per_capita_income")),
         rigid_expenses=_safe_float(eligibility_facts.get("rigid_expenses")),
+        explicit_identities=explicit_identities,
+        default_monitor_injected=default_monitor_injected,
     )
 
 
@@ -595,3 +606,291 @@ def filter_development_beneficiaries(
             continue
         labor_bens.append(b)
     return labor_bens
+
+
+_HOUSEHOLD_ONLY_PENDING_FIELD_RE = re.compile(
+    r"^(?:困难/帮扶身份认定|是否具备「|家庭所|房屋危险等级|现有住房套数|正式危房鉴定|"
+    r"住房是否因灾|是否已核实属于该措施规定的农村低收入住房保障对象|具体医疗费用支出|"
+    r"具体种植/养殖品种|整户|是否属于无房户|唯一住房|耕地|种养|小额信贷|是否需要申请小额信贷|"
+    r"请核实本户|本户是否)"
+)
+_PERSON_SCOPED_CATEGORY_SET = frozenset({
+    "就业帮扶", "公益岗位帮扶", "义务教育保障", "其他教育帮扶",
+})
+_PERSON_SCOPED_TITLE_RE = re.compile(
+    r"务工|交通补贴|技能|培训|鉴定|创业|求职|公益|护林|寄宿|助学|免学|雨露|残疾|"
+    r"高龄|养老|筛查|新生儿|孕产|大病|慢病|住院|毕业生|中考|高考"
+)
+_PERSON_SCOPED_FIELD_RE = re.compile(
+    r"本人|该成员|学生|寄宿|学段|务工|劳动|残疾|参保|缴费|年龄|孕|新生儿|毕业|鉴定|证书|创业"
+)
+_GENERIC_REASON_SKIP_RE = re.compile(
+    r"属地符合|家庭依据：|符合帮扶政策适用范围|监测对象|防止返贫致贫对象"
+)
+
+
+def _member_to_ben(member: dict[str, Any]) -> dict[str, Optional[str]]:
+    """将成员事实字典转换为受益人引用对象。"""
+    return {
+        "member_ref_id": member.get("member_ref_id"),
+        "role_name": member.get("role_name"),
+    }
+
+
+def _infer_candidate_members_for_pending(
+    title: str,
+    cat: str,
+    missing_fields: list[str],
+    members: list[dict[str, Any]],
+) -> tuple[list[dict[str, Optional[str]]], bool]:
+    """为个人级待核验政策精准定位候选成员，返回 (候选成员列表, 是否强角色约束)。
+
+    强角色约束政策（就业/公益岗/技能/务工/教育/残疾/养老代缴）若户内无任何合理候选成员，
+    返回空列表并标记 strict=True，调用方应舍弃该待核验条目而不是退回“整户”。
+    """
+    if not members:
+        return [], False
+    mf_blob = " ".join(str(x) for x in missing_fields)
+    title_cat = f"{title} {cat}"
+
+    # 1. 教育/就学类：仅限在校学生
+    if cat in ("义务教育保障", "其他教育帮扶") or re.search(r"寄宿|助学|免学|雨露|学段|中考|高考", title):
+        cands = [m for m in members if m.get("is_student") is True or bool(m.get("education_stages"))]
+        return [_member_to_ben(m) for m in cands], True
+
+    # 2. 残疾类：仅当政策标题明确面向残疾人时，才强制限定为残疾成员
+    if "残疾" in title:
+        cands = [
+            m for m in members
+            if m.get("disability_level") is not None
+            or any("残疾" in str(t) for t in (m.get("health_tags") or []))
+            or any("残疾" in str(t) for t in (m.get("special_tags") or []))
+        ]
+        return [_member_to_ben(m) for m in cands], True
+
+    # 3. 省外/跨省务工类：优先有省外务工线索的成员，次选在业/有劳动力成员
+    if re.search(r"省外.*务工|跨省.*务工|务工.*交通|交通.*务工", title) or "省外" in mf_blob:
+        out_cands = [
+            m for m in members
+            if m.get("work_location") == "省外" or m.get("confirmed_out_of_province_work") is True
+        ]
+        if out_cands:
+            return [_member_to_ben(m) for m in out_cands], True
+        labor_cands = [
+            m for m in members
+            if not any(k in str(m.get("labor_capacity") or "") for k in ("无劳动", "丧失劳动"))
+            and (m.get("age") is None or 16 <= m["age"] < 65)
+            and not (m.get("is_student") is True and (m.get("age") is None or m["age"] < 18))
+        ]
+        return [_member_to_ben(m) for m in labor_cands], True
+
+    # 4. 就业/公益岗/技能培训/创业/求职类：仅限劳动年龄段有劳动力成员
+    if cat in ("就业帮扶", "公益岗位帮扶") or re.search(r"技能|培训|鉴定|创业|求职|公益性岗位|护林员", title):
+        is_grad = "高校毕业生" in title or "求职补贴" in title
+        cands = []
+        for m in members:
+            lab_txt = str(m.get("labor_capacity") or "")
+            age_val = m.get("age")
+            if "无劳动" in lab_txt or "丧失劳动" in lab_txt:
+                continue
+            if age_val is not None and age_val < 16:
+                continue
+            if not is_grad and m.get("is_student") is True and (age_val is None or age_val < 18):
+                continue
+            if age_val is not None and age_val >= 65 and m.get("employment_status") != "EMPLOYED" and "普通劳动" not in lab_txt:
+                continue
+            cands.append(m)
+        return [_member_to_ben(m) for m in cands], True
+
+    # 5. 养老保险代缴/缴费阶段：仅限16-59岁非在校生
+    if re.search(r"养老.*代缴|缴费阶段|城乡居民.*养老保险", title) or "缴费阶段" in mf_blob:
+        cands = [
+            m for m in members
+            if m.get("is_student") is not True
+            and (m.get("age") is None or 16 <= m["age"] <= 59)
+        ]
+        return [_member_to_ben(m) for m in cands], True
+
+    # 6. 医疗/慢病/大病/筛查类：优先已患病成员
+    if cat == "健康帮扶" or re.search(r"大病|慢病|住院|医疗|筛查", title_cat):
+        sick_cands = [
+            m for m in members
+            if bool(m.get("health_tags")) or bool(m.get("diagnosis"))
+        ]
+        if sick_cands:
+            return [_member_to_ben(m) for m in sick_cands], False
+    return [], False
+
+
+def build_pending_verification_summary(
+    row: dict[str, Any],
+    scope: str,
+) -> str:
+    """生成高信息量、对象校准后的待核验说明：明确核验对象、单人符合即可享受原则、已具备前提、待核实条件与参考标准。"""
+    raw_fields = [str(f or "").strip() for f in (row.get("missing_fields") or []) if str(f or "").strip()]
+    cleaned_fields: list[str] = []
+    for f in raw_fields:
+        s = re.sub(r"^[^：:]{2,16}[（(][^）)]+[）)]\s*[：:]\s*", "", f)
+        s = re.sub(r"^满足任一条件[：:]\s*", "是否符合以下任一条件（", s)
+        s = re.sub(r"^待核实", "", s).strip()
+        if s.startswith("是否符合以下任一条件（") and not s.endswith("）"):
+            s += "）"
+        if s and s not in cleaned_fields:
+            cleaned_fields.append(s)
+    if not cleaned_fields:
+        return ""
+
+    ben_names = list(dict.fromkeys(
+        str(b.get("role_name") or "").strip()
+        for b in (row.get("beneficiaries") or [])
+        if isinstance(b, dict) and str(b.get("role_name") or "").strip() and str(b.get("role_name") or "").strip() != "整户"
+    ))
+    if scope == "PERSON" and ben_names:
+        if len(ben_names) == 1:
+            target_part = f"核验对象：{ben_names[0]}（该成员核验符合即可享受，无需核验整户）"
+        else:
+            shown = "、".join(ben_names[:4]) + (f"等{len(ben_names)}人" if len(ben_names) > 4 else "")
+            target_part = f"核验对象：{shown}（户内任一成员符合即可享受，无需整户逐一核验）"
+    else:
+        target_part = "核验对象：整户（户级统一条件）"
+
+    # 提炼已满足的客观前提（过滤泛化/默认身份/长双边依据）
+    basis_bits: list[str] = []
+    for r in (row.get("matched_reasons") or []):
+        rs = str(r or "").strip()
+        if not rs or _GENERIC_REASON_SKIP_RE.search(rs):
+            continue
+        rs = re.sub(r"^\[[^\]]+\]\s*", "", rs).strip()
+        rs = rs.replace("匹配", "符合")
+        if rs and len(rs) <= 28 and rs not in basis_bits:
+            basis_bits.append(rs)
+        if len(basis_bits) >= 2:
+            break
+
+    missing_part = "待核实：" + "；".join(cleaned_fields[:3])
+
+    cond_txt = re.sub(r"\s+", " ", str(row.get("_conditions_text") or "")).strip()
+    cond_part = ""
+    if cond_txt and len(cond_txt) >= 6:
+        cond_snippet = cond_txt[:56].rstrip("，,；;、")
+        if len(cond_txt) > 56:
+            cond_snippet += "…"
+        # 避免与待核实字段完全重复
+        if not any(cond_snippet[:12] in cf for cf in cleaned_fields):
+            cond_part = f"政策口径：{cond_snippet}"
+
+    amt = str(row.get("amount_display") or "").strip()
+    amt_part = ""
+    if amt and amt not in ("按政策规定核定", "查看原文标准", "查阅政策原文"):
+        amt_part = f"参考标准：{amt}"
+
+    parts = [target_part]
+    if basis_bits:
+        parts.append("已具备前提：" + "、".join(basis_bits))
+    parts.append(missing_part)
+    if cond_part:
+        parts.append(cond_part)
+    if amt_part:
+        parts.append(amt_part)
+    return "｜".join(parts)
+
+
+def calibrate_pending_verification_leads(
+    *,
+    items_dto: list[dict[str, Any]],
+    policy_leads: list[dict[str, Any]],
+    members: list[dict[str, Any]],
+    focus_measure_id: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """统一校准待核验条目：
+    1. 若同政策或同待遇族已在正式推荐表中命中（户内已有至少1人符合并享受），剔除冗余待核验；
+    2. 个人级待核验严格绑定具体候选成员，不再泛化为“整户”，无合理候选成员时直接舍弃；
+    3. 生成包含核验对象、单人符合即可享受原则、已具备前提、待核实要点与政策口径的高信息量 verification_summary。
+    """
+    matched_ids: set[str] = set()
+    matched_titles: set[str] = set()
+    matched_families: set[str] = set()
+    for it in items_dto:
+        if it.get("eligibility_status") != "MATCHED_CONDITIONS":
+            continue
+        mid = str(it.get("measure_id") or "").strip()
+        title = str(it.get("measure_title") or "").strip()
+        cat = str(it.get("category_primary") or "").strip()
+        if mid:
+            matched_ids.add(mid)
+        if title:
+            matched_titles.add(title.split("（")[0].strip())
+        fam_key = compute_benefit_family_key(
+            cat,
+            str(it.get("category_secondary") or ""),
+            str(it.get("category_tertiary") or ""),
+            title,
+        )
+        if fam_key:
+            matched_families.add(fam_key)
+
+    calibrated: list[dict[str, Any]] = []
+    for row in policy_leads:
+        if row.get("eligibility_status") != "PENDING_FACTS":
+            calibrated.append(row)
+            continue
+        mid = str(row.get("measure_id") or "").strip()
+        title = str(row.get("measure_title") or "").strip()
+        base_title = title.split("（")[0].strip()
+        cat = str(row.get("category_primary") or "").strip()
+        fam_key = compute_benefit_family_key(
+            cat,
+            str(row.get("category_secondary") or ""),
+            str(row.get("category_tertiary") or ""),
+            title,
+        )
+        # 户内已有成员满足该政策或同待遇族政策时，不再重复展示待核验
+        if (
+            (mid and mid in matched_ids)
+            or (base_title and base_title in matched_titles)
+            or (fam_key and fam_key in matched_families)
+        ):
+            continue
+
+        missing_fields = [str(x) for x in (row.get("missing_fields") or []) if str(x).strip()]
+        existing_bens = [
+            b for b in (row.get("beneficiaries") or [])
+            if isinstance(b, dict) and str(b.get("role_name") or "").strip() not in ("", "整户")
+        ]
+        all_household_fields = bool(missing_fields) and all(
+            _HOUSEHOLD_ONLY_PENDING_FIELD_RE.match(
+                re.sub(r"^[^：:]{2,16}[（(][^）)]+[）)]\s*[：:]\s*", "", f).strip()
+            )
+            for f in missing_fields
+        )
+        is_person_scoped = (
+            not all_household_fields
+            and (
+                bool(existing_bens)
+                or cat in _PERSON_SCOPED_CATEGORY_SET
+                or bool(_PERSON_SCOPED_TITLE_RE.search(title))
+                or any(_PERSON_SCOPED_FIELD_RE.search(f) for f in missing_fields)
+            )
+        )
+        scope = "PERSON" if is_person_scoped else "FAMILY"
+
+        if scope == "PERSON":
+            if existing_bens and cat in ("就业帮扶", "公益岗位帮扶"):
+                existing_bens = filter_development_beneficiaries(existing_bens, members, title)
+            if not existing_bens and members:
+                inferred_bens, is_strict_role = _infer_candidate_members_for_pending(
+                    title, cat, missing_fields, members
+                )
+                if inferred_bens:
+                    existing_bens = inferred_bens
+                elif is_strict_role and not (focus_measure_id and mid == focus_measure_id):
+                    # 强个人角色政策但户内无任何合理候选成员（如无劳动力/无学生/无残疾人），直接舍弃
+                    continue
+            row["beneficiaries"] = existing_bens
+        else:
+            row["beneficiaries"] = []
+
+        row["verification_scope"] = scope
+        row["verification_summary"] = build_pending_verification_summary(row, scope)
+        calibrated.append(row)
+    return calibrated

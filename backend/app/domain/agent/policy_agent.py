@@ -72,7 +72,7 @@ AGENT_SYSTEM_PROMPT = """你是江西省智能帮扶系统的政策与帮扶研�
 4. **务实清晰的结构与排版规范**：
    - 查询政策时，先结合库内范围统计说明该地区/分类的真实覆盖情况，再逐条标明政策名称、分类路径、适用区域、补助标准与核心条件；
    - 咨询申请方式/流程时，清晰列出适用条件、办理流程、实施/经办部门与联系电话（若原表未列明则如实告知“原表未列明”）；
-   - 当 <database_evidence> 中包含 `[家庭资格研判结果]` 时，这是系统统一资格匹配引擎的正式研判结果，且界面下方会同步展示完整的「智能帮扶计划推荐表」：请严格基于该户真实输入事实、成员结构、辅助信息及农户意愿/意向调查信息，按大类与子类做精炼归因总结（先总述推荐表总项数与覆盖大类，再逐类完整覆盖所有直接符合条件政策与意向辅助推荐政策，标明受益对象——全员符合统一称“整户”、待核验事项，确保回答中提及的政策数量和清单与下方推荐表严格一致，不得遗漏政策，不得把意向辅助或直享政策说成“参考”，严禁臆测未提及的家庭特征或推荐户内无对应受益人的政策，严禁使用“命中/召回/筛中”等技术词，严禁编造未在清单中的政策）；
+   - 当 <database_evidence> 中包含 `[家庭资格研判结果]` 时，这是系统统一资格匹配引擎的正式研判结果，且界面下方会同步展示完整的「智能帮扶计划推荐表」：请严格基于该户真实输入事实、成员结构、辅助信息及农户意愿/意向调查信息，按大类与子类做精炼归因总结（先总述推荐表总项数与覆盖大类，再逐类完整覆盖所有直接符合条件政策与意向辅助推荐政策，标明受益对象——全员符合统一称“整户”；若有待核验政策，必须写明具体核验对象姓名及称谓、单人符合即可享受原则、已具备前提与待核实具体条件，严禁对个人级政策笼统要求核验整户；确保回答中提及的政策数量和清单与下方推荐表严格一致，不得遗漏政策，不得把意向辅助或直享政策说成“参考”；系统内部默认按帮扶监测口径评估资格，若输入原文未提及或未隐含监测对象身份，严禁在回答中说明或写出“监测对象/防止返贫致贫对象”等默认身份描述，也勿要求核实监测身份；严禁臆测未提及的家庭特征或推荐户内无对应受益人的政策，严禁使用“命中/召回/筛中”等技术词，严禁编造未在清单中的政策）；
    - **序号排版要求**：列举多条政策时，请使用单一连续编号（如 `1.`、`2.`、`3.`），每条下方的细节使用缩进无序列表（`   - `），**严禁出现 `1. 1、`、`1. (1)` 等序号重叠，严禁在同一回答中把连续条目反复重置为 `1.`**；避免滥用分割线（如 `***` / `---`）。"""
 
 CN_ORDINAL_MAP = {
@@ -1104,6 +1104,9 @@ class PolicyAdvisorAgent:
             for fg in family_groups:
                 lines.append(f"## 家庭：{fg.get('family_display_name', '当前咨询家庭')}")
                 lines.append(f"- 家庭概况：{fg.get('extracted_facts_summary', '')}")
+                _fg_hf = fg.get("household_facts") if isinstance(fg.get("household_facts"), dict) else {}
+                if _fg_hf.get("_default_monitor_injected"):
+                    lines.append("- 身份表述约束：输入原文未提及监测对象身份，回答中禁止写出「监测对象」「防止返贫致贫对象」等系统默认身份字样（仅描述输入明确或推断出的特征）。")
                 if fg.get("auxiliary_insights"):
                     lines.append(f"- 辅助信息研判：{'；'.join(str(x) for x in fg['auxiliary_insights'][:6])}")
                 sp = fg.get("survey_profile")
@@ -1178,13 +1181,19 @@ class PolicyAdvisorAgent:
                         f"对象:{bens}{will_tag} | 标准:{it.get('amount_display')} | 依据:{reasons}"
                     )
                 if pending_leads:
-                    lead_str = "；".join(
-                        f"{ld.get('measure_title')}({ld.get('region_text')}，待核验"
-                        + (f"：{'、'.join(str(mf) for mf in (ld.get('missing_fields') or [])[:2])}" if ld.get("missing_fields") else "")
-                        + ")"
-                        for ld in pending_leads
-                    )
-                    lines.append(f"- 待核验政策（{len(pending_leads)}项）：{lead_str}")
+                    lead_parts = []
+                    for ld in pending_leads:
+                        ver_sum = str(ld.get("verification_summary") or "").strip()
+                        if ver_sum:
+                            lead_parts.append(f"{ld.get('measure_title')}({ld.get('region_text')}｜{ver_sum})")
+                        else:
+                            mf_str = "、".join(str(mf) for mf in (ld.get("missing_fields") or [])[:2])
+                            lead_parts.append(
+                                f"{ld.get('measure_title')}({ld.get('region_text')}，待核验"
+                                + (f"：{mf_str}" if mf_str else "")
+                                + ")"
+                            )
+                    lines.append(f"- 待核验政策（{len(pending_leads)}项）：" + "；".join(lead_parts))
                 if fg.get("coverage_gaps"):
                     lines.append(f"- 覆盖缺口提示：{'；'.join(str(x) for x in fg['coverage_gaps'][:4])}")
                 if fg.get("pending_questions"):
@@ -1286,7 +1295,19 @@ class PolicyAdvisorAgent:
                 f"结合您提供的家庭情况（{fg['extracted_facts_summary']}），已完成确定性规则研判，"
                 f"下方推荐表共 **{total_cnt}** 项（{'、'.join(breakdown)}；点击任意一行可查看政策分类、原件溯源与申领流程）。"
             )
-            if fg.get("pending_questions"):
+            if pending_cnt:
+                ver_lines = []
+                for ld in leads:
+                    if (ld.get("fit_verdict") or ld.get("_fit")) == "MISFIT" or ld.get("eligibility_status") in ("SEMANTIC_MISFIT", "POLICY_UNVERIFIED"):
+                        continue
+                    vs = str(ld.get("verification_summary") or "").strip()
+                    if vs:
+                        ver_lines.append(f"- **{ld.get('measure_title')}**：{vs}")
+                    elif ld.get("missing_fields"):
+                        ver_lines.append(f"- **{ld.get('measure_title')}**：需核验{'；'.join(str(x) for x in ld['missing_fields'][:2])}")
+                if ver_lines:
+                    sections.append("待核验事项明细：\n" + "\n".join(ver_lines))
+            elif fg.get("pending_questions"):
                 sections.append(f"建议进一步补充核实：{'；'.join(fg['pending_questions'])}。")
 
         if cited_policies and not detail_bundle:
@@ -1550,17 +1571,24 @@ class PolicyAdvisorAgent:
                         is_chat=True,
                     )
 
-                    # 与「智能帮扶推荐」保持一致：非明确排除的困难家庭默认补齐监测对象身份兜底
+                    # 与「智能帮扶推荐」保持一致：非明确排除的困难家庭内部默认按监测口径参与资格匹配，
+                    # 但通过 display_identities / _default_monitor_injected 控制回答中不暴露未提及的系统默认监测身份
                     _, _sf_normal = assess_household_difficulty(eligibility_facts, full_raw_text)
                     _sf_is_aid = not _sf_normal and not is_explicitly_excluded_from_aid(full_raw_text)
+                    _sf_explicit_identities = list(dict.fromkeys(eligibility_facts.get("identities") or []))
+                    _sf_default_monitor = bool(
+                        _sf_is_aid and "监测对象(防止返贫致贫对象)" not in _sf_explicit_identities
+                    )
                     _sf_identities = list(dict.fromkeys([
-                        *(eligibility_facts.get("identities") or []),
+                        *_sf_explicit_identities,
                         *(("监测对象(防止返贫致贫对象)",) if _sf_is_aid else ()),
                     ]))
                     search_facts = {
                         **updated_facts,
                         **eligibility_facts,
                         "identities": _sf_identities,
+                        "display_identities": _sf_explicit_identities,
+                        **({"_default_monitor_injected": True} if _sf_default_monitor else {}),
                         "need_categories": updated_facts["need_categories"],
                         "summary_text": updated_facts["summary_text"],
                     }
@@ -1817,6 +1845,12 @@ class PolicyAdvisorAgent:
                 else:
                     llm_mode = "CHAT_MODEL_UNAVAILABLE"
                     reply_text = "主模型对话服务暂时不可用，请稍后重试。您的输入已保留，若需进行家庭帮扶政策匹配，请补充所在县区及家庭成员、困难情况。"
+
+        if family_groups and reply_text:
+            from app.domain.matching.attribution import _strip_default_monitor_identity_phrase
+            _first_hf = family_groups[0].get("household_facts") if isinstance(family_groups[0].get("household_facts"), dict) else {}
+            if _first_hf.get("_default_monitor_injected"):
+                reply_text = _strip_default_monitor_identity_phrase(reply_text, _first_hf)
 
         assistant_msg_id = f"MSG_A_{uuid.uuid4().hex[:10].upper()}"
         payload = {

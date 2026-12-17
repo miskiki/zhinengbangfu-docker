@@ -168,6 +168,8 @@ class RecommendationItemDTO(BaseModel):
     ]
     eligibility_label: str
     missing_fields: list[str] = Field(default_factory=list)
+    verification_scope: Optional[str] = None
+    verification_summary: Optional[str] = None
     matched_reasons: list[str] = Field(default_factory=list)
     amount_display: str
     source_ref_ids: list[str] = Field(default_factory=list)
@@ -421,6 +423,8 @@ class BatchRecommendationTableRow(BaseModel):
     reason: str = ""
     matched_reasons: list[str] = Field(default_factory=list)
     missing_fields: list[str] = Field(default_factory=list)
+    verification_scope: Optional[str] = None
+    verification_summary: Optional[str] = None
     implement_department: str = ""
     semantic_reason: Optional[str] = None
     fit_verdict: Optional[str] = None

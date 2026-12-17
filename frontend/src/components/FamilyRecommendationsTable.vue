@@ -144,11 +144,11 @@
                   </template>
                 </div>
                 <div
-                  v-if="item.eligibility_status === 'PENDING_FACTS' && item.missing_fields?.length"
+                  v-if="item.eligibility_status === 'PENDING_FACTS' && (item.verification_summary || item.missing_fields?.length)"
                   class="policy-desc"
-                  style="color: #9f3a3f; font-size: 12px"
+                  style="color: #8f4722; font-size: 12px; line-height: 1.5"
                 >
-                  待核验：{{ formatPendingSentence(item.missing_fields, item.beneficiaries) }}
+                  待核验：{{ item.verification_summary || formatPendingSentence(item.missing_fields, item.beneficiaries) }}
                 </div>
               </td>
               <td>
@@ -293,15 +293,16 @@ function formatPendingSentence(fields?: string[], beneficiaries?: Array<{ role_n
   const hhFields = cleaned.filter((s) => isHouseholdPendingField(s))
   const memFields = cleaned.filter((s) => !isHouseholdPendingField(s))
   if (names) {
+    const scopeHint = rawNames.length === 1 ? '（该成员核验符合即可享受，无需核验整户）' : '（户内任一成员符合即可享受，无需整户逐一核验）'
     if (memFields.length && hhFields.length) {
-      return `${names}需核验${memFields.join('、')}，且本户需核验${hhFields.join('、')}。`
+      return `核验对象：${names}${scopeHint}｜待核实：${memFields.join('、')}，且本户需核验${hhFields.join('、')}。`
     }
     if (memFields.length) {
-      return `${names}需核验${memFields.join('、')}。`
+      return `核验对象：${names}${scopeHint}｜待核实：${memFields.join('、')}。`
     }
-    return `${names}申领需核验本户${hhFields.join('、')}。`
+    return `核验对象：${names}｜申领需核验本户：${hhFields.join('、')}。`
   }
-  return `本户需核验${cleaned.join('、')}。`
+  return `核验对象：整户（户级条件）｜待核实：${cleaned.join('、')}。`
 }
 
 function isSurveyBoosted(item: any): boolean {

@@ -41,33 +41,66 @@ def _cn_seq(index: int) -> str:
 
 ATTRIBUTION_SYSTEM_PROMPT = (
     "你是江西省基层帮扶政策研判助手，服务基层干部落地落实。结合<家庭情况>与<可推荐帮扶政策>，以第三人称输出紧凑、简明、无空行的因人施策研判：\n"
-    "首行总述：该户为【属地】【身份】，共【人数】人，核心困难【致困原因】，【简述收支/劳动力/自主应对；若整户无劳动力须写明「整户无劳动力，不适用开发式帮扶」】，综合研判匹配以下【帮扶大类清单】帮扶政策，因人施策如下：\n"
+    "首行总述：该户位于【属地】（若输入明确或可推断出低保/脱贫/特困/残疾等身份则简述；系统内部已默认按帮扶监测口径评估，若<家庭情况>未列出「监测对象」，严禁在回答中出现「监测对象」「防止返贫致贫对象」等默认身份字样），共【人数】人，核心困难【致困原因】，【简述收支/劳动力/自主应对；若整户无劳动力须写明「整户无劳动力，不适用开发式帮扶」】，综合研判匹配以下【帮扶大类清单】帮扶政策，因人施策如下：\n"
     "紧接各大类（仅单换行，严禁空行）：\n"
     "【大类名称】\n"
     "【姓名（称谓）或整户】：【简要情况】，匹配【具体政策名称】，【解决的问题】。\n"
     "硬性规则：\n"
     "1. 首句大类清单必须与下方「【大类名称】」区块严格一一对应（按指定清单顺序，不缺不编），每大类下完整覆盖所列政策；\n"
     "2. 严格按已合并的对象行精炼成句（每大类 1~2 行，解决问题≤15字且语义完整），严禁拆回多行、严禁在政策名后附补贴标准/金额/比例；仅对明确标「未来发展意愿辅助推荐」的政策在句末注明「（未来发展意愿辅助推荐）」，未标者严禁加注；\n"
-    "3. 原样引用成员真实姓名与称谓，严禁张冠李戴、严禁编造政策/金额/身份；严禁出现「您」「你」「咨询」「命中」「召回」「筛中」「已享受」「已认定」「应享受」；\n"
-    "4. 困难户默认已认定监测对象，勿要求核实监测/脱贫身份；有<覆盖缺口>末尾写「【暂无可匹配政策】」，有实质待核实项末尾写「【待核实事项】」（1~2行）；严格遵守<整户劳动力判定>。"
+    "3. 原样引用成员真实姓名与称谓，严禁张冠李戴、严禁编造或臆测未提及的家庭特征/政策/金额/身份；严禁出现「您」「你」「咨询」「命中」「召回」「筛中」「已享受」「已认定」「应享受」；\n"
+    "4. 严禁要求核实监测/脱贫身份；有<覆盖缺口>末尾写「【暂无可匹配政策】」，有实质待核实项末尾写「【待核实事项】」：必须精准写明具体核验对象（具体成员姓名及称谓，多人候选注明「任一成员符合即可享受，无需整户核验」，仅户级条件才写整户）、已具备前提与待核实具体业务条件，严禁笼统写成「整户需核验」；严格遵守<整户劳动力判定>。"
 )
 
 BATCH_ATTRIBUTION_SYSTEM_PROMPT = (
     "你是江西省基层帮扶政策研判助手，服务对象是乡镇、村社帮扶干部。"
     "请对输入的多户档案逐户独立研判，互不串户，严格按以下紧凑格式说明因人施策理由：\n"
-    "1. risk 写首行总述：「该户为【属地】【身份】，共【人数】人，核心困难【致困原因】，【简述收入/劳动力/自主应对能力】，综合研判匹配以下【大类列表】帮扶政策，因人施策如下：」，"
+    "1. risk 写首行总述：「该户位于【属地】（仅当输入明确或可推断出低保/脱贫/特困/残疾/监测身份时写出，未提及则严禁写出「监测对象」「防止返贫致贫对象」等系统默认身份），共【人数】人，核心困难【致困原因】，【简述收入/劳动力/自主应对能力】，综合研判匹配以下【大类列表】帮扶政策，因人施策如下：」，"
     "其中【大类列表】必须与 sections 中实际展开的帮扶大类完全一一对应（数量、名称、顺序一致，不能缺漏）；\n"
     "2. sections 必须包含本户全部实际有推荐政策的大类（按 15 类顺序），每个 section 的 category 为大类原文，"
     "text 按行写「【姓名或整户】：【简要情况】，匹配【具体政策名称】，【解决的问题】。」（无空行，未来发展意愿辅助政策注明「（未来发展意愿辅助推荐）」）；"
     "匹配后只写政策名称本身，严禁在政策名称后附带补贴标准、具体金额、档次或福利细则；"
     "同一政策适用于多人时必须合并为单行或写「整户」，严禁按人头反复拆行或跨大类重复同一政策；\n"
-    "3. 本系统匹配家庭均为已认定的监测对象（防止返贫致贫对象），严禁要求核实监测对象/脱贫人口身份；"
-    "严禁编造未列出的政策、金额或身份，严禁串户；严禁出现「您」「你」「咨询」「命中」「召回」「筛中」「已享受」「已认定」「应享受」「已批准」；\n"
-    "4. 若整户无劳动力，必须在 risk 中写明「整户无劳动力，不适用开发式帮扶」；若有覆盖缺口，单给 category 为「暂无可匹配政策」的 section；\n"
+    "3. 系统内部已默认按帮扶监测口径评估，严禁要求核实监测对象/脱贫人口身份，且若输入未提及监测对象，严禁在文本中出现「监测对象」「防止返贫致贫对象」等系统默认身份描述；"
+    "严禁编造或臆测未列出的特征、政策、金额或身份，严禁串户；严禁出现「您」「你」「咨询」「命中」「召回」「筛中」「已享受」「已认定」「应享受」「已批准」；\n"
+    "4. 若整户无劳动力，必须在 risk 中写明「整户无劳动力，不适用开发式帮扶」；若有覆盖缺口，单给 category 为「暂无可匹配政策」的 section；"
+    "若有待核实项，check 必须精准指明核验对象（具体成员姓名，多人候选注明任一符合即可享受无需整户核验）及待核实的具体业务条件；\n"
     "5. 只输出单行合法 JSON（勿用 Markdown 代码块）：\n"
-    '{"items":[{"family_id":"原样ID","risk":"该户为...因人施策如下：",'
-    '"sections":[{"category":"健康帮扶","text":"张三（户主）：患大病，匹配医疗救助，减轻住院自付负担。"}],"check":"待核实条件，无则留空"}]}'
+    '{"items":[{"family_id":"原样ID","risk":"该户位于...因人施策如下：",'
+    '"sections":[{"category":"健康帮扶","text":"张三（户主）：患大病，匹配医疗救助，减轻住院自付负担。"}],"check":"核验对象及待核实条件，无则留空"}]}'
 )
+
+
+def _visible_identities(facts: dict[str, Any]) -> list[str]:
+    """返回可对外展示的家庭身份：仅保留输入明确提及或可推断的身份，隐藏系统内部默认注入的监测对象身份。"""
+    if not isinstance(facts, dict):
+        return []
+    if facts.get("display_identities") is not None:
+        return [str(x) for x in (facts.get("display_identities") or []) if x]
+    raw_ids = [str(x) for x in (facts.get("identities") or []) if x]
+    if facts.get("_default_monitor_injected") is True:
+        return [x for x in raw_ids if x != "监测对象(防止返贫致贫对象)"]
+    return raw_ids
+
+
+def _strip_default_monitor_identity_phrase(text: str, facts: dict[str, Any]) -> str:
+    """当监测对象身份仅由系统默认注入而非输入原文提及/推断时，清洗回答中误出现的默认身份字样。"""
+    if not text or not isinstance(facts, dict):
+        return text
+    if not facts.get("_default_monitor_injected"):
+        return text
+    cleaned = re.sub(
+        r"(?:已认定(?:为)?|属于)?(?:防止返贫(?:致贫)?(?:监测)?对象|监测对象(?:[（(]防止返贫致贫对象[）)])?|监测户)(?:家庭)?",
+        "",
+        text,
+    )
+    # 清理移除身份词后可能产生的冗余顿号/空格/“该户为XX，共”句式
+    cleaned = re.sub(r"[、，,]{2,}", "，", cleaned)
+    cleaned = re.sub(r"([（(])[、，,\s]+", r"\1", cleaned)
+    cleaned = re.sub(r"[、，,\s]+([）)])", r"\1", cleaned)
+    cleaned = re.sub(r"该户为([\u4e00-\u9fa5]{2,12}(?:省|市|区|县|管理局|开发区|示范区|新区))(?=[，,])", r"该户位于\1", cleaned)
+    cleaned = re.sub(r"该户为(?=[，,])", "该户", cleaned)
+    return cleaned
 
 
 def _verified_items(family_group: dict[str, Any]) -> list[dict[str, Any]]:
@@ -101,8 +134,9 @@ def _format_facts(family_group: dict[str, Any]) -> str:
             parts.append(f"属地：{facts['region']}")
         if facts.get("household_size"):
             parts.append(f"家庭人数：{facts['household_size']}人")
-        if facts.get("identities"):
-            parts.append("帮扶身份：" + "/".join(str(x) for x in facts["identities"]))
+        visible_ids = _visible_identities(facts)
+        if visible_ids:
+            parts.append("帮扶身份：" + "/".join(visible_ids))
         if facts.get("poverty_causes"):
             parts.append("致困原因：" + "/".join(str(x) for x in facts["poverty_causes"]))
         if facts.get("health_tags"):
@@ -335,19 +369,29 @@ def build_attribution_messages(family_group: dict[str, Any]) -> list[dict[str, s
 
     pending = family_group.get("pending_questions") or []
     if leads:
-        lines.append(f"待核实线索（共 {len(leads)} 项，汇总写入【待核实事项】，切勿漏项或按人头反复拆行）：")
+        lines.append(
+            f"待核实线索（共 {len(leads)} 项，汇总写入【待核实事项】，必须写明具体核验对象、单人符合即可享受原则与待核实具体条件，切勿笼统写“整户需核验”）："
+        )
         for item in leads[:12]:
             title = re.sub(r"[\r\n]+", "", str(item.get("measure_title") or "未命名政策")).strip()
             cat = str(item.get("category_primary") or "").strip()
             cat_tag = f"[{cat}] " if cat else ""
+            ver_sum = str(item.get("verification_summary") or "").strip()
+            if ver_sum:
+                lines.append(f"- {cat_tag}{title}：{ver_sum}")
+                continue
             bens = list(dict.fromkeys(
                 str(b.get("role_name") or "").strip()
                 for b in (item.get("beneficiaries") or [])
-                if isinstance(b, dict) and b.get("role_name")
+                if isinstance(b, dict) and b.get("role_name") and str(b.get("role_name")).strip() != "整户"
             ))
-            ben_prefix = f"[{'、'.join(bens)}] " if (bens and len(bens) <= 2) else "[整户] "
+            if bens:
+                scope_tip = "（该成员符合即可享受，无需核验整户）" if len(bens) == 1 else "（任一成员符合即可享受，无需整户核验）"
+                ben_prefix = f"[核验对象：{'、'.join(bens[:4])}{scope_tip}] "
+            else:
+                ben_prefix = "[核验对象：整户（户级条件）] "
             missing = item.get("missing_fields") or []
-            q_tip = f"（仅需核实：{str(missing[0])[:42]}）" if missing else ""
+            q_tip = f"（待核实：{'；'.join(str(m)[:48] for m in missing[:2])}）" if missing else ""
             lines.append(f"- {cat_tag}{ben_prefix}{title}{q_tip}")
     elif not pending:
         lines.append("待核实状态：无待核实缺项（条件已明确，句末严禁自行编造“建议进一步核实…”）")
@@ -414,7 +458,7 @@ def _build_category_section_lines(
     facts: dict[str, Any],
 ) -> list[str]:
     """为单个帮扶大类生成完整的子类/具体政策因人施策明细行，供确定性回退与缺类自动补全复用。"""
-    identities = [str(x) for x in (facts.get("identities") or []) if x]
+    identities = _visible_identities(facts)
     causes = [str(x) for x in (facts.get("poverty_causes") or []) if x]
     members = [m for m in (facts.get("members") or []) if isinstance(m, dict)]
     mem_by_name = {str(m.get("role_name") or ""): m for m in members if m.get("role_name")}
@@ -472,7 +516,7 @@ def build_deterministic_attribution(family_group: dict[str, Any]) -> str:
     facts = family_group.get("household_facts")
     facts = facts if isinstance(facts, dict) else {}
     region = str(facts.get("region") or "").strip()
-    identities = [str(x) for x in (facts.get("identities") or []) if x]
+    identities = _visible_identities(facts)
     causes = [str(x) for x in (facts.get("poverty_causes") or []) if x]
     members = [m for m in (facts.get("members") or []) if isinstance(m, dict)]
     size = facts.get("household_size") or len(members)
@@ -488,9 +532,15 @@ def build_deterministic_attribution(family_group: dict[str, Any]) -> str:
         grouped.setdefault(cat, []).append(item)
     ordered_cats = sorted(grouped.keys(), key=order_index)
 
-    # 1. 首行总述
-    head_label = f"{region}{'、'.join(identities)}" if (region or identities) else "待核实家庭"
-    overview_bits: list[str] = [f"该户为{head_label}"]
+    # 1. 首行总述（输入未提及监测对象时，不输出系统默认监测身份字样）
+    if region and identities:
+        overview_bits: list[str] = [f"该户为{region}{'、'.join(identities)}"]
+    elif identities:
+        overview_bits = [f"该户为{'、'.join(identities)}"]
+    elif region:
+        overview_bits = [f"该户位于{region}"]
+    else:
+        overview_bits = ["该户基本情况如下"]
     if size:
         overview_bits.append(f"共{size}人")
     if causes:
@@ -554,15 +604,36 @@ def build_deterministic_attribution(family_group: dict[str, Any]) -> str:
             for gl in gap_lines:
                 out_lines.append(f"整户：{gl}")
 
-    # 4. 待核实段（零空行，完整覆盖全部待核验线索与待核实问题）
+    # 4. 待核实段（零空行，按校准后的核验对象输出高信息量核验指引，个人级绝不笼统写“整户”）
     pending = family_group.get("pending_questions") or []
-    lead_titles = [str(x.get("measure_title")) for x in leads[:12] if x.get("measure_title")]
-    if pending or lead_titles:
+    if leads or pending:
         out_lines.append("【待核实事项】")
-        if pending:
-            out_lines.append("整户：需核验" + "；".join(str(x) for x in pending[:10]) + "。")
-        if lead_titles:
-            out_lines.append("整户：建议核实是否适用" + "、".join(lead_titles) + "。")
+        emitted_missing: set[str] = set()
+        for item in leads[:12]:
+            title = re.sub(r"[\r\n]+", "", str(item.get("measure_title") or "")).strip()
+            if not title:
+                continue
+            ver_sum = str(item.get("verification_summary") or "").strip()
+            for mf in (item.get("missing_fields") or []):
+                emitted_missing.add(str(mf).strip())
+            if ver_sum:
+                out_lines.append(f"建议核实「{title}」：{ver_sum}。")
+                continue
+            bens = list(dict.fromkeys(
+                str(b.get("role_name") or "").strip()
+                for b in (item.get("beneficiaries") or [])
+                if isinstance(b, dict) and str(b.get("role_name") or "").strip() not in ("", "整户")
+            ))
+            mf_list = [str(x).strip() for x in (item.get("missing_fields") or []) if str(x).strip()]
+            mf_txt = "；".join(mf_list[:3]) or "是否符合申报条件"
+            if bens:
+                tip = "（该成员核验符合即可享受，无需核验整户）" if len(bens) == 1 else "（户内任一成员符合即可享受，无需整户逐一核验）"
+                out_lines.append(f"{'、'.join(bens[:4])}{tip}：申领「{title}」建议核实{mf_txt}。")
+            else:
+                out_lines.append(f"整户（户级条件）：申领「{title}」建议核实{mf_txt}。")
+        leftover_pending = [str(x).strip() for x in pending if str(x).strip() and str(x).strip() not in emitted_missing]
+        if leftover_pending:
+            out_lines.append("户级基础信息待核实：" + "；".join(leftover_pending[:6]) + "。")
 
     return _sanitize_technical_wording("\n".join(out_lines))
 
@@ -655,8 +726,12 @@ def _build_compact_group_block(family_group: dict[str, Any], fallback_id: str) -
     leads = _lead_items(family_group)
     if leads:
         lead_bits = []
-        for item in leads[:3]:
+        for item in leads[:5]:
             title = item.get("measure_title") or "未命名政策"
+            ver_sum = str(item.get("verification_summary") or "").strip()
+            if ver_sum:
+                lead_bits.append(f"{title}（{ver_sum[:90]}）")
+                continue
             missing = item.get("missing_fields") or []
             q_tip = f"({str(missing[0])[:32]})" if missing else ""
             lead_bits.append(f"{title}{q_tip}")
@@ -1009,6 +1084,7 @@ def _enforce_labor_attribution_guard(
     from app.domain.matching.aid_rules import household_has_labor, is_whole_household_no_labor
 
     cleaned = _dedupe_attribution_lines(_strip_policy_standard_parentheticals(text))
+    cleaned = _strip_default_monitor_identity_phrase(cleaned, facts)
     # 若本户无任何未来发展意愿辅助政策，清理模型可能误加的「（未来发展意愿辅助推荐）」后缀
     if family_group is not None and not any(
         bool(it.get("willingness_assisted")) for it in _verified_items(family_group)

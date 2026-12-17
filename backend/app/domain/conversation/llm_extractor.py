@@ -24,7 +24,7 @@ from app.infrastructure.models.scheduler import ExecutionBudget, ModelCallResult
 logger = logging.getLogger(__name__)
 
 # 家庭深度理解结果缓存：提示词或契约变更时必须递增版本号使旧缓存自动失效
-EXTRACT_PROMPT_VERSION = 12
+EXTRACT_PROMPT_VERSION = 13
 _EXTRACT_CACHE = TTLCache(max_entries=128, ttl_sec=900.0)
 
 _OTHER_AMBIGUITY_CUES_RE = re.compile(
@@ -80,7 +80,7 @@ LLM_EXTRACT_SYSTEM_PROMPT = """你是江西省智能帮扶系统的「家庭档�
 2. 末段突发重病瘫痪/丧失劳动能力时，在 members 更新 labor_capacity("丧失劳动力,无劳动力") 与 health_tags。
 3. 明确居民医保/职工医保/未参保的成员填 resident_medicare/employee_medicare/medicare_enrolled（前二者互斥）；仅明确原单位退休/职工养老金时输出 pension_scheme_advisories。
 4. household_portrait≤35字（人数+病残学/医保+收支劳动/自主应对）；members 只列患病/残疾/在读/失能/明确医保险种/考证/跨表补充成员（勿列普通健康成员），evidence≤8字。
-5. 严禁无依据猜测或脑补户情：未明确提及患病或医疗支出勿设 has_medical_need；未明确提及二女户/独生子女/退役军人/退捕渔民/失能/中高考等特殊身份或升学节点勿凭空推定，仅按原文真实事实抽取。
+5. 严禁无依据猜测或脑补户情：未明确提及患病或医疗支出勿设 has_medical_need；confirmed_identities 仅抽原文明确提及或可直接推断的身份（未提及监测对象时严禁自动填入监测对象）；未明确提及二女户/独生子女/退役军人/退捕渔民/失能/中高考等特殊身份或升学节点勿凭空推定，仅按原文真实事实抽取。
 示例：{"household_portrait":"3人户，配偶患大病参居民医保，户主参职工医保","poverty_causes":["因病"],"has_medical_need":true,"members":[{"role_name":"李某（配偶）","diagnosis":"恶性肿瘤","health_tags":["患有大病"],"resident_medicare":true,"labor_capacity":"丧失劳动力,无劳动力","evidence":"患大病"}]}"""
 
 _EXTRACT_MULTI_TABLE_ADDON = (

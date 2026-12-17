@@ -1033,6 +1033,8 @@ async def get_policy_measure_detail(
                             "willingness_tag": it.get("willingness_tag"),
                             "matched_reasons": it.get("matched_reasons", []),
                             "missing_fields": it.get("missing_fields", []),
+                            "verification_scope": it.get("verification_scope"),
+                            "verification_summary": it.get("verification_summary"),
                             "rule_version_id": it.get("rule_version_id") or (prv.rule_version_id if prv else ""),
                             "beneficiaries": it.get("beneficiaries", []),
                             "combination_notice": it.get("combination_notice"),
@@ -2066,14 +2068,20 @@ async def match_conversation_message(
 
         _, _sf_normal = assess_household_difficulty(eligibility_facts, seg["raw_segment"])
         _sf_is_aid = not _sf_normal and not is_explicitly_excluded_from_aid(seg["raw_segment"])
+        _sf_explicit_identities = list(dict.fromkeys(eligibility_facts.get("identities") or []))
+        _sf_default_monitor = bool(
+            _sf_is_aid and "监测对象(防止返贫致贫对象)" not in _sf_explicit_identities
+        )
         _sf_identities = list(dict.fromkeys([
-            *(eligibility_facts.get("identities") or []),
+            *_sf_explicit_identities,
             *(("监测对象(防止返贫致贫对象)",) if _sf_is_aid else ()),
         ]))
         search_facts = {
             **updated_facts,
             **eligibility_facts,
             "identities": _sf_identities,
+            "display_identities": _sf_explicit_identities,
+            **({"_default_monitor_injected": True} if _sf_default_monitor else {}),
             "need_categories": updated_facts["need_categories"],
             "summary_text": updated_facts["summary_text"],
         }

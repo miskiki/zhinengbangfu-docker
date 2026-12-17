@@ -880,3 +880,231 @@ def test_no_false_medical_or_water_need_and_dev_beneficiary_drop():
     ]
     bens = [{"member_ref_id": m["member_ref_id"], "role_name": m["role_name"]} for m in minors]
     assert filter_development_beneficiaries(bens, minors, "就业技能培训补贴") == []
+
+
+def test_default_monitor_identity_matches_internally_but_hidden_in_outputs():
+    """系统内部默认困难户按监测口径匹配，但输入未提及或未隐含监测对象时，回答/归因/理由中均不得写出该默认身份。"""
+    from app.domain.matching.attribution import (
+        _enforce_labor_attribution_guard,
+        build_attribution_messages,
+        build_deterministic_attribution,
+    )
+    from app.domain.matching.policy_guards import resolve_household_aid_context
+
+    # 1. 输入未提及监测对象，仅陈述属地与患病事实
+    raw_no_monitor = (
+        "江西省南昌市湾里管理局\n"
+        "一、家庭基本情况：2人。周某，户主，58岁，健康，普通劳动力；杨某，配偶，56岁，患大病，癌症，无劳动力。\n"
+        "二、三保障：住房安全，饮水安全。\n"
+        "三、家庭收支：年收入20000元，医疗费用35000元。\n"
+        "突出困难：因病。"
+    )
+    elig_facts, _, _ = admit_household_facts([raw_no_monitor])
+    assert "监测对象(防止返贫致贫对象)" not in (elig_facts.get("identities") or [])
+
+    ctx = resolve_household_aid_context(elig_facts, raw_no_monitor)
+    assert ctx.is_aid_target is True
+    assert ctx.default_monitor_injected is True
+    assert "监测对象(防止返贫致贫对象)" in ctx.admitted_identities  # 内部默认仍生效
+
+    # 规则引擎内部仍可命中监测对象政策，但 matched_reasons 不泄露“监测对象(防止返贫致贫对象)”字样
+    mon_rule = {
+        "schema_version": "1.2",
+        "scope": "FAMILY",
+        "eligibility": {
+            "all": [
+                {"op": "REGION_APPLIES", "field": "family.region", "value": ["湾里管理局"]},
+                {"op": "IN", "field": "family.identities", "value": ["监测对象(防止返贫致贫对象)"]},
+            ]
+        },
+    }
+    eval_res = DeterministicRuleEngine.evaluate_measure(
+        rule_json=mon_rule, approval_state="APPROVED", family_facts=ctx.eval_facts
+    )
+    assert eval_res["eligibility_status"] == "MATCHED_CONDITIONS"
+    assert all("监测对象" not in r and "防止返贫致贫对象" not in r for r in eval_res["matched_reasons"])
+
+    # 归因提示词输入、确定性回退与后置护栏均不暴露默认监测身份
+    fg = {
+        "family_ref_id": "F01",
+        "household_facts": {
+            **elig_facts,
+            "identities": ctx.admitted_identities,
+            "display_identities": ctx.explicit_identities,
+            "_default_monitor_injected": True,
+        },
+        "items": [
+            {
+                "measure_id": "M_MED",
+                "measure_title": "医疗救助",
+                "category_primary": "健康帮扶",
+                "eligibility_status": "MATCHED_CONDITIONS",
+                "beneficiaries": [{"role_name": "杨某（配偶）"}],
+                "matched_reasons": ["符合帮扶政策适用范围", "存在患病就医/医疗保障需求"],
+            }
+        ],
+        "policy_leads": [],
+        "pending_questions": [],
+    }
+    msgs = build_attribution_messages(fg)
+    assert "监测对象" not in msgs[1]["content"]
+    det = build_deterministic_attribution(fg)
+    assert "监测对象" not in det and "防止返贫致贫对象" not in det
+    assert "该户位于湾里管理局" in det
+
+    # 即使大模型在回复中误写系统默认监测身份，后置护栏也能清洗掉
+    leaked_llm = (
+        "该户为湾里管理局监测对象(防止返贫致贫对象)，共2人，核心困难因病，综合研判匹配以下健康帮扶等帮扶政策，因人施策如下：\n"
+        "【健康帮扶】\n"
+        "杨某（配偶）：患大病，匹配医疗救助，减轻医疗费用负担。"
+    )
+    guarded = _enforce_labor_attribution_guard(leaked_llm, fg["household_facts"], fg)
+    assert "监测对象" not in guarded and "防止返贫致贫对象" not in guarded
+
+    # 2. 若输入原文明确提及或隐含（如“边缘易致贫户”/“低保户”），则正常保留展示
+    raw_explicit = (
+        "江西省南昌市湾里管理局\n"
+        "本户为边缘易致贫户，2人。周某，户主，58岁；杨某，配偶，56岁，患大病。"
+    )
+    elig_exp, _, _ = admit_household_facts([raw_explicit])
+    ctx_exp = resolve_household_aid_context(elig_exp, raw_explicit)
+    assert ctx_exp.default_monitor_injected is False
+    assert "监测对象(防止返贫致贫对象)" in ctx_exp.explicit_identities
+    fg_exp = {
+        **fg,
+        "household_facts": {
+            **elig_exp,
+            "identities": ctx_exp.admitted_identities,
+            "display_identities": ctx_exp.explicit_identities,
+        },
+    }
+    det_exp = build_deterministic_attribution(fg_exp)
+    assert "监测对象" in det_exp
+
+
+def test_pending_verification_calibration_single_member_and_rich_summary():
+    """验证待核验对象校准：同待遇族已有成员享受则剔除冗余待核验；个人级精准定位具体成员并说明单人符合即可享受；高信息量摘要同步归因。"""
+    from app.domain.matching.attribution import build_deterministic_attribution
+    from app.domain.matching.policy_guards import calibrate_pending_verification_leads
+
+    members = [
+        {"member_ref_id": "P1", "role_name": "张父（户主）", "age": 70, "labor_capacity": "无劳动力"},
+        {"member_ref_id": "P2", "role_name": "张子（之子）", "age": 35, "labor_capacity": "普通劳动力", "work_location": "省外"},
+        {"member_ref_id": "P3", "role_name": "张媳（之儿媳）", "age": 33, "labor_capacity": "弱劳动力或半劳动力"},
+        {"member_ref_id": "P4", "role_name": "张孙（之孙）", "age": 10, "is_student": True, "education_stages": ["小学"], "labor_capacity": "无劳动力"},
+    ]
+    items_dto = [
+        {
+            "measure_id": "M_ALREADY_MIG",
+            "measure_title": "外出务工交通补贴标准",
+            "category_primary": "就业帮扶",
+            "eligibility_status": "MATCHED_CONDITIONS",
+            "beneficiaries": [{"member_ref_id": "P2", "role_name": "张子（之子）"}],
+        }
+    ]
+    policy_leads = [
+        # 1. 同待遇族（跨省务工交通补贴）已有 P2 满足并享受 -> 必须剔除冗余待核验
+        {
+            "measure_id": "M_DUP_MIG",
+            "measure_title": "跨省务工一次性交通补助",
+            "category_primary": "就业帮扶",
+            "eligibility_status": "PENDING_FACTS",
+            "beneficiaries": [{"member_ref_id": "P3", "role_name": "张媳（之儿媳）"}],
+            "missing_fields": ["是否在省外稳定务工满3个月"],
+            "matched_reasons": ["属地符合"],
+            "amount_display": "500元/年",
+            "_conditions_text": "省外稳定务工满3个月以上",
+        },
+        # 2. 个人级技能培训待核验（初筛 beneficiaries 为空）-> 自动锁定 P2/P3 劳动力成员（排除70岁无劳动力与10岁小学生），提示任一符合即享
+        {
+            "measure_id": "M_SKILL",
+            "measure_title": "就业技能培训补贴",
+            "category_primary": "就业帮扶",
+            "eligibility_status": "PENDING_FACTS",
+            "beneficiaries": [],
+            "missing_fields": ["是否参加政府补贴性职业技能培训并取得合格证书"],
+            "matched_reasons": ["符合帮扶政策适用范围", "劳动能力匹配（普通劳动力）"],
+            "amount_display": "最高1800元/次",
+            "_conditions_text": "参加定点机构职业技能培训并取得证书后按标准给予补贴",
+        },
+        # 3. 个人级寄宿生补助 -> 自动锁定唯一在校生 P4，提示该成员核验符合即可享受无需核验整户
+        {
+            "measure_id": "M_BOARD",
+            "measure_title": "义务教育阶段寄宿生生活补助",
+            "category_primary": "义务教育保障",
+            "eligibility_status": "PENDING_FACTS",
+            "beneficiaries": [],
+            "missing_fields": ["在校寄宿"],
+            "matched_reasons": ["就读学段匹配（小学）"],
+            "amount_display": "1250元/年",
+            "_conditions_text": "义务教育阶段家庭经济困难寄宿生",
+        },
+        # 4. 户级危房改造待核验 -> 保留整户（户级统一条件）
+        {
+            "measure_id": "M_HOUSE",
+            "measure_title": "农村危房改造补助",
+            "category_primary": "住房安全保障",
+            "eligibility_status": "PENDING_FACTS",
+            "beneficiaries": [],
+            "missing_fields": ["正式危房鉴定等级（C/D级）"],
+            "matched_reasons": ["属地符合"],
+            "amount_display": "按鉴定等级核定",
+            "_conditions_text": "唯一住房经鉴定为C级或D级危房",
+        },
+    ]
+
+    cal = calibrate_pending_verification_leads(
+        items_dto=items_dto, policy_leads=policy_leads, members=members
+    )
+    by_id = {x["measure_id"]: x for x in cal}
+    # 1. 同待遇族已享的冗余待核验已剔除
+    assert "M_DUP_MIG" not in by_id
+
+    # 2. 技能培训仅指向 P2/P3，不指向整户/老人/小学生，且包含单人符合即享提示与参考标准
+    skill = by_id["M_SKILL"]
+    assert skill["verification_scope"] == "PERSON"
+    assert {b["role_name"] for b in skill["beneficiaries"]} == {"张子（之子）", "张媳（之儿媳）"}
+    assert "户内任一成员符合即可享受，无需整户逐一核验" in skill["verification_summary"]
+    assert "最高1800元/次" in skill["verification_summary"]
+    assert "已具备前提：" in skill["verification_summary"]
+
+    # 3. 寄宿补助仅指向 P4（张孙），不指向整户
+    board = by_id["M_BOARD"]
+    assert board["verification_scope"] == "PERSON"
+    assert [b["role_name"] for b in board["beneficiaries"]] == ["张孙（之孙）"]
+    assert "该成员核验符合即可享受，无需核验整户" in board["verification_summary"]
+    assert "1250元/年" in board["verification_summary"]
+
+    # 4. 危房改造为户级条件
+    house = by_id["M_HOUSE"]
+    assert house["verification_scope"] == "FAMILY"
+    assert house["beneficiaries"] == []
+    assert "核验对象：整户（户级统一条件）" in house["verification_summary"]
+
+    # 5. 无合理候选成员的个人级待核验（如无残疾人的家庭遇到残疾人补贴待核验）直接舍弃
+    no_dis = calibrate_pending_verification_leads(
+        items_dto=[],
+        policy_leads=[{
+            "measure_id": "M_DIS",
+            "measure_title": "困难残疾人生活补贴",
+            "category_primary": "综合保障",
+            "eligibility_status": "PENDING_FACTS",
+            "beneficiaries": [],
+            "missing_fields": ["残疾人证及等级"],
+            "matched_reasons": [],
+            "amount_display": "100元/月",
+        }],
+        members=members,
+    )
+    assert no_dis == []
+
+    # 6. 归因文本【待核实事项】展示校准后的成员对象而非笼统“整户：需核验”
+    det = build_deterministic_attribution({
+        "household_facts": {"region": "莲花县", "members": members, "display_identities": [], "_default_monitor_injected": True},
+        "items": items_dto,
+        "policy_leads": cal,
+        "pending_questions": ["在校寄宿"],
+    })
+    assert "【待核实事项】" in det
+    assert "张孙（之孙）（该成员核验符合即可享受，无需核验整户）" in det
+    assert "整户：需核验" not in det

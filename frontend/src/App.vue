@@ -1558,11 +1558,14 @@
                 </div>
               </div>
               <div
-                v-if="activePolicyDetail.match_context.missing_fields?.length"
-                style="color: #8f6838; margin-top: 6px"
+                v-if="activePolicyDetail.match_context.verification_summary || activePolicyDetail.match_context.missing_fields?.length"
+                style="color: #8f6838; margin-top: 6px; line-height: 1.55"
               >
                 <strong>{{ activePolicyDetail.match_context.eligibility_status === 'POLICY_UNVERIFIED' ? '政策校核事项' : '待核验事项' }}：</strong>
-                {{ formatPendingVerifyText(activePolicyDetail.match_context.missing_fields, activePolicyDetail.match_context.beneficiaries) }}
+                {{
+                  activePolicyDetail.match_context.verification_summary
+                  || formatPendingVerifyText(activePolicyDetail.match_context.missing_fields, activePolicyDetail.match_context.beneficiaries)
+                }}
               </div>
             </div>
           </section>
@@ -2034,23 +2037,23 @@ function formatPendingVerifyText(fields?: string[], beneficiaries?: Array<{ role
     ),
   )
   if (!cleaned.length) return ''
-  const names = Array.from(
+  const rawNames = Array.from(
     new Set((beneficiaries || []).map((b) => String(b?.role_name || '').trim()).filter(Boolean)),
-  )
-    .filter((n) => n !== '整户')
-    .join('、')
+  ).filter((n) => n !== '整户')
+  const names = rawNames.join('、')
   const hhFields = cleaned.filter((s) => isHouseholdPendingField(s))
   const memFields = cleaned.filter((s) => !isHouseholdPendingField(s))
   if (names) {
+    const scopeHint = rawNames.length === 1 ? '（该成员核验符合即可享受，无需核验整户）' : '（户内任一成员符合即可享受，无需整户逐一核验）'
     if (memFields.length && hhFields.length) {
-      return `${names}需核验${memFields.join('、')}，且本户需核验${hhFields.join('、')}。`
+      return `核验对象：${names}${scopeHint}｜待核实：${memFields.join('、')}，且本户需核验${hhFields.join('、')}。`
     }
     if (memFields.length) {
-      return `${names}需核验${memFields.join('、')}。`
+      return `核验对象：${names}${scopeHint}｜待核实：${memFields.join('、')}。`
     }
-    return `${names}申领需核验本户${hhFields.join('、')}。`
+    return `核验对象：${names}｜申领需核验本户：${hhFields.join('、')}。`
   }
-  return `本户需核验${cleaned.join('、')}。`
+  return `核验对象：整户（户级条件）｜待核实：${cleaned.join('、')}。`
 }
 
 type PageKey = 'agent' | 'recommend' | 'library' | 'imports' | 'review' | 'history'

@@ -47,6 +47,7 @@ from app.domain.matching.policy_categories import (
     normalize_category,
 )
 from app.domain.matching.policy_guards import (
+    calibrate_pending_verification_leads,
     evaluate_policy_business_guards,
     filter_development_beneficiaries,
     resolve_household_aid_context,
@@ -2129,29 +2130,8 @@ async def evaluate_family_recommendations(
             -float(item.get("_final_score", 0.0)),
         )
     )
-    if not defer_rerank_cleanup:
-        # 最终输出清理：除折叠版本用到的排序键外，还要清掉重排/条款核验/规则判定等内部痕迹
-        _FINAL_CLEAN_KEYS = _INTERNAL_ROW_KEYS + (
-            "_rerank_score", "_rerank_applied", "_survey_supplemented",
-            "_needs_clause_review", "_semantic_intent_hit", "_review_reason", "_default_question",
-            "_rule_verdict", "_rule_approved", "_region_verdict",
-        )
-        for item in items_dto + policy_leads:
-            _strip_internal_keys(item, _FINAL_CLEAN_KEYS)
-
-    if survey_active and survey_profile:
-        surviving_willingness = sum(1 for it in items_dto if it.get("willingness_assisted"))
-        logger.info(
-            "matching.survey_applied members=%d household_score=%.1f level=%s supplemented=%d demoted=%d",
-            len(survey_profile.get("member_surveys") or []),
-            float(survey_profile.get("household_total_score") or 0.0),
-            survey_profile.get("household_willingness_level") or "-",
-            surviving_willingness,
-            demoted_count,
-        )
     if is_aid_target_household:
-        # 困难帮扶户默认为已认定监测对象，清理冗余的监测对象/困难身份核实提示
-        # （正则提升为模块常量，避免每户重复编译）
+        # 困难帮扶户内部默认按监测口径参与匹配，清理冗余的监测对象/困难身份核实提示
         for _row in items_dto + policy_leads:
             _mf = [
                 f for f in (_row.get("missing_fields") or [])
@@ -2173,6 +2153,33 @@ async def evaluate_family_recommendations(
         q for q in pending_questions_set
         if not is_already_known_verification_question(str(q), eval_facts)
     ]
+    # 校准待核验对象与核验信息：户内已有成员享受同政策/同待遇族则不再冗余待核验，个人级精确落到具体候选成员并补齐核验口径与标准
+    policy_leads = calibrate_pending_verification_leads(
+        items_dto=items_dto,
+        policy_leads=policy_leads,
+        members=eligibility_facts.get("members") or [],
+        focus_measure_id=focus_measure_id,
+    )
+    if not defer_rerank_cleanup:
+        # 最终输出清理：除折叠版本用到的排序键外，还要清掉重排/条款核验/规则判定等内部痕迹
+        _FINAL_CLEAN_KEYS = _INTERNAL_ROW_KEYS + (
+            "_rerank_score", "_rerank_applied", "_survey_supplemented",
+            "_needs_clause_review", "_semantic_intent_hit", "_review_reason", "_default_question",
+            "_rule_verdict", "_rule_approved", "_region_verdict",
+        )
+        for item in items_dto + policy_leads:
+            _strip_internal_keys(item, _FINAL_CLEAN_KEYS)
+
+    if survey_active and survey_profile:
+        surviving_willingness = sum(1 for it in items_dto if it.get("willingness_assisted"))
+        logger.info(
+            "matching.survey_applied members=%d household_score=%.1f level=%s supplemented=%d demoted=%d",
+            len(survey_profile.get("member_surveys") or []),
+            float(survey_profile.get("household_total_score") or 0.0),
+            survey_profile.get("household_willingness_level") or "-",
+            surviving_willingness,
+            demoted_count,
+        )
     for item in policy_leads:
         if item["eligibility_status"] == "PENDING_FACTS":
             pending_questions_set.extend(item["missing_fields"])
@@ -2534,6 +2541,8 @@ async def run_batch_recommendations(
                         ),
                         matched_reasons=list(row.get("matched_reasons") or []),
                         missing_fields=list(row.get("missing_fields") or []),
+                        verification_scope=row.get("verification_scope"),
+                        verification_summary=row.get("verification_summary"),
                         implement_department=row.get("implement_department") or "",
                         semantic_reason=row.get("semantic_reason"),
                         fit_verdict=row.get("fit_verdict"),
@@ -2557,6 +2566,8 @@ async def run_batch_recommendations(
                 **extracted_facts,
                 **_elig_facts,
                 "identities": _attr_ctx.admitted_identities,
+                "display_identities": _attr_ctx.explicit_identities,
+                **({"_default_monitor_injected": True} if _attr_ctx.default_monitor_injected else {}),
                 "need_categories": extracted_facts.get("need_categories") or [],
                 "summary_text": extracted_facts.get("summary_text") or "",
             }

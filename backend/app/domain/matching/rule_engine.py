@@ -368,10 +368,22 @@ class DeterministicRuleEngine:
                 ]
             hit = [i for i in scoped_fam_ids if i in allowed_ids]
             if hit:
+                explicit_ids = set(family_facts.get("_explicit_identities") or [])
+                if (
+                    family_facts.get("_default_monitor_injected") is True
+                    and hit[0] == "监测对象(防止返贫致贫对象)"
+                    and "监测对象(防止返贫致贫对象)" not in explicit_ids
+                ):
+                    non_default = [i for i in hit if i != "监测对象(防止返贫致贫对象)"]
+                    if non_default:
+                        return "TRUE", f"身份符合（{non_default[0]}）", ""
+                    return "TRUE", "符合帮扶政策适用范围", ""
                 return "TRUE", f"身份符合（{hit[0]}）", ""
             if family_facts.get("_is_aid_target_household") is True and not family_facts.get("_is_confirmed_normal"):
                 default_hits = [i for i in DEFAULT_AID_IDENTITIES if i in allowed_ids]
                 if default_hits:
+                    if family_facts.get("_default_monitor_injected") is True:
+                        return "TRUE", "符合帮扶政策适用范围", ""
                     return "TRUE", f"帮扶对象身份符合（{default_hits[0]}）", ""
             if fam_ids:
                 pass
