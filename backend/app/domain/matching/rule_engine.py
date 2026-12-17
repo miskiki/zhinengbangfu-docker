@@ -3,6 +3,7 @@
 中文说明：基于白名单算子解释政策条件，输出 TRUE/FALSE/UNKNOWN 三值资格结论，不执行任意代码。
 """
 
+import re
 from typing import Any
 
 from app.domain.matching.policy_conditions import evaluate_policy_fact
@@ -493,6 +494,18 @@ class DeterministicRuleEngine:
                 all_tags.add("重度残疾")
             if level in (3, 4):
                 all_tags.discard("重度残疾")
+            # 失能/半失能仅由明确失能/瘫痪/卧床/不能自理证据触发，严禁从普通老龄或弱劳动力推定
+            mem_diag = str(member.get("diagnosis") or "")
+            if re.search(r"(?:半|部分|完全|重度)?失能|失智|瘫痪|长期卧床|不能自理|植物人", f"{' '.join(mem_health)} {mem_diag}"):
+                all_tags.add("失能/半失能")
+            # 家庭结构硬校验：户内有儿子（之子/儿子/长子/次子/三子）绝不可能属于二女户/独女户
+            has_son = bool(family_facts.get("has_son")) or any(
+                re.search(r"(?:^|[（(])(?:之子|儿子|长子|次子|三子)(?:$|[）)])", str(m.get("role_name") or m.get("base_role") or ""))
+                for m in (family_facts.get("members") or [])
+                if isinstance(m, dict)
+            )
+            if has_son:
+                all_tags.discard("计生二女户/独女户")
             hit = [t for t in all_tags if t in allowed]
             if hit:
                 return "TRUE", f"特定受众符合（{hit[0]}）", ""
@@ -595,8 +608,11 @@ class DeterministicRuleEngine:
                 if (
                     not stages
                     and member.get("is_student") is None
-                    and member.get("age") is not None
-                    and (member["age"] < 3 or member["age"] >= 30)
+                    and (
+                        (member.get("age") is not None and (member["age"] < 3 or member["age"] >= 25))
+                        or member.get("employment_status") == "EMPLOYED"
+                        or member.get("currently_unemployed") is True
+                    )
                 ):
                     return "FALSE", "", ""
             else:

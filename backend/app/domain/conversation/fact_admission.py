@@ -201,10 +201,12 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
                 ("has_medical_need", MEDICAL_FACT),
                 ("has_housing_need", re.compile(r"房屋漏雨|鉴定为[CDＣＤ]级危房|房屋开裂|危房|非安全住房|简易房|土坯房|住房安全.{0,4}(?:隐患|问题)")),
                 ("has_industry_need", re.compile(r"(?:种植|养殖).{0,16}\d+(?:亩|头|只)|(?:计划|打算|发展).{0,8}(?:种植|养殖|产业)")),
-                ("has_water_need", re.compile(r"饮水困难|水质不达标|饮水(?:安全)?(?:存在)?(?:隐患|问题)|饮水有问题|吃水困难")),
+                ("has_water_need", re.compile(r"饮水困难|水质不达标|饮水(?:安全)?(?:存在)?(?:隐患|问题)(?!佐证|说明|附件|材料|证明)|饮水有问题|吃水困难")),
                 ("has_disaster_need", re.compile(r"受灾|因灾(?:导致|造成)|(?<![一二三四五六七八九十]、)因灾损失(?![：:]?\s*$)|洪涝|火灾|台风")),
             ):
                 if any(stated(part, pattern) for part in re.split(r"[，,]", sentence)):
+                    if field == "has_water_need" and facts.get("has_water_need") is False and re.search(r"佐证|附件|材料|说明", sentence):
+                        continue
                     facts[field] = True
                     evidence[field] = sentence
             # 带金额的医疗支出（如“刚性支出：医疗消费7100元”）视为存在医疗需求证据
@@ -523,6 +525,10 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
             if re.search(r"瘫痪|卧床|丧失劳动(?:能力)?", para) and not re.search(r"未瘫痪|非丧失", para):
                 mem["labor_capacity"] = "丧失劳动力,无劳动力"
                 HouseholdFactExtractor._finalize_member_employment_status(mem)
+                if re.search(r"瘫痪|卧床|失能|不能自理", para):
+                    mem.setdefault("special_tags", [])
+                    if "失能/半失能" not in mem["special_tags"]:
+                        mem["special_tags"].append("失能/半失能")
             if re.search(r"脑出血|脑梗|癌症|肿瘤|尿毒症|ICU|重症监护", para) and "患有大病" not in (mem.get("health_tags") or []):
                 mem.setdefault("health_tags", []).append("患有大病")
                 facts["has_medical_need"] = True
@@ -564,6 +570,11 @@ def admit_household_facts(history: list[str]) -> tuple[dict, dict, list[str]]:
     ]))
     if fam_stags:
         facts["special_tags"] = fam_stags
+    if any(
+        re.search(r"(?:^|[（(])(?:之子|儿子|长子|次子|三子)(?:$|[）)])", str(m.get("role_name") or m.get("base_role") or ""))
+        for m in facts["members"]
+    ):
+        facts["has_son"] = True
     if any(m.get("confirmed_out_of_province_work") is True for m in facts["members"]):
         facts["confirmed_out_of_province_work"] = True
     return facts, evidence, questions

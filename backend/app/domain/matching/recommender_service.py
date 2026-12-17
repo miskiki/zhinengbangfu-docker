@@ -1421,17 +1421,18 @@ async def evaluate_family_recommendations(
                     and not preliminary["missing_fields"]):
                 # 既无缺失字段又无法判定，说明规则本身不可执行，直接跳过避免产生无法追问的空线索
                 continue
-            # 过滤非执行类母文件/程序性办法、面向用人单位/经营主体补贴、无实质性帮扶行政条目及脏编号标题（优先复用快照预计算结果）
+            # 过滤非执行类母文件/程序性办法、面向用人单位/经营主体补贴、无实质性帮扶行政条目及脏编号标题（实时分类与快照取更严）
             if not explicit:
-                policy_role = version.get("policy_role")
-                if not policy_role:
-                    policy_role = classify_policy_role(
-                        pm.canonical_name,
-                        pmv.target_groups_text or "",
-                        pmv.content_text or "",
-                    )
-                    if policy_role == "ACTIONABLE_HOUSEHOLD":
-                        policy_role = rule.get("policy_role") or policy_role
+                live_role = classify_policy_role(
+                    pm.canonical_name,
+                    pmv.target_groups_text or "",
+                    pmv.content_text or "",
+                )
+                policy_role = (
+                    live_role
+                    if live_role != "ACTIONABLE_HOUSEHOLD"
+                    else (version.get("policy_role") or rule.get("policy_role") or live_role)
+                )
                 if policy_role in ("REFERENCE_POLICY", "EMPLOYER_SIDE", "NON_SUBSTANTIVE_ADMIN"):
                     continue
                 if re.match(r"^[\u4e00-\u9fa5]{1,4}\d+$", (pm.canonical_name or "").strip()):
@@ -1744,15 +1745,19 @@ async def evaluate_family_recommendations(
             if can_develop and _norm_cat in DEVELOPMENT_CATEGORIES:
                 priority_tier = max(0, priority_tier - 1)
 
-            # 开发式四类受益人收口：剔除无/丧失劳动力及未成年在校生，避免把公益岗/技能培训挂到儿童或无劳动力老人名下
+            # 开发式四类受益人收口：剔除无/丧失劳动力、未满16周岁未成年人及未成年在校生；
+            # 若过滤后已无合法劳动力受益人，则直接丢弃该政策，绝不挂到儿童/无劳动力老人名下
             if _norm_cat in DEVELOPMENT_CATEGORIES and eval_res.get("beneficiaries"):
+                filtered_bens = filter_development_beneficiaries(
+                    eval_res["beneficiaries"],
+                    eligibility_facts.get("members") or [],
+                    pm.canonical_name or "",
+                )
+                if not filtered_bens:
+                    continue
                 eval_res = {
                     **eval_res,
-                    "beneficiaries": filter_development_beneficiaries(
-                        eval_res["beneficiaries"],
-                        eligibility_facts.get("members") or [],
-                        pm.canonical_name or "",
-                    ),
+                    "beneficiaries": filtered_bens,
                 }
 
             # 推荐表精简摘要：仅保留补助标准与符合对象（系统内部与外部接口统一口径，不使用“福利”等口语词汇）

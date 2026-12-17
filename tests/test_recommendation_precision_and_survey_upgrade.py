@@ -732,3 +732,151 @@ def test_narrative_summary_willingness_multi_member_parsing_and_llm_trigger():
     assert sp3["directives"]["target_breed_subtypes"] == ["鸡", "鸭", "鹅"]
     assert sp3["directives"]["prefer_micro_loan"] is True
     assert sp3["directives"]["suppress_unrelated_planting"] is True
+
+
+def test_clean_chat_composers_have_no_extra_interface_links():
+    """帮扶推荐与智能对话两个聊天输入框必须干净无额外接口按钮或4001技术提示。"""
+    import re
+    app_vue = (ROOT / "frontend" / "src" / "App.vue").read_text(encoding="utf-8")
+    # 定位两个 composer 区块
+    composers = re.findall(r'<div class="composer">.*?</div>\s*</div>\s*</div>', app_vue, flags=re.S)
+    assert len(composers) >= 2
+    for block in composers[:2]:
+        assert "composer-link" not in block
+        assert "外部批量接口" not in block
+        assert "接口工作台" not in block
+        assert "4001" not in block
+        assert "<textarea" in block and "placeholder=" in block
+
+
+def test_narrow_audience_and_family_structure_and_exam_stage_guards():
+    """验证二女户/独生子女/计生特殊/退捕渔民/退役士兵/失能老人/中高考政策严防无依据误推与结构矛盾。"""
+    from app.domain.matching.policy_taxonomy import (
+        classify_policy_role,
+        extract_policy_education_stages,
+        extract_policy_special_tags,
+    )
+    from app.domain.policy.qualification_rules import effective_matching_rule
+    from types import SimpleNamespace
+
+    # 1. 有儿子的普通困难家庭绝不可命中二女户、独生子女、计生特殊、退役士兵、退捕渔民、失能老人、中考/高考加分
+    fam_with_son_text = (
+        "江西省赣州市定南县某村\n"
+        "一、家庭基本情况：村民，3人。\n"
+        "张三，户主，62岁，健康，弱劳动力或半劳动力，未就业。\n"
+        "李四，配偶，58岁，患大病，高血压并发症，已住院，医疗费用12000元，无劳动力。\n"
+        "张小明，之子，26岁，健康，普通劳动力，已就业。\n"
+        "二、三保障：住房安全，不存在饮水安全问题。\n"
+        "本户为防止返贫监测对象，主要困难因病。"
+    )
+    facts, _, _ = admit_household_facts([fam_with_son_text])
+    assert facts.get("has_son") is True
+
+    legacy_base = {
+        "schema_version": "1.2",
+        "scope": "FAMILY",
+        "eligibility": {
+            "all": [
+                {"op": "REGION_APPLIES", "field": "family.region", "value": ["定南县"]},
+                {"op": "EQ", "field": "family.has_medical_need", "value": True},
+            ]
+        },
+    }
+    narrow_cases = [
+        ("农村已扎二女户家庭新型农村社会养老保险补助金", "所有农户", "农村已扎二女户", ""),
+        ("农村独生子女一家，二女户家庭中考加分", "所有农户", "农村独生子女、二女户家庭", ""),
+        ("农村已扎二女户家庭考取大学奖励金", "所有农户", "农村已扎二女户家庭考取大学", ""),
+        ("特殊家庭一次性抚慰金", "所有农户", "每人一次性发放5000元抚慰金", "部分计划生育家庭扶助"),
+        ("60周岁农村籍老年退役士兵生活补助", "所有农户", "60周岁农村籍老年退役士兵", ""),
+        ("退捕渔民缴费补贴", "所有农户", "退捕渔民", ""),
+        ("经济困难失能老年人居家养老上门服务", "有需求的经济困难失能、部分失能老年人", "60岁以上失能老年人", ""),
+    ]
+    for title, tgt, cnd, cnt in narrow_cases:
+        ver = SimpleNamespace(target_groups_text=tgt, conditions_text=cnd, content_text=cnt)
+        eff = effective_matching_rule(legacy_base, title, ver)
+        res = DeterministicRuleEngine.evaluate_measure(rule_json=eff, approval_state="APPROVED", family_facts=facts)
+        assert res["eligibility_status"] == "NOT_MATCHED", f"{title} 不应命中无此特征且有儿子的家庭"
+
+    # 即使误带“计生二女户/独女户”标签，家里有儿子时规则引擎也必须确定性判 NOT_MATCHED
+    poisoned_facts = {
+        **facts,
+        "members": [{**m, "special_tags": ["计生二女户/独女户"]} for m in facts["members"]],
+    }
+    ver_ernv = SimpleNamespace(target_groups_text="所有农户", conditions_text="农村已扎二女户", content_text="")
+    eff_ernv = effective_matching_rule(legacy_base, "农村已扎二女户家庭新型农村社会养老保险补助金", ver_ernv)
+    assert DeterministicRuleEngine.evaluate_measure(
+        rule_json=eff_ernv, approval_state="APPROVED", family_facts=poisoned_facts
+    )["eligibility_status"] == "NOT_MATCHED"
+
+    # 明确瘫痪卧床失能的68岁老人可命中失能老人政策
+    incap_facts = {
+        "region": "定南县",
+        "has_medical_need": True,
+        "members": [{"role_name": "王老（户主）", "age": 68, "health_tags": ["瘫痪"], "special_tags": ["失能/半失能"]}],
+    }
+    ver_sn = SimpleNamespace(target_groups_text="有需求的经济困难失能、部分失能老年人", conditions_text="60岁以上失能老年人", content_text="")
+    eff_sn = effective_matching_rule(legacy_base, "经济困难失能老年人居家养老上门服务", ver_sn)
+    assert DeterministicRuleEngine.evaluate_measure(
+        rule_json=eff_sn, approval_state="APPROVED", family_facts=incap_facts
+    )["eligibility_status"] == "MATCHED_CONDITIONS"
+
+    # 2. 中职助学金（一、二、三年级）不得误判为小学；普通高中助学金（不包括中职）不得误判为中职
+    assert extract_policy_education_stages(
+        "国家助学金",
+        "所有农户",
+        "全日制中等职业学校在籍在校一、二、三年级学生中符合资助条件的家庭经济困难学生",
+        "其他教育帮扶",
+    ) == ["中职"]
+    assert extract_policy_education_stages(
+        "国家助学金",
+        "所有农户",
+        "资助对象：在全日制普通高中学校（含民办）在籍在校学生(不包括复读生和已享受中职国家助学金的综合高中学生)。",
+        "其他教育帮扶",
+    ) == ["高中"]
+    assert extract_policy_education_stages("农村独生子女一家，二女户家庭中考加分", "所有农户", "") == ["初中"]
+    assert extract_policy_education_stages("高考入学政府资助", "所有农户", "当年考取全日制普通高等院校新生") == ["本专科", "高职"]
+    assert "失能/半失能" not in extract_policy_special_tags(
+        "特困人员照料护理补贴—二类区域", "二类区域失能、部分失能、全自理特困人员", ""
+    )
+
+    # 3. 统揽方案/操作细则/供水工程建设/企业招用岗位补贴角色拦截
+    assert classify_policy_role("江西省2026年民生实事安排方案（赣府发〔2026〕4号）") == "REFERENCE_POLICY"
+    assert classify_policy_role("雨露计划补助操作细则（赣农字〔2025〕71号）") == "REFERENCE_POLICY"
+    assert classify_policy_role("农村供水工程规范化建设与维养") == "NON_SUBSTANTIVE_ADMIN"
+    assert classify_policy_role("园区企业帮扶对象岗位补贴", "防止返贫致贫对象", "园区企业招用岗位补贴") == "EMPLOYER_SIDE"
+
+
+def test_no_false_medical_or_water_need_and_dev_beneficiary_drop():
+    """纯因残/纯教育刚性支出不得误判为医疗需求；安全饮水后附‘饮水问题佐证’不得翻转为饮水隐患；开发式无劳动力受益人必须清零。"""
+    from app.domain.matching.policy_guards import filter_development_beneficiaries
+
+    pure_disability = (
+        "江西省南昌市南昌经济技术开发区\n"
+        "一、家庭基本情况：2人。邓帮照，户主，66岁，健康，弱劳动力；江秉桃，配偶，67岁，一级听力残疾，弱劳动力。\n"
+        "二、三保障：住房安全，自来水，不存在饮水安全问题。\n"
+        "三、家庭收入和刚性支出：家庭年收入76308元，5.刚性支出：总金额200.00元，其中：残疾人康复200元。\n"
+        "致贫原因：因残。"
+    )
+    f_dis, _, _ = admit_household_facts([pure_disability])
+    assert not f_dis.get("has_medical_need")
+    assert f_dis.get("has_water_need") is False
+
+    pure_edu_and_water_caption = (
+        "江西省萍乡市芦溪县\n"
+        "一、家庭基本情况：2人。张某，户主，45岁，健康，普通劳动力；张小，之子，12岁，健康，在读小学。\n"
+        "二、三保障：4.安全饮水：饮水取水方式为：自来水，不存在饮水安全问题。\n"
+        "饮水问题佐证（2）\n"
+        "三、家庭收支：5.刚性支出：总金额2200.00元，其中：教育2200.00元。\n"
+    )
+    f_edu, _, _ = admit_household_facts([pure_edu_and_water_caption])
+    assert not f_edu.get("has_medical_need")
+    assert f_edu.get("has_water_need") is False
+
+    # 若开发式政策初筛仅命中未成年在校生或高龄无劳动力，filter_development_beneficiaries 必须返回空列表（不再回退保留未成年学生）
+    minors = [
+        {"member_ref_id": "P1", "role_name": "熊可欣（之孙女）", "age": 15, "is_student": True, "labor_capacity": "无劳动力"},
+        {"member_ref_id": "P2", "role_name": "熊谟聪（之孙子）", "age": 16, "is_student": True, "labor_capacity": "普通劳动力"},
+        {"member_ref_id": "P3", "role_name": "熊焕银（户主）", "age": 72, "labor_capacity": ""},
+    ]
+    bens = [{"member_ref_id": m["member_ref_id"], "role_name": m["role_name"]} for m in minors]
+    assert filter_development_beneficiaries(bens, minors, "就业技能培训补贴") == []

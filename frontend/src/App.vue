@@ -287,19 +287,14 @@
               <div class="composer">
                 <textarea
                   v-model="chatInput"
-                  placeholder="输入单户或多户家庭信息，生成帮扶计划推荐表……"
+                  placeholder="输入单户或多户家庭基本情况、困难原因及发展意愿，按 Enter 生成帮扶计划推荐表……"
                   aria-label="帮扶推荐输入框"
                   :disabled="sendingChat"
                   @keydown.enter.exact.prevent="handleSendChat"
                 ></textarea>
                 <div class="composer-bottom">
                   <div class="composer-left">
-                    <button type="button" class="composer-link" @click="openApiTestModal">
-                      <svg class="ic ic-sm"><use href="#i-paperclip" /></svg>
-                      <span>切换至 <span class="bracket">[外部批量接口]</span> 测试</span>
-                    </button>
-                    <span class="foot-sep"></span>
-                    <span class="composer-hint">Enter 提交 · 非家庭文本返回 4001 空表</span>
+                    <span class="composer-hint">Enter 发送 · Shift + Enter 换行</span>
                   </div>
                   <div class="composer-right">
                     <button
@@ -439,11 +434,6 @@
                 ></textarea>
                 <div class="composer-bottom">
                   <div class="composer-left">
-                    <button type="button" class="composer-link" @click="switchPage('recommend')">
-                      <svg class="ic ic-sm"><use href="#i-paperclip" /></svg>
-                      <span>前往 <span class="bracket">[帮扶推荐]</span> 接口工作台</span>
-                    </button>
-                    <span class="foot-sep"></span>
                     <span class="composer-hint">Enter 发送 · Shift + Enter 换行</span>
                   </div>
                   <div class="composer-right">

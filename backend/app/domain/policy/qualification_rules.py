@@ -299,6 +299,46 @@ def apply_member_requirements(rule, title, target, conditions, content):
                 "value": stages,
                 "required_level": "HARD",
             })
+    # 1) 中考/高考/考取大学/滋蕙计划等升学节点政策，或已有规则中含被“一、二、三年级”/排除条款污染的学段节点，统一按清洗后学段覆写
+    clean_stages = extract_policy_education_stages(title, target, conditions, "", content_text=content)
+    if clean_stages:
+        existing_stage_node = next(
+            (c for c in eligibility.get("all", []) if isinstance(c, dict) and c.get("field") == "person.education_stage"),
+            None,
+        )
+        is_exam_milestone = bool(re.search(r"中考|高考加分|高考入学|考取大学|大学新生|滋蕙计划", title))
+        if is_exam_milestone and "person.education_stage" not in existing_fields:
+            requirements.append({
+                "op": "EQ",
+                "field": "person.is_student",
+                "label": "就学情况：家庭中有对应学段在校学生",
+                "value": True,
+                "required_level": "HARD",
+            })
+            requirements.append({
+                "op": "IN",
+                "field": "person.education_stage",
+                "label": f"就读学段要求：{'/'.join(clean_stages)}",
+                "value": clean_stages,
+                "required_level": "HARD",
+            })
+        elif existing_stage_node is not None:
+            stored_vals = existing_stage_node.get("value")
+            stored_list = stored_vals if isinstance(stored_vals, list) else ([stored_vals] if stored_vals else [])
+            # 仅当旧规则多出非适用学段（如中职助学金误带“小学”、普通高中助学金因“不包括中职”误带“中职”）时收窄
+            if stored_list and set(stored_list) != set(clean_stages) and (
+                ("小学" in stored_list and "小学" not in clean_stages)
+                or ("中职" in stored_list and "中职" not in clean_stages and re.search(r"不包括|不含", f"{target} {conditions}"))
+                or is_exam_milestone
+            ):
+                requirements.append({
+                    "op": "IN",
+                    "field": "person.education_stage",
+                    "label": f"就读学段要求：{'/'.join(clean_stages)}",
+                    "value": clean_stages,
+                    "required_level": "HARD",
+                })
+                replace.add("person.education_stage")
     if (
         ("person.education_stage" in existing_fields or "person.is_student" in existing_fields)
         and "person.age" in existing_fields

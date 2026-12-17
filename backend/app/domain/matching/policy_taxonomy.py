@@ -21,15 +21,17 @@ from typing import Any, Optional
 # 1. Policy actionability role classification
 # ---------------------------------------------------------------------------
 _REFERENCE_TITLE_RE = re.compile(
-    r"母文件|程序性规则|管理办法|工作指南|实施意见|实施细则|的通知|劳务报酬比例|政策明白纸|"
-    r"(?:安排方案|工作方案|实施方案|行动方案|标准通知|申报通知|工作通知)$"
+    r"母文件|程序性规则|管理办法|工作指南|实施意见|实施细则|操作细则|政策沿革|的通知|劳务报酬比例|政策明白纸|"
+    r"(?:安排方案|工作方案|实施方案|行动方案|标准通知|申报通知|工作通知)(?:[（(][^）)]{1,30}[）)])?$"
 )
 _EMPLOYER_SIDE_RE = re.compile(
-    r"吸纳就业|用人单位|企业招用|帮扶车间.{0,6}(?:奖补|补助|补贴)|"
+    r"吸纳就业|用人单位|企业招用|基地吸纳|帮扶车间.{0,6}(?:奖补|补助|补贴)|"
+    r"园区企业.{0,8}岗位补贴|产业基地.{0,8}岗位补贴|"
     r"经营主体|合作社.{0,6}(?:奖补|补助|补贴)|电商企业|服务站点补助"
 )
 _NON_SUBSTANTIVE_ADMIN_RE = re.compile(
-    r"劝返|控辍保学|摸排|排查|宣讲|宣传|家访|建立台账|信息共享|1131|就业之家一站式|农村公路健康发展"
+    r"劝返|控辍保学|摸排|排查|宣讲|宣传|家访|建立台账|信息共享|1131|就业之家一站式|农村公路健康发展|"
+    r"供水工程.{0,8}(?:建设|维养|规范化)|工程规范化建设"
 )
 
 
@@ -48,7 +50,9 @@ def classify_policy_role(
     t = (title or "").strip()
     if _REFERENCE_TITLE_RE.search(t):
         return "REFERENCE_POLICY"
-    if _EMPLOYER_SIDE_RE.search(f"{t} {target_groups or ''}"):
+    if _EMPLOYER_SIDE_RE.search(f"{t} {target_groups or ''}") or (
+        content_text and len(content_text.strip()) <= 60 and _EMPLOYER_SIDE_RE.search(content_text)
+    ):
         return "EMPLOYER_SIDE"
     if _NON_SUBSTANTIVE_ADMIN_RE.search(t):
         return "NON_SUBSTANTIVE_ADMIN"
@@ -63,14 +67,18 @@ SPECIAL_TAG_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("孕产妇/备孕", re.compile(r"孕产妇|孕妇|产妇|妊娠\d|产前筛查|产前诊断|地中海贫血|婚检|孕优检|生育报销|叶酸|出生缺陷防控")),
     ("孤儿/事实无人抚养", re.compile(r"孤儿|事实无人抚养|福彩圆梦")),
     ("艾滋病病毒感染儿童", re.compile(r"艾滋病")),
-    ("水库移民", re.compile(r"水库移民")),
-    ("计生特殊家庭", re.compile(r"计划生育|计生特殊|独生子女伤残|独生子女死亡|失独")),
-    ("高校毕业生", re.compile(r"高校毕业生|毕业学年")),
+    ("水库移民", re.compile(r"水库移民|库区移民")),
+    ("计生二女户/独女户", re.compile(r"二女户|独女户|一女户|两女户|已扎.{0,6}(?:二女|独女|女户)")),
+    ("独生子女家庭", re.compile(r"独生子女(?:父母|家庭|一家|奖励|补助|加分)")),
+    ("计生特殊家庭", re.compile(r"计划生育|计生特殊|独生子女伤残|独生子女死亡|失独|特殊家庭.{0,6}抚慰金")),
+    ("退捕渔民", re.compile(r"退捕渔民|专业捕捞渔民|兼业捕捞渔民")),
+    ("失能/半失能", re.compile(r"(?:中度以上|经济困难.{0,4}|农村)?(?:半|部分|完全|重度)?失能(?:老年|老人|特困|人员)|失智(?:老年|老人)|生活不能自理|长期卧床")),
+    ("高校毕业生", re.compile(r"高校毕业生|毕业学年|应届毕业生|大中专毕业生")),
     ("残疾儿童", re.compile(r"残疾儿童")),
     ("重度残疾", re.compile(r"重度残疾")),
     ("残疾人机动轮椅车", re.compile(r"机动轮椅车|轮椅车燃油")),
     ("先天性/特定病种", re.compile(r"先心病|先天性心脏病|唇腭裂|白内障|严重精神障碍|耐多药结核")),
-    ("退役军人/优抚", re.compile(r"退役军人|优抚对象|军烈属")),
+    ("退役军人/优抚", re.compile(r"退役军人|退役士兵|退伍军人|优抚对象|军烈属|烈士遗属|参战退役|伤残军人")),
     ("失业/就业困难", re.compile(r"失业人员|就业困难人员|灵活就业人员")),
 ]
 
@@ -106,6 +114,8 @@ def extract_policy_special_tags(
     for tag, pat in SPECIAL_TAG_PATTERNS:
         if tag in ("新生儿", "孕产妇/备孕"):
             continue
+        if tag == "失能/半失能" and "全自理" in f"{t} {target_groups or ''} {cnd}":
+            continue
         if pat.search(t) and tag not in tags:
             tags.append(tag)
     if tags:
@@ -114,6 +124,8 @@ def extract_policy_special_tags(
     tgt = target_groups or ""
     if not _BROAD_AID_IDENTITY_RE.search(tgt):
         for tag, pat in SPECIAL_TAG_PATTERNS:
+            if tag == "失能/半失能" and "全自理" in f"{t} {tgt} {cnd}":
+                continue
             if pat.search(tgt) and tag not in tags:
                 tags.append(tag)
     if not tags and cnd:
@@ -121,10 +133,13 @@ def extract_policy_special_tags(
             tags.append("艾滋病病毒感染儿童")
         elif "儿童" in t and re.search(r"父母(?:双方|一方).{0,18}(?:死亡|失踪|重残|服刑|戒毒|撤销监护)", cnd):
             tags.append("孤儿/事实无人抚养")
-    if not tags and cnd and not _BROAD_AID_IDENTITY_RE.search(f"{tgt} {cnd}"):
-        for tag in ("水库移民", "计生特殊家庭", "先天性/特定病种", "失业/就业困难", "残疾人机动轮椅车"):
+    if not tags and (cnd or cnt) and not _BROAD_AID_IDENTITY_RE.search(f"{tgt} {cnd}"):
+        scan_src = f"{cnd} {cnt}" if len(cnt) <= 120 else cnd
+        for tag in ("水库移民", "计生二女户/独女户", "独生子女家庭", "计生特殊家庭", "退捕渔民", "退役军人/优抚", "失能/半失能", "先天性/特定病种", "失业/就业困难", "残疾人机动轮椅车"):
+            if tag == "失能/半失能" and "全自理" in f"{t} {tgt} {cnd}":
+                continue
             pat = dict(SPECIAL_TAG_PATTERNS)[tag]
-            if pat.search(cnd) and tag not in tags:
+            if pat.search(scan_src) and tag not in tags:
                 tags.append(tag)
     return tags
 
@@ -143,6 +158,10 @@ def extract_member_special_tags(text: str, health_tags: Optional[list[str]] = No
             continue
         if tag == "孕产妇/备孕":
             if re.search(r"孕妇|孕产妇|怀孕|妊娠|产妇|备孕|分娩|待产", src):
+                tags.append(tag)
+            continue
+        if tag == "失能/半失能":
+            if re.search(r"(?:半|部分|完全|重度)?失能|失智|生活不能自理|长期卧床|瘫痪|植物人", f"{src} {h_str}"):
                 tags.append(tag)
             continue
         if pat.search(src) or pat.search(h_str):
@@ -171,6 +190,35 @@ EDU_STAGE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 
+def _strip_edu_exclusion_clauses(text: str) -> str:
+    """剔除学段描述中的排除性括号/分句（如“不包括已享受中职国家助学金的学生”），防止排除对象被误抽成适用学段。"""
+    cleaned = re.sub(r"[（(]\s*(?:不包括|不含|不包含|除外)[^）)]*[）)]", " ", text or "")
+    cleaned = re.sub(r"(?:不包括|不含|不包含)[^。；;\n]+", " ", cleaned)
+    return cleaned
+
+
+_NON_COMPULSORY_EDU_RE = re.compile(
+    r"幼儿园|学前|学龄前|普通高中|高中|高[一二三]|中职|中专|(?<!高)职高|技校|技工学校|技工院校|技师学院|中等职业|高职|高职高专|大专|高专|高等职业|大学|本科|专科|高校|本专科|研究生|硕士|博士"
+)
+
+
+def _match_edu_stages_in_text(text: str) -> list[str]:
+    """在清洗后的文本中抽取学段，出现非义务教育学段词时不再把“一、二、三年级”误判为小学。"""
+    cleaned = _strip_edu_exclusion_clauses(text)
+    if not cleaned.strip():
+        return []
+    has_non_compulsory = bool(_NON_COMPULSORY_EDU_RE.search(cleaned))
+    stages: list[str] = []
+    for stage, pat in EDU_STAGE_PATTERNS:
+        if stage == "小学" and has_non_compulsory:
+            if re.search(r"小学|义务教育", cleaned) and stage not in stages:
+                stages.append(stage)
+            continue
+        if pat.search(cleaned) and stage not in stages:
+            stages.append(stage)
+    return stages
+
+
 def extract_policy_education_stages(
     title: str,
     target_groups: str = "",
@@ -180,32 +228,34 @@ def extract_policy_education_stages(
 ) -> list[str]:
     """Extract applicable education stages for an education policy.
 
-    中文说明：仅对教育类政策生效；识别顺序为标题 → 目标群体+条件 → 正文，
-    标题最准确故优先。义务教育保障类政策若未写明学段，默认限定为小学/初中。
+    中文说明：对教育类及中高考/升学节点类政策生效；识别顺序为升学考试节点 → 标题 → 目标群体+条件 → 正文。
+    抽取前先剔除“不包括/不含”排除分句，并在非义务教育语境下避免把“一、二、三年级”误判为小学。
+    义务教育保障类政策若未写明学段，默认限定为小学/初中。
     """
+    t = title or ""
+    cnd = conditions or ""
+    # 中考/高考/考取大学等明确升学节点政策必须绑定对应学段，严禁推给无对应学段学生的家庭
+    if "中考" in t:
+        return ["初中"]
+    if "高考加分" in t:
+        return ["高中"]
+    if re.search(r"高考入学|考取大学|大学新生|滋蕙计划|入学政府资助|高等教育新生", f"{t} {cnd}"):
+        return ["本专科", "高职"]
     if "教育" not in (category_1 or "") and not re.search(
-        r"学前|幼儿园|义务教育|寄宿生|非寄宿生|寄宿制|高中|中职|高职|雨露计划|助学金|助学贷款|免学费|免学杂费|课后服务|高考入学|研究生|本专科",
-        f"{title or ''} {conditions or ''}",
+        r"学前|幼儿园|义务教育|寄宿生|非寄宿生|寄宿制|高中|中职|高职|雨露计划|助学金|助学贷款|免学费|免学杂费|课后服务|高考入学|研究生|本专科|中考|高考|考取大学|滋蕙计划",
+        f"{t} {cnd}",
     ):
         return []
     # Prefer title first (most accurate); fall back to target + conditions, then content_text
-    stages: list[str] = []
-    for stage, pat in EDU_STAGE_PATTERNS:
-        if pat.search(title or "") and stage not in stages:
-            stages.append(stage)
+    stages = _match_edu_stages_in_text(t)
     if not stages:
-        combined = f"{target_groups or ''} {conditions or ''}"
-        for stage, pat in EDU_STAGE_PATTERNS:
-            if pat.search(combined) and stage not in stages:
-                stages.append(stage)
+        stages = _match_edu_stages_in_text(f"{target_groups or ''} {cnd}")
     if not stages and content_text:
-        for stage, pat in EDU_STAGE_PATTERNS:
-            if pat.search(content_text) and stage not in stages:
-                stages.append(stage)
+        stages = _match_edu_stages_in_text(content_text)
     # 义务教育保障类（含寄宿生/非寄宿生补助、营养改善等）若未显式写明学段，默认限定小学/初中
     if not stages and (
         category_1 == "义务教育保障"
-        or any(w in (title or "") for w in ("寄宿生", "非寄宿生", "营养改善"))
+        or any(w in t for w in ("寄宿生", "非寄宿生", "营养改善"))
     ):
         stages = ["小学", "初中"]
     return stages

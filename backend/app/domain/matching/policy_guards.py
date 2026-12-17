@@ -364,24 +364,35 @@ def evaluate_policy_business_guards(
                 outcome.review_reason = "AGRI_EQUIPMENT_SEMANTIC_CLUE"
                 outcome.default_question = "请核实本户是否有农业种养经营及购置农机具的实际需求？"
         elif intent_gate == "FINANCE_LOAN":
-            has_loan_text = bool(_LOAN_TEXT_RE.search(raw_txt))
+            has_loan_text = bool(_LOAN_TEXT_RE.search(raw_txt)) and not bool(
+                re.search(r"不需要(?:启动资金|贷款|借贷)|无贷款需求|不申请贷款|不贷款", raw_txt)
+            )
             has_loan_survey = bool(
                 survey_directives.get("prefer_micro_loan") or survey_directives.get("prefer_entrepreneurship")
             )
             has_farming_capital_need = fam_has_farming and ("缺资金" in fam_causes_set or has_loan_text)
-            # 规则 2：有劳动力且具备种养基础或因产业项目失败的户，允许小额信贷进入后续对症研判
-            rule2_loan_open = ctx.can_develop and not ctx.is_confirmed_normal and (
-                fam_has_farming or "因产业失败项目" in fam_causes_set
+            # 若农户明确表示不需要启动资金且无贷款意向，不再因泛化耕地/产业背景推送小额信贷
+            explicit_no_loan = bool(
+                re.search(r"不需要(?:启动资金|贷款|借贷)|无贷款需求|不申请贷款", raw_txt)
+            ) and not has_loan_survey
+            rule2_loan_open = (
+                not explicit_no_loan
+                and ctx.can_develop
+                and not ctx.is_confirmed_normal
+                and ("因产业失败项目" in fam_causes_set or has_farming_capital_need)
             )
             if not (has_loan_survey or has_loan_text or has_farming_capital_need or rule2_loan_open):
-                if "FINANCE_LOAN" in intent_signals_set or (vec_hit and "金融帮扶" in resolved_need_cats):
+                if (
+                    not explicit_no_loan
+                    and ("FINANCE_LOAN" in intent_signals_set or (vec_hit and "金融帮扶" in resolved_need_cats))
+                ):
                     outcome.bucket = "review"
                     outcome.needs_clause_review = True
                     outcome.semantic_intent_hit = "FINANCE_LOAN" in intent_signals_set
                     outcome.review_reason = "FINANCE_LOAN_SEMANTIC_CLUE"
                     outcome.default_question = "请核实本户是否需要申请小额信贷用于发展生产或创业周转？"
                 else:
-                    if ctx.has_difficulty and fam_has_farming and not survey_active:
+                    if ctx.has_difficulty and fam_has_farming and not survey_active and not explicit_no_loan:
                         outcome.willingness_deferred = True
                     outcome.bucket = None
                     return outcome
@@ -465,12 +476,18 @@ def evaluate_policy_business_guards(
             fam_health_set = set(eligibility_facts.get("health_tags") or []) | {
                 tag for m in members for tag in (m.get("health_tags") or [])
             }
-            has_illness_basis = (
-                "因病" in fam_causes_set
-                or bool(fam_health_set & {"患有大病", "慢性病", "大病", "重病"})
-                or "HEALTH_SCREENING" in intent_signals_set
-            )
-            if not has_illness_basis:
+            if "结直肠癌" in title_norm:
+                has_screening_basis = (
+                    "HEALTH_SCREENING" in intent_signals_set
+                    or bool(re.search(r"结肠|直肠|肠癌|胃肠|消化道|癌前|结直肠|免费筛查|癌症筛查", raw_txt))
+                )
+            else:
+                has_screening_basis = (
+                    "因病" in fam_causes_set
+                    or bool(fam_health_set & {"患有大病", "慢性病", "大病", "重病"})
+                    or "HEALTH_SCREENING" in intent_signals_set
+                )
+            if not has_screening_basis:
                 outcome.bucket = None
                 return outcome
         elif intent_gate == "TILTED_MEDICAL_AID":
@@ -484,6 +501,29 @@ def evaluate_policy_business_guards(
                 outcome.bucket = None
                 return outcome
 
+    # 5b. 重特大疾病/因病支出型医疗救助守卫：仅存在轻微慢病且明确“未住院 + 不存在后续医疗费用”且无因病致贫/大病证据时，
+    # 不推送大病保险、重大疾病救治、因病支出型困难患者医疗救助、倾斜救助等重病支出型政策
+    if pm.category_1 == "健康帮扶" and re.search(
+        r"大病保险|重大疾病|因病支出型|倾斜救助|重特大疾病|先诊疗后付费|大病专项救治|免费救治|专项救治",
+        title_norm,
+    ):
+        fam_health_all = set(eligibility_facts.get("health_tags") or []) | {
+            tag for m in members for tag in (m.get("health_tags") or [])
+        }
+        fam_causes_all = set(eligibility_facts.get("poverty_causes") or [])
+        has_severe_or_spending = (
+            "因病" in fam_causes_all
+            or bool(fam_health_all & {"患有大病", "大病", "重病"})
+            or bool(re.search(r"已住院|住院治疗|住院费用|大病|癌症|肿瘤|尿毒症|透析|脑出血|脑梗|手术", raw_txt))
+            or bool(re.search(r"(?:医疗|医药|看病|就医|因病)[^，。；\n]{0,10}?(?:[1-9]\d*(?:\.\d+)?)\s*(?:万元|元)", raw_txt))
+        )
+        explicit_no_med_expense = bool(re.search(r"未住院", raw_txt)) and bool(
+            re.search(r"不存在后续医疗费用|无后续医疗费用|医疗费用(?:为)?0", raw_txt)
+        )
+        if explicit_no_med_expense and not has_severe_or_spending:
+            outcome.bucket = None
+            return outcome
+
     # 6. 泛理由兜底拦截：就业/金融/公益岗仅凭属地/年龄等泛化理由命中时，须存在对应方向需求或规则 2 触发
     if not ctx.is_confirmed_normal and only_generic_reasons and pm.category_1 in ("就业帮扶", "金融帮扶", "公益岗位帮扶"):
         fam_causes_set = set(eligibility_facts.get("poverty_causes") or [])
@@ -493,7 +533,8 @@ def evaluate_policy_business_guards(
                 "缺资金" in fam_causes_set
                 or "金融帮扶" in fam_needs_set
                 or "FINANCE_LOAN" in intent_signals_set
-                or (ctx.can_develop and (fam_has_farming or "因产业失败项目" in fam_causes_set))
+                or bool(survey_directives.get("prefer_micro_loan"))
+                or "因产业失败项目" in fam_causes_set
             ))
             or (pm.category_1 in ("就业帮扶", "公益岗位帮扶") and (
                 ctx.can_develop
@@ -518,7 +559,10 @@ def filter_development_beneficiaries(
     members: list[dict[str, Any]],
     canonical_name: str,
 ) -> list[dict[str, Any]]:
-    """开发式四类政策受益人收口：剔除无/丧失劳动力及未成年在校生，避免把公益岗/技能培训挂到儿童或无劳动力老人名下。"""
+    """开发式四类政策受益人收口：剔除无/丧失劳动力、未满16周岁未成年人、未成年在校生及无务工事实的高龄老人。
+
+    若全部初筛受益人均不具备劳动能力（返回空列表），调用方必须丢弃该政策，严禁回退保留未成年学生或无劳动力成员。
+    """
     if not beneficiaries:
         return beneficiaries
     mem_by_key: dict[str, dict[str, Any]] = {}
@@ -538,7 +582,16 @@ def filter_development_beneficiaries(
         age_val = m.get("age")
         if "无劳动" in lab_txt or "丧失劳动" in lab_txt:
             continue
+        if age_val is not None and age_val < 16:
+            continue
         if not is_grad_policy and m.get("is_student") is True and (age_val is None or age_val < 18):
             continue
+        if (
+            age_val is not None
+            and age_val >= 65
+            and m.get("employment_status") != "EMPLOYED"
+            and "普通劳动" not in lab_txt
+        ):
+            continue
         labor_bens.append(b)
-    return labor_bens or beneficiaries
+    return labor_bens

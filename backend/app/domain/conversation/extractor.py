@@ -23,14 +23,15 @@ NAME_WITH_ROLE_PREFIX = re.compile(
 MEDICAL_FACT = re.compile(r"患(?:有)?(?:慢性肾衰竭|肾衰竭|尿毒症|癌症|大病(?!保险)|重病)|长期慢性病|慢性病|透析(?:治疗)?|瘫痪|患病|住院|确诊|诊断为")
 SERIOUS_ILLNESS = re.compile(r"慢性肾衰竭|肾衰竭|尿毒症|癌症|大病(?!保险|报销|救助|政策|补贴)|重病|透析|瘫痪")
 CHRONIC_ILLNESS = re.compile(r"长期慢性病|慢性病")
-# 医疗支出类表述（刚性支出中的医疗消费/医疗费用等）同样属于“存在患病就医需求”的原文证据，
-# 但不等同于患病，故只用于 has_medical_need，不写入 health_tags。
+# 医疗支出类表述（仅限明确指向医疗/医药/就医/住院且金额大于 0 的支出）才属于“存在患病就医需求”的原文证据；
+# 不得把泛称“刚性支出”（可能是教育学费、残疾人康复等）或“教育、医疗等刚性支出总金额”误判为医疗需求。
 MEDICAL_EXPENSE_FACT = re.compile(
-    r"刚性支出|医疗支出|医疗消费|医疗费用|医药费|看病支出|就医支出|住院费用"
+    r"医疗支出|医疗消费|医疗费用|医药费|看病支出|就医支出|住院费用|大病支出|自付医疗"
     r"|(?:医疗|医药|看病|就医|住院)[^，。；]{0,10}?(?:支出|消费|花费|费用|自付|开支)"
+    r"|(?:医疗|医药|因病)\s*[：:]?\s*(?:[1-9]\d*(?:\.\d+)?|0\.\d*[1-9])\s*(?:万元|元)"
 )
 ENROLLED_STUDENT = re.compile(r"在读|在校就读|正在读|(?:读|上)(?:小学|初中|高中|大学|中职|高职|技师学院|技校|学前|幼儿园)|是(?:一名)?在校学生|就读公办学校|就读民办学校")
-FACT_EXTRACTION_REVISION = 9
+FACT_EXTRACTION_REVISION = 10
 
 
 def stated(clause: str, pattern: re.Pattern) -> bool:
@@ -49,7 +50,12 @@ def medical_expense_stated(clause: str) -> bool:
     if re.search(r"如果|假如|假设|能不能|可不可以|符不符合", clause):
         # 假设/咨询语气描述的不是已发生的支出
         return False
-    if not re.search(r"\d+(?:\.\d+)?\s*(?:万元|元)", clause):
+    if not re.search(r"(?:[1-9]\d*(?:\.\d+)?|0\.\d*[1-9])\s*(?:万元|元)", clause):
+        return False
+    if re.search(r"教育[、,，和及与]?医疗等?刚性支出", clause) and not re.search(
+        r"(?:医疗|医药|看病|就医|住院|因病)\s*[：:]?\s*(?:[1-9]\d*(?:\.\d+)?|0\.\d*[1-9])\s*(?:万元|元)",
+        clause,
+    ):
         return False
     if re.search(r"报销比例|补助标准|补助比例|封顶|限额|政策规定", clause) and not re.search(
         r"自付|个人负担|自己承担|个人承担", clause
